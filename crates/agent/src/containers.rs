@@ -638,7 +638,7 @@ mod tests {
             said(&entries),
             [
                 (of("container.memory_limit[web]"), json!(20.0)),
-                (of("container.up[web]"), json!(1)),
+                (of("container.up[web]"), json!(true)),
                 (of("container.cpu[web]"), json!(12.5)),
                 (of("container.memory[web]"), json!(200)),
                 (of("container.memory_limit_bytes[web]"), json!(1000)),
@@ -655,7 +655,7 @@ mod tests {
                 (of("container.exit_code[web]"), Value::Null),
                 // One that isn't running uses nothing.
                 (of("container.memory_limit[worker]"), Value::Null),
-                (of("container.up[worker]"), json!(0)),
+                (of("container.up[worker]"), json!(false)),
                 (of("container.cpu[worker]"), Value::Null),
                 (of("container.memory[worker]"), Value::Null),
                 (of("container.memory_limit_bytes[worker]"), Value::Null),
@@ -739,7 +739,7 @@ mod tests {
         let said = said(&entries);
         assert_eq!(said.len(), 2 * CONTAINER_METRICS.len());
         for (name, value) in [
-            ("container.up[web]", json!(1)),
+            ("container.up[web]", json!(true)),
             ("container.cpu[web]", Value::Null),
             ("container.memory[web]", json!(200)),
             ("container.memory_limit[web]", json!(20.0)),

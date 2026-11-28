@@ -1314,9 +1314,9 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                (of("raid.degraded[/dev/md0]"), json!(1)),
-                (of("raid.failed[/dev/md0]"), json!(0)),
-                (of("raid.rebuilding[/dev/md0]"), json!(1)),
+                (of("raid.degraded[/dev/md0]"), json!(true)),
+                (of("raid.failed[/dev/md0]"), json!(false)),
+                (of("raid.rebuilding[/dev/md0]"), json!(true)),
                 (of("raid.rebuild_progress[/dev/md0]"), json!(12.5)),
                 (of("raid.scrub_progress[/dev/md0]"), Value::Null),
                 (of("raid.speed[/dev/md0]"), json!(1048576.0)),
@@ -1328,9 +1328,9 @@ mod tests {
                 (of("raid.not_working[/dev/md0]"), json!("1 rebuilding")),
                 // Text that's empty is nothing to say.
                 (of("raid.note[/dev/md0]"), Value::Null),
-                (of("raid.degraded[tank]"), json!(0)),
-                (of("raid.failed[tank]"), json!(0)),
-                (of("raid.rebuilding[tank]"), json!(0)),
+                (of("raid.degraded[tank]"), json!(false)),
+                (of("raid.failed[tank]"), json!(false)),
+                (of("raid.rebuilding[tank]"), json!(false)),
                 (of("raid.rebuild_progress[tank]"), Value::Null),
                 (of("raid.scrub_progress[tank]"), json!(40.0)),
                 (of("raid.speed[tank]"), Value::Null),
@@ -1399,7 +1399,7 @@ mod tests {
         every_metric_has_an_entry(&collector, &entries);
         let said = said(&entries);
         assert_eq!(said.len(), RAID_METRICS.len());
-        assert!(said.contains(&("raid.degraded[/dev/md0]".to_string(), json!(0))));
+        assert!(said.contains(&("raid.degraded[/dev/md0]".to_string(), json!(false))));
         assert!(said.contains(&("raid.state[/dev/md0]".to_string(), json!("clean"))));
         for (metric, _) in ZFS_FIELDS {
             assert!(
@@ -1431,7 +1431,7 @@ mod tests {
         every_metric_has_an_entry(&collector, &entries);
         let read = said(&entries);
         assert_eq!(read.len(), RAID_METRICS.len());
-        assert!(read.contains(&("raid.degraded[/dev/md0]".to_string(), json!(1))));
+        assert!(read.contains(&("raid.degraded[/dev/md0]".to_string(), json!(true))));
         for metric in ZFS_METRICS {
             assert!(
                 read.contains(&(
@@ -1488,7 +1488,7 @@ mod tests {
         every_metric_has_an_entry(&collector, &entries);
         let said = said(&entries);
         for (name, value) in [
-            ("raid.degraded[tank]", json!(1)),
+            ("raid.degraded[tank]", json!(true)),
             ("raid.state[tank]", json!("DEGRADED")),
             ("raid.devices[tank]", Value::Null),
             ("raid.working_devices[tank]", Value::Null),

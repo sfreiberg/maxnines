@@ -360,9 +360,9 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                ("service.running[nginx]".to_string(), json!(1)),
+                ("service.running[nginx]".to_string(), json!(true)),
                 ("service.state[nginx]".to_string(), json!("active")),
-                ("service.running[cron]".to_string(), json!(0)),
+                ("service.running[cron]".to_string(), json!(false)),
                 ("service.state[cron]".to_string(), json!("failed")),
                 // One that couldn't be asked about has why as its error.
                 (
@@ -414,7 +414,7 @@ mod tests {
         assert_eq!(
             said(&collector.entries(&output, time())),
             [
-                ("service.running[nginx]".to_string(), json!(1)),
+                ("service.running[nginx]".to_string(), json!(true)),
                 ("service.state[nginx]".to_string(), json!("active")),
                 (
                     "service.running[sshd]".to_string(),

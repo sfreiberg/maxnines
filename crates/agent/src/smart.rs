@@ -681,7 +681,7 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                (of("smart.healthy", sda), json!(1)),
+                (of("smart.healthy", sda), json!(true)),
                 (of("smart.temperature", sda), json!(31.0)),
                 (of("smart.power_on", sda), json!(3600.0)),
                 (of("smart.power_cycles", sda), json!(412.0)),
@@ -700,7 +700,7 @@ mod tests {
                 (of("smart.model", sda), json!("Samsung SSD 870 EVO 1TB")),
                 (of("smart.serial", sda), json!("S6PT")),
                 (of("smart.protocol", sda), json!("ATA")),
-                (of("smart.asleep", sda), json!(0)),
+                (of("smart.asleep", sda), json!(false)),
                 (of("smart.healthy", "/dev/sdc"), Value::Null),
                 (of("smart.temperature", "/dev/sdc"), Value::Null),
                 (of("smart.power_on", "/dev/sdc"), Value::Null),
@@ -719,7 +719,7 @@ mod tests {
                 (of("smart.model", "/dev/sdc"), Value::Null),
                 (of("smart.serial", "/dev/sdc"), Value::Null),
                 (of("smart.protocol", "/dev/sdc"), Value::Null),
-                (of("smart.asleep", "/dev/sdc"), json!(1)),
+                (of("smart.asleep", "/dev/sdc"), json!(true)),
             ]
         );
         every_metric_has_an_entry(&collector, &entries);
@@ -834,14 +834,14 @@ mod tests {
             };
             let expected = match metric {
                 "smart.device" => json!("/dev/sdd"),
-                "smart.asleep" => json!(0),
+                "smart.asleep" => json!(false),
                 _ => why.clone(),
             };
             assert_eq!(value, &expected, "{name}");
         }
         let nvme = "Samsung SSD 980 PRO 1TB S5GXNF0R654321B";
         for (metric, value) in [
-            ("smart.healthy", json!(1)),
+            ("smart.healthy", json!(true)),
             ("smart.used", json!(3.0)),
             ("smart.spare", json!(100.0)),
             ("smart.spare_threshold", json!(10.0)),

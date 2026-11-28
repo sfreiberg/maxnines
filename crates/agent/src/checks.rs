@@ -498,7 +498,7 @@ mod tests {
         assert_eq!(
             said_of(&entries, "port"),
             [
-                (of("check.up"), json!(1)),
+                (of("check.up"), json!(true)),
                 (of("check.kind"), json!("tcp")),
                 (of("check.error"), Value::Null),
                 (of("check.response"), json!(0.02)),
@@ -510,7 +510,7 @@ mod tests {
             said_of(&entries, "site"),
             [
                 // Down is what it found, and why is said beside it.
-                (of("check.up"), json!(0)),
+                (of("check.up"), json!(false)),
                 (of("check.kind"), json!("http")),
                 (of("check.error"), json!("it answered 503")),
                 (of("check.response"), Value::Null),
@@ -545,7 +545,7 @@ mod tests {
         assert_eq!(
             said_of(&entries, "cache"),
             [
-                (of("check.up"), json!(1)),
+                (of("check.up"), json!(true)),
                 (of("check.kind"), json!("memcached")),
                 (of("check.error"), Value::Null),
                 (of("check.response"), json!(0.01)),
@@ -618,7 +618,7 @@ mod tests {
         assert_eq!(
             said_of(&entries, "port"),
             [
-                (of("check.up"), json!(1)),
+                (of("check.up"), json!(true)),
                 (of("check.kind"), json!("tcp")),
                 (of("check.error"), Value::Null),
                 (of("check.response"), Value::Null),
@@ -635,7 +635,7 @@ mod tests {
         assert_eq!(metrics, CHECK_METRICS);
         for (metric, value) in &nowhere {
             let expected = match metric.as_str() {
-                "check.up" => json!(0),
+                "check.up" => json!(false),
                 "check.error" => json!("the agent's config has no check named \"nowhere\""),
                 _ => Value::Null,
             };
@@ -659,7 +659,7 @@ mod tests {
         assert_eq!(
             said_of(&entries, "gateway"),
             [
-                (of("check.up"), json!(0)),
+                (of("check.up"), json!(false)),
                 (of("check.kind"), json!("ping")),
                 (of("check.error"), json!("timed out")),
                 (of("check.response"), Value::Null),
@@ -671,7 +671,7 @@ mod tests {
             ]
         );
         let site = said_of(&entries, "site");
-        assert_eq!(site[0], (of("check.up"), json!(0)));
+        assert_eq!(site[0], (of("check.up"), json!(false)));
         assert_eq!(site[2], (of("check.error"), json!(FAILED_UNEXPECTEDLY)));
         each_is_for_a_series(&entries);
         every_entry_is_for_its_metrics(&collector, &entries);

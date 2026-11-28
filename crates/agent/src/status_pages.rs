@@ -494,7 +494,7 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                (of("apache.up[http://localhost/server-status]"), json!(1)),
+                (of("apache.up[http://localhost/server-status]"), json!(true)),
                 (
                     of("apache.worker_usage[http://localhost/server-status]"),
                     json!(20.0)
@@ -532,7 +532,7 @@ mod tests {
                     of("apache.uptime[http://localhost/server-status]"),
                     json!(86400.0)
                 ),
-                (of("apache.up[http://web2/server-status]"), json!(1)),
+                (of("apache.up[http://web2/server-status]"), json!(true)),
                 (
                     of("apache.worker_usage[http://web2/server-status]"),
                     Value::Null
@@ -565,7 +565,7 @@ mod tests {
                 (of("apache.uptime[http://web2/server-status]"), Value::Null),
                 // Not answering is what was found, and why is the error of
                 // everything the page would have said.
-                (of("apache.up[http://web3/server-status]"), json!(0)),
+                (of("apache.up[http://web3/server-status]"), json!(false)),
                 (
                     of("apache.worker_usage[http://web3/server-status]"),
                     timed_out()
@@ -618,7 +618,7 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                (of("nginx.up[a]"), json!(1)),
+                (of("nginx.up[a]"), json!(true)),
                 (of("nginx.connections[a]"), json!(291.0)),
                 (of("nginx.requests[a]"), json!(31070465)),
                 (of("nginx.accepted[a]"), json!(16630948)),
@@ -626,7 +626,7 @@ mod tests {
                 (of("nginx.reading[a]"), json!(6.0)),
                 (of("nginx.writing[a]"), json!(179.0)),
                 (of("nginx.waiting[a]"), json!(106.0)),
-                (of("nginx.up[b]"), json!(0)),
+                (of("nginx.up[b]"), json!(false)),
                 (of("nginx.connections[b]"), not_nginx()),
                 (of("nginx.requests[b]"), not_nginx()),
                 (of("nginx.accepted[b]"), not_nginx()),
@@ -656,7 +656,7 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                (of("php_fpm.up[a]"), json!(1)),
+                (of("php_fpm.up[a]"), json!(true)),
                 (of("php_fpm.requests[a]"), json!(5000)),
                 (of("php_fpm.active_processes[a]"), json!(1.0)),
                 (of("php_fpm.idle_processes[a]"), json!(4.0)),
@@ -665,7 +665,7 @@ mod tests {
                 (of("php_fpm.max_children_reached[a]"), json!(1)),
                 (of("php_fpm.slow_requests[a]"), json!(7)),
                 (of("php_fpm.uptime[a]"), json!(3600.0)),
-                (of("php_fpm.up[b]"), json!(0)),
+                (of("php_fpm.up[b]"), json!(false)),
                 (of("php_fpm.requests[b]"), timed_out()),
                 (of("php_fpm.active_processes[b]"), timed_out()),
                 (of("php_fpm.idle_processes[b]"), timed_out()),
@@ -720,7 +720,7 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                (of("nginx.up[p]"), json!(1)),
+                (of("nginx.up[p]"), json!(true)),
                 (of("nginx.connections[p]"), json!(291.0)),
                 (of("nginx.requests[p]"), json!(31070465)),
                 (of("nginx.accepted[p]"), json!(16630948)),
@@ -733,7 +733,7 @@ mod tests {
 
         let down = totals.row("p", Err(TIMED_OUT.to_string()));
         let entries = collector.entries(&json!([down]), time());
-        assert_eq!(said(&entries)[0], (of("nginx.up[p]"), json!(0)));
+        assert_eq!(said(&entries)[0], (of("nginx.up[p]"), json!(false)));
         assert_eq!(
             said(&entries)[1],
             (of("nginx.connections[p]"), json!({ "error": TIMED_OUT }))

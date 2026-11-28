@@ -222,18 +222,18 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                ("file.exists[/srv/backup.tar]".to_string(), json!(1)),
+                ("file.exists[/srv/backup.tar]".to_string(), json!(true)),
                 ("file.size[/srv/backup.tar]".to_string(), json!(5)),
                 ("file.age[/srv/backup.tar]".to_string(), json!(90.5)),
                 ("file.folder[/srv/backup.tar]".to_string(), json!(false)),
                 ("file.entries[/srv/backup.tar]".to_string(), Value::Null),
-                ("file.exists[/srv/backups]".to_string(), json!(1)),
+                ("file.exists[/srv/backups]".to_string(), json!(true)),
                 ("file.size[/srv/backups]".to_string(), json!(12)),
                 ("file.age[/srv/backups]".to_string(), json!(0.0)),
                 ("file.folder[/srv/backups]".to_string(), json!(true)),
                 ("file.entries[/srv/backups]".to_string(), json!(3)),
                 // A missing path has nothing else to say.
-                ("file.exists[/srv/nope]".to_string(), json!(0)),
+                ("file.exists[/srv/nope]".to_string(), json!(false)),
                 ("file.size[/srv/nope]".to_string(), Value::Null),
                 ("file.age[/srv/nope]".to_string(), Value::Null),
                 ("file.folder[/srv/nope]".to_string(), Value::Null),
@@ -291,11 +291,11 @@ mod tests {
         let said = said(&entries);
         assert_eq!(said.len(), 3 * 5);
         for (name, value) in [
-            (format!("file.exists[{file}]"), json!(1)),
+            (format!("file.exists[{file}]"), json!(true)),
             (format!("file.size[{file}]"), json!(5)),
             (format!("file.folder[{file}]"), json!(false)),
             (format!("file.entries[{file}]"), Value::Null),
-            (format!("file.exists[{missing}]"), json!(0)),
+            (format!("file.exists[{missing}]"), json!(false)),
             (format!("file.age[{missing}]"), Value::Null),
             (
                 "file.exists[/srv/secret]".to_string(),

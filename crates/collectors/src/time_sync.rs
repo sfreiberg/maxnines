@@ -379,12 +379,16 @@ mod tests {
         let kernel = from_kernel(0, 2_500).to_value();
         assert_eq!(
             said(&clock_entries(&kernel, time(), &KERNEL_FIELDS)),
-            [synced(json!(1)), largest_error(json!(0.0025))]
+            [synced(json!(true)), largest_error(json!(0.0025))]
         );
         let windows = from_windows(Service::Running, Some(2.0), Some(1_500.0)).to_value();
         assert_eq!(
             said(&clock_entries(&windows, time(), &WINDOWS_FIELDS)),
-            [synced(json!(1)), offset(json!(0.0015)), sources(json!(2.0))]
+            [
+                synced(json!(true)),
+                offset(json!(0.0015)),
+                sources(json!(2.0))
+            ]
         );
     }
 
@@ -402,7 +406,7 @@ mod tests {
         let missing = from_windows(Service::Missing, None, None).to_value();
         assert_eq!(
             said(&clock_entries(&missing, time(), &WINDOWS_FIELDS)),
-            [synced(json!(0)), offset(error.clone()), sources(error)]
+            [synced(json!(false)), offset(error.clone()), sources(error)]
         );
 
         let stopped = from_windows(Service::Stopped, None, None).to_value();
@@ -430,7 +434,11 @@ mod tests {
         let off = from_windows(Service::Off, None, None).to_value();
         assert_eq!(
             said(&clock_entries(&off, time(), &WINDOWS_FIELDS)),
-            [synced(json!(0)), offset(Value::Null), sources(Value::Null)]
+            [
+                synced(json!(false)),
+                offset(Value::Null),
+                sources(Value::Null)
+            ]
         );
     }
 

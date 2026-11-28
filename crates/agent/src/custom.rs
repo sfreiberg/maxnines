@@ -465,14 +465,14 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                (of("custom.ok[queue]"), json!(1)),
+                (of("custom.ok[queue]"), json!(true)),
                 (of("custom.value[queue]"), json!(12.0)),
-                (of("custom.ok[app]"), json!(1)),
+                (of("custom.ok[app]"), json!(true)),
                 (of("custom.value[app]"), Value::Null),
                 (of("custom.value[app.jobs]"), json!(3.0)),
                 (of("custom.value[app.workers]"), Value::Null),
                 // Failing is what it found, and why is the error of its value.
-                (of("custom.ok[backup]"), json!(0)),
+                (of("custom.ok[backup]"), json!(false)),
                 (of("custom.value[backup]"), json!({ "error": "timed out" })),
             ]
         );
@@ -513,12 +513,12 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                (of("custom.ok[queue]"), json!(1)),
+                (of("custom.ok[queue]"), json!(true)),
                 (of("custom.value[queue]"), json!(12.0)),
-                (of("custom.ok[app]"), json!(1)),
+                (of("custom.ok[app]"), json!(true)),
                 (of("custom.value[app]"), Value::Null),
                 (of("custom.value[app.jobs]"), json!(3.0)),
-                (of("custom.ok[gone]"), json!(0)),
+                (of("custom.ok[gone]"), json!(false)),
                 (of("custom.value[gone]"), json!({ "error": NOT_DEFINED })),
             ]
         );

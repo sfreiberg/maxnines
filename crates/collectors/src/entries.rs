@@ -33,9 +33,13 @@ impl Entries {
 
     /// What was read for a metric and series: a number, a yes or no, or text. Nothing
     /// there, empty text, or anything else, says the reading worked and had nothing
-    /// for it.
+    /// for it. A metric that's a yes or a no says true or false, whether it was read
+    /// as that or as 1 or 0.
     pub fn read(&mut self, metric: &str, series: &[&str], value: &Value) {
         let reading = match value {
+            Value::Number(number) if YES_NO.contains(&metric) => {
+                Reading::Value(EntryValue::Bool(number.as_f64() != Some(0.0)))
+            }
             Value::Number(number) => Reading::Value(EntryValue::Number(number.clone())),
             Value::Bool(yes) => Reading::Value(EntryValue::Bool(*yes)),
             Value::String(text) if !text.trim().is_empty() => {
@@ -160,6 +164,40 @@ pub fn names(metrics: &[&str]) -> Vec<String> {
     metrics.iter().map(|metric| metric.to_string()).collect()
 }
 
+/// The metrics that are a yes or a no. Today's message carries most of them as 1 or
+/// 0, and an entry for one says true or false.
+pub const YES_NO: [&str; 29] = [
+    "apache.up",
+    "check.cert_valid",
+    "check.compressed",
+    "check.hostname_valid",
+    "check.password_sign_in",
+    "check.regex_matched",
+    "check.signed_in",
+    "check.tls_offered",
+    "check.up",
+    "command.ok",
+    "container.up",
+    "counter.ok",
+    "custom.ok",
+    "disk.read_only",
+    "disk.removable",
+    "file.exists",
+    "file.folder",
+    "network.link",
+    "nginx.up",
+    "openmetrics.up",
+    "php_fpm.up",
+    "raid.degraded",
+    "raid.failed",
+    "raid.rebuilding",
+    "service.running",
+    "smart.asleep",
+    "smart.healthy",
+    "time_sync.synced",
+    "updates.reboot_required",
+];
+
 /// What's at a path of names joined by dots in a collector's output, or null where
 /// there's nothing.
 pub fn at<'a>(output: &'a Value, path: &str) -> &'a Value {
@@ -259,6 +297,33 @@ mod tests {
 
     use super::testing::*;
     use super::*;
+
+    #[test]
+    fn a_yes_or_no_says_true_or_false_however_it_was_read() {
+        let mut entries = Entries::at(time());
+        entries.read("service.running", &["a"], &json!(1));
+        entries.read("service.running", &["b"], &json!(0));
+        entries.read("service.running", &["c"], &json!(true));
+        entries.read("service.running", &["d"], &Value::Null);
+        // A count that happens to be 1 or 0 stays a number.
+        entries.read("raid.devices", &["a"], &json!(1));
+
+        assert_eq!(
+            said(&entries.done()),
+            [
+                ("service.running[a]".to_string(), json!(true)),
+                ("service.running[b]".to_string(), json!(false)),
+                ("service.running[c]".to_string(), json!(true)),
+                ("service.running[d]".to_string(), Value::Null),
+                ("raid.devices[a]".to_string(), json!(1)),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_yes_or_no_metrics_are_named_once_and_in_order() {
+        assert!(YES_NO.is_sorted_by(|one, next| one < next));
+    }
 
     #[test]
     fn what_was_read_keeps_its_kind_and_anything_else_is_nothing() {

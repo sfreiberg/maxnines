@@ -397,7 +397,7 @@ mod tests {
             said(&entries),
             [
                 // A page that answered has nothing wrong with its lines.
-                (of("openmetrics.up[app:9100]"), json!(1)),
+                (of("openmetrics.up[app:9100]"), json!(true)),
                 (of("openmetrics.dropped[app:9100]"), json!(5)),
                 (of("openmetrics.value[app:9100]"), Value::Null),
                 (of("openmetrics.rate[app:9100]"), Value::Null),
@@ -409,7 +409,7 @@ mod tests {
                 (of("openmetrics.rate[app:9100 new_total]"), json!(7.0)),
                 // Not answering is what was found, and why is the error of
                 // everything the page would have said.
-                (of("openmetrics.up[node]"), json!(0)),
+                (of("openmetrics.up[node]"), json!(false)),
                 (
                     of("openmetrics.dropped[node]"),
                     json!({ "error": "timed out" })

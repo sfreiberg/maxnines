@@ -812,7 +812,7 @@ mod tests {
             ("network.drops.received[en0]", json!(7)),
             // Not every system counts both.
             ("network.drops.transmitted[en0]", Value::Null),
-            ("network.link[en0]", json!(1)),
+            ("network.link[en0]", json!(true)),
             ("network.received[en1]", json!(5)),
             ("network.link[en1]", Value::Null),
         ] {

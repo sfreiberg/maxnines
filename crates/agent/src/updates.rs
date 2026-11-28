@@ -1007,7 +1007,7 @@ mod tests {
                 ),
                 (
                     "updates.reboot_required[Reboot required]".to_string(),
-                    json!(0)
+                    json!(false)
                 ),
                 ("updates.lists_age[Package lists]".to_string(), json!(7200)),
                 ("updates.manager".to_string(), json!("apt")),
@@ -1048,7 +1048,7 @@ mod tests {
                 ),
                 (
                     "updates.reboot_required[Reboot required]".to_string(),
-                    json!(0)
+                    json!(false)
                 ),
                 ("updates.lists_age[Package lists]".to_string(), error),
                 // What was asked is still known, and nothing went wrong with part
@@ -1192,7 +1192,7 @@ mod tests {
                 ),
                 (
                     "updates.reboot_required[Reboot required]".to_string(),
-                    json!(1)
+                    json!(true)
                 ),
                 ("updates.lists_age[Package lists]".to_string(), Value::Null),
                 ("updates.manager".to_string(), json!("pkg")),

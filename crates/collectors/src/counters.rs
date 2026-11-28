@@ -440,12 +440,15 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                (of(r"counter.ok[\Memory\Available MBytes]"), json!(1)),
+                (of(r"counter.ok[\Memory\Available MBytes]"), json!(true)),
                 (
                     of(r"counter.value[\Memory\Available MBytes]"),
                     json!(2048.0)
                 ),
-                (of(r"counter.ok[\PhysicalDisk(*)\Disk Reads/sec]"), json!(1)),
+                (
+                    of(r"counter.ok[\PhysicalDisk(*)\Disk Reads/sec]"),
+                    json!(true)
+                ),
                 (
                     of(r"counter.value[\PhysicalDisk(*)\Disk Reads/sec]"),
                     Value::Null
@@ -460,7 +463,7 @@ mod tests {
                 ),
                 (
                     of(r"counter.ok[\PhysicalDisk(_Total)\Disk Writes/sec]"),
-                    json!(1)
+                    json!(true)
                 ),
                 (
                     of(r"counter.value[\PhysicalDisk(_Total)\Disk Writes/sec]"),
@@ -468,12 +471,12 @@ mod tests {
                 ),
                 // Failing is what was found, and why is the error of what the
                 // path didn't give.
-                (of(r"counter.ok[\Nothing\Here]"), json!(0)),
+                (of(r"counter.ok[\Nothing\Here]"), json!(false)),
                 (
                     of(r"counter.value[\Nothing\Here]"),
                     json!({ "error": NOT_FOUND })
                 ),
-                (of(r"counter.ok[\Nothing(*)\Here]"), json!(0)),
+                (of(r"counter.ok[\Nothing(*)\Here]"), json!(false)),
                 (
                     of(r"counter.value[\Nothing(*)\Here]"),
                     json!({ "error": NOT_READ })
@@ -520,9 +523,9 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                (of(r"counter.ok[\Memory\Available MBytes]"), json!(1)),
+                (of(r"counter.ok[\Memory\Available MBytes]"), json!(true)),
                 (of(r"counter.value[\Memory\Available MBytes]"), json!(12.5)),
-                (of(r"counter.ok[\Nothing\Here]"), json!(0)),
+                (of(r"counter.ok[\Nothing\Here]"), json!(false)),
                 (
                     of(r"counter.value[\Nothing\Here]"),
                     json!({ "error": NOT_FOUND })
