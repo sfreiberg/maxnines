@@ -49,6 +49,7 @@ use crate::sign_in::{
     mongodb_client, mongodb_error, mysql_connection, pg_short, postgres_client, short,
 };
 
+pub mod entries;
 mod privileges;
 pub mod reader;
 pub mod redis;
@@ -867,6 +868,31 @@ pub fn discovered(rows: &[Row]) -> Map<String, Value> {
         .collect()
 }
 
+/// What a row has for a label, as text: a number or a yes or no as it's written,
+/// and nothing for a NULL or a column the row hasn't got.
+fn label_value(row: &Row, label: &str) -> String {
+    match row
+        .iter()
+        .find(|(name, _)| name == label)
+        .map(|(_, cell)| cell)
+    {
+        Some(Cell::Text(text)) => text.clone(),
+        Some(Cell::Number(number) | Cell::Seconds(number)) => number.to_string(),
+        Some(Cell::Bool(yes)) => yes.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Whether a column of a query's rows is read as a metric: not a label, nor one the
+/// query leaves out, nor a name a row keeps for something else.
+fn is_read(query: &QueryWork, name: &str) -> bool {
+    !(query.labels.iter().any(|label| label == name)
+        || query.omit.iter().any(|omit| omit == name)
+        || name == INSTANCE_LABEL
+        || name == "labels"
+        || name == QUERY_FIELD)
+}
+
 /// Each running total's last reading, by its series and column, which turns the
 /// next into the change since.
 #[derive(Debug, Default)]
@@ -889,27 +915,12 @@ pub fn metric_rows(
         let mut labels = Map::new();
         labels.insert(INSTANCE_LABEL.to_string(), json!(database));
         for label in &query.labels {
-            let value = match row
-                .iter()
-                .find(|(name, _)| name == label)
-                .map(|(_, cell)| cell)
-            {
-                Some(Cell::Text(text)) => text.clone(),
-                Some(Cell::Number(number) | Cell::Seconds(number)) => number.to_string(),
-                Some(Cell::Bool(yes)) => yes.to_string(),
-                _ => String::new(),
-            };
-            labels.insert(label.clone(), json!(value));
+            labels.insert(label.clone(), json!(label_value(row, label)));
         }
         let series = Value::Object(labels.clone()).to_string();
         let mut numbers = Map::new();
         for (name, cell) in row {
-            if query.labels.contains(name)
-                || query.omit.contains(name)
-                || name == INSTANCE_LABEL
-                || name == "labels"
-                || name == QUERY_FIELD
-            {
+            if !is_read(query, name) {
                 continue;
             }
             let value = match cell {

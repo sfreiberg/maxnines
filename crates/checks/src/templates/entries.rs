@@ -1,0 +1,538 @@
+//! What reading a database for a template says, as entries. A template's metric is
+//! `<its key>.<column>`, and a series is the database it's read for, then the row's
+//! labels in the order the query names them, so nothing here is ever said of every
+//! database at once.
+//!
+//! Each run of a query says something of every column it's known to read: what a
+//! row had, nothing for a NULL or for a run that gave no rows, or why it failed, on
+//! the database alone, as a run that failed never saw its rows. A value is as it
+//! was read: a yes or no stays one, and a running total is the total, not its
+//! change.
+//!
+//! A SELECT's columns aren't in its work, so they're known once it has given a
+//! row. Until then only its running totals are, which its work names.
+
+use std::collections::{BTreeMap, HashSet};
+
+use chrono::{DateTime, Utc};
+use maxnines_collectors::entries::{Entries, template_metric as metric};
+use maxnines_protocol::entries::Entry;
+use maxnines_protocol::templates::work::{QueryWork, TemplateWork};
+use serde_json::{Value, json};
+
+use super::{Cell, Privileges, Row, is_read, label_value};
+
+/// Whether a database answered, under its template's key.
+pub const UP: &str = "up";
+
+/// What the account a database is read with may do beyond reading, each a yes or a
+/// no for the database.
+pub const ACCOUNT_METRICS: [&str; 5] = [
+    "database_account.overprivileged",
+    "database_account.superuser",
+    "database_account.writes",
+    "database_account.manages",
+    "database_account.server_files",
+];
+
+/// The columns of a row that a query reads as metrics, for knowing them the next
+/// time it gives no rows or fails. Nothing for a run with no rows, which doesn't
+/// say what its columns are.
+pub fn seen(query: &QueryWork, rows: &[Row]) -> Option<Vec<String>> {
+    let row = rows.first()?;
+    let mut columns: Vec<String> = Vec::new();
+    for (name, _) in row {
+        if is_read(query, name) && !columns.contains(name) {
+            columns.push(name.clone());
+        }
+    }
+    Some(columns)
+}
+
+/// The columns a run of a query says something of: the ones it names, for a
+/// statement whose columns are named, and otherwise what its rows last had, `seen`,
+/// and its running totals.
+pub fn columns(query: &QueryWork, seen: &[String]) -> Vec<String> {
+    let mut columns: Vec<String> = Vec::new();
+    let mut add = |name: &String| {
+        if is_read(query, name) && !columns.contains(name) {
+            columns.push(name.clone());
+        }
+    };
+    match query.columns.is_empty() {
+        true => seen.iter().chain(&query.totals).for_each(&mut add),
+        false => query.columns.keys().for_each(&mut add),
+    }
+    columns
+}
+
+/// What a column of a row held, as an entry reads it. A length of time is its
+/// seconds, and anything a template can't use is nothing.
+fn value(cell: &Cell) -> Value {
+    match cell {
+        Cell::Bool(yes) => json!(yes),
+        Cell::Number(number) | Cell::Seconds(number) => json!(number),
+        Cell::Text(text) => json!(text),
+        Cell::Null | Cell::Other | Cell::Reply(_) => Value::Null,
+    }
+}
+
+/// One run of a query that worked, read at `time`: each row's columns under the
+/// database and the row's labels, and nothing, under the database alone, for each
+/// of `columns` no row said anything of, as when there were no rows.
+pub fn read(
+    template: &str,
+    database: &str,
+    query: &QueryWork,
+    rows: &[Row],
+    columns: &[String],
+    time: DateTime<Utc>,
+) -> Vec<Entry> {
+    let mut entries = Entries::at(time);
+    for row in rows {
+        let mut series = vec![database.to_string()];
+        series.extend(query.labels.iter().map(|label| label_value(row, label)));
+        let series: Vec<&str> = series.iter().map(String::as_str).collect();
+        for (name, cell) in row {
+            if !is_read(query, name) {
+                continue;
+            }
+            if let Some(metric) = metric(template, name) {
+                entries.read(&metric, &series, &value(cell));
+            }
+        }
+    }
+    let mut entries = entries.done();
+    let said: HashSet<String> = entries.iter().map(|entry| entry.metric.clone()).collect();
+    let unsaid = columns
+        .iter()
+        .filter_map(|column| metric(template, column))
+        .filter(|metric| !said.contains(metric));
+    let mut nothing = Entries::at(time);
+    for metric in unsaid {
+        nothing.nothing(&metric, &[database]);
+    }
+    entries.extend(nothing.done());
+    entries
+}
+
+/// One run of a query that failed, or that couldn't be made as the database
+/// couldn't be reached: why, on each of its `columns`, under the database alone.
+pub fn failed(
+    template: &str,
+    database: &str,
+    columns: &[String],
+    error: &str,
+    time: DateTime<Utc>,
+) -> Vec<Entry> {
+    let mut entries = Entries::at(time);
+    for metric in columns.iter().filter_map(|column| metric(template, column)) {
+        entries.error(&metric, &[database], error);
+    }
+    entries.done()
+}
+
+/// A database that couldn't be reached: why, on every metric of every query the
+/// template has run there. `seen` is what each query's rows last had, by its key.
+pub fn unreachable(
+    work: &TemplateWork,
+    database: &str,
+    seen: &BTreeMap<String, Vec<String>>,
+    error: &str,
+    time: DateTime<Utc>,
+) -> Vec<(String, Vec<Entry>)> {
+    work.queries
+        .iter()
+        .map(|query| {
+            let columns = columns(query, seen_by(seen, &query.key));
+            let entries = failed(&work.template, database, &columns, error, time);
+            (query.key.clone(), entries)
+        })
+        .collect()
+}
+
+fn seen_by<'a>(seen: &'a BTreeMap<String, Vec<String>>, query: &str) -> &'a [String] {
+    seen.get(query).map(Vec::as_slice).unwrap_or_default()
+}
+
+/// Whether a database answered when it was last asked anything, at `time`.
+pub fn up(template: &str, database: &str, up: bool, time: DateTime<Utc>) -> Vec<Entry> {
+    let mut entries = Entries::at(time);
+    if let Some(metric) = metric(template, UP) {
+        entries.read(&metric, &[database], &json!(up));
+    }
+    entries.done()
+}
+
+/// What a database's account may do beyond reading, as read at `time`, or why that
+/// couldn't be read.
+pub fn account(database: &str, read: Result<&Privileges, &str>, time: DateTime<Utc>) -> Vec<Entry> {
+    let mut entries = Entries::at(time);
+    match read {
+        Ok(account) => {
+            let flags = [
+                account.overprivileged(),
+                account.superuser,
+                account.writes,
+                account.manages,
+                account.server_files,
+            ];
+            for (metric, flag) in ACCOUNT_METRICS.iter().zip(flags) {
+                entries.read(metric, &[database], &json!(flag));
+            }
+        }
+        Err(error) => {
+            for metric in ACCOUNT_METRICS {
+                entries.error(metric, &[database], error);
+            }
+        }
+    }
+    entries.done()
+}
+
+/// Every metric reading a template for a database can say something of, as far as
+/// is known: whether it's up, and each query's columns.
+pub fn metrics(work: &TemplateWork, seen: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+    let queries = work
+        .queries
+        .iter()
+        .flat_map(|query| columns(query, seen_by(seen, &query.key)));
+    let mut metrics: Vec<String> = [UP.to_string()]
+        .into_iter()
+        .chain(queries)
+        .filter_map(|column| metric(&work.template, &column))
+        .collect();
+    metrics.sort_unstable();
+    metrics.dedup();
+    metrics
+}
+
+/// An entry that says nothing was read, for a test to compare with.
+#[cfg(test)]
+pub(crate) fn nothing(metric: &str, series: &[&str], time: DateTime<Utc>) -> Entry {
+    Entry {
+        metric: metric.to_string(),
+        series: series.iter().map(|value| (*value).to_string()).collect(),
+        time,
+        reading: maxnines_protocol::entries::Reading::Nothing,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use maxnines_collectors::entries::testing::{said, time};
+    use maxnines_protocol::entries::{Reading, is_metric_name};
+
+    use super::*;
+
+    fn query(labels: &[&str], totals: &[&str]) -> QueryWork {
+        let names = |names: &[&str]| names.iter().map(|name| (*name).to_string()).collect();
+        QueryWork {
+            key: "q".to_string(),
+            sql: "SELECT".to_string(),
+            rows: None,
+            interval: None,
+            labels: names(labels),
+            columns: Default::default(),
+            totals: names(totals),
+            omit: vec!["later".to_string()],
+        }
+    }
+
+    fn row(cells: &[(&str, Cell)]) -> Row {
+        cells
+            .iter()
+            .map(|(name, cell)| ((*name).to_string(), cell.clone()))
+            .collect()
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    fn all(pairs: &[(&str, Value)]) -> Vec<(String, Value)> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), value.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_row_is_a_series_under_the_database_and_its_labels_in_the_querys_order() {
+        // The labels as the query names them, not as the row has them.
+        let query = query(&["slot", "address"], &["sent"]);
+        let rows = [
+            row(&[
+                ("address", Cell::Text("10.0.0.5".into())),
+                ("slot", Cell::Text("a".into())),
+                ("active", Cell::Bool(true)),
+                ("lag", Cell::Seconds(2.5)),
+                ("sent", Cell::Number(100.0)),
+                ("state", Cell::Text("streaming".into())),
+                ("gone", Cell::Null),
+                ("when", Cell::Other),
+                ("endless", Cell::Number(f64::INFINITY)),
+                ("later", Cell::Number(5.0)),
+            ]),
+            row(&[
+                ("address", Cell::Number(7.0)),
+                ("slot", Cell::Text("b".into())),
+                ("active", Cell::Bool(false)),
+                ("lag", Cell::Null),
+                ("sent", Cell::Number(0.0)),
+            ]),
+        ];
+        let columns = columns(&query, &seen(&query, &rows).unwrap());
+        let entries = read("postgres", "main", &query, &rows, &columns, time());
+        assert_eq!(
+            said(&entries),
+            all(&[
+                // A yes or no stays one, and a running total is the total read.
+                ("postgres.active[main, a, 10.0.0.5]", json!(true)),
+                ("postgres.lag[main, a, 10.0.0.5]", json!(2.5)),
+                ("postgres.sent[main, a, 10.0.0.5]", json!(100.0)),
+                ("postgres.state[main, a, 10.0.0.5]", json!("streaming")),
+                // A NULL, and what a template can't use, are nothing for the row.
+                ("postgres.gone[main, a, 10.0.0.5]", Value::Null),
+                ("postgres.when[main, a, 10.0.0.5]", Value::Null),
+                ("postgres.endless[main, a, 10.0.0.5]", Value::Null),
+                ("postgres.active[main, b, 7]", json!(false)),
+                ("postgres.lag[main, b, 7]", Value::Null),
+                ("postgres.sent[main, b, 7]", json!(0.0)),
+            ])
+        );
+        // What the query leaves out has no entry at all.
+        assert!(entries.iter().all(|entry| entry.metric != "postgres.later"));
+    }
+
+    #[test]
+    fn a_running_total_is_the_total_read_every_time() {
+        let query = query(&[], &["commits"]);
+        for total in [100.0, 130.0, 10.0] {
+            let rows = [row(&[("commits", Cell::Number(total))])];
+            let entries = read("pg", "main", &query, &rows, &names(&["commits"]), time());
+            assert_eq!(said(&entries), all(&[("pg.commits[main]", json!(total))]));
+        }
+    }
+
+    #[test]
+    fn a_run_with_no_rows_says_nothing_of_each_column_for_the_database() {
+        let query = query(&["slot"], &["sent"]);
+        // Its rows had these before, and its work names its running total.
+        let columns = columns(&query, &names(&["active", "lag"]));
+        assert_eq!(columns, ["active", "lag", "sent"]);
+        let entries = read("postgres", "main", &query, &[], &columns, time());
+        assert_eq!(
+            entries,
+            [
+                nothing("postgres.active", &["main"], time()),
+                nothing("postgres.lag", &["main"], time()),
+                nothing("postgres.sent", &["main"], time()),
+            ]
+        );
+    }
+
+    /// A row whose label is empty can't be told from the database alone, so it's
+    /// left out, and a column only it had is still said something of.
+    #[test]
+    fn a_column_no_series_has_is_nothing_for_the_database() {
+        let query = query(&["name"], &[]);
+        let rows = [row(&[("name", Cell::Null), ("size", Cell::Number(1.0))])];
+        let entries = read("pg", "main", &query, &rows, &names(&["size"]), time());
+        assert_eq!(entries, [nothing("pg.size", &["main"], time())]);
+    }
+
+    #[test]
+    fn a_run_that_failed_is_its_error_on_each_column_for_the_database() {
+        let columns = names(&["active", "lag"]);
+        let entries = failed("postgres", "main", &columns, "permission denied", time());
+        assert_eq!(
+            said(&entries),
+            all(&[
+                (
+                    "postgres.active[main]",
+                    json!({ "error": "permission denied" })
+                ),
+                (
+                    "postgres.lag[main]",
+                    json!({ "error": "permission denied" })
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_statement_whose_columns_are_named_reads_only_those() {
+        let mut query = query(&["channel"], &["sent"]);
+        query.columns = [
+            ("channel", "Channel_Name"),
+            ("lag", "Seconds_Behind_Source"),
+            ("later", "Later"),
+            ("_helper", "Helper"),
+        ]
+        .into_iter()
+        .map(|(name, column)| (name.to_string(), column.to_string()))
+        .collect();
+        // Not what its rows had, nor a total it doesn't name, nor a label or what
+        // it leaves out.
+        assert_eq!(columns(&query, &names(&["other"])), ["lag", "_helper"]);
+    }
+
+    #[test]
+    fn a_select_reads_what_its_rows_last_had_and_its_running_totals() {
+        let query = query(&["slot"], &["sent", "later"]);
+        assert_eq!(columns(&query, &[]), ["sent"]);
+        let rows = [row(&[
+            ("slot", Cell::Text("a".into())),
+            ("lag", Cell::Null),
+            ("sent", Cell::Number(1.0)),
+            ("later", Cell::Number(1.0)),
+            ("instance", Cell::Text("x".into())),
+        ])];
+        let seen = seen(&query, &rows).unwrap();
+        assert_eq!(seen, ["lag", "sent"]);
+        assert_eq!(columns(&query, &seen), ["lag", "sent"]);
+        // No rows say nothing of what its columns are.
+        assert_eq!(super::seen(&query, &[]), None);
+    }
+
+    /// A column whose name can't be a metric's has no entry, whatever it's read
+    /// from, rather than one the server would refuse.
+    #[test]
+    fn a_column_has_an_entry_only_if_its_name_can_be_a_metrics() {
+        let query = query(&[], &[]);
+        let rows = [row(&[
+            ("connections", Cell::Number(3.0)),
+            ("_leader", Cell::Number(100.0)),
+            ("Mixed Case", Cell::Number(1.0)),
+        ])];
+        let columns = columns(&query, &seen(&query, &rows).unwrap());
+        let entries = read("mongodb", "main", &query, &rows, &columns, time());
+        let read: Vec<&str> = entries.iter().map(|entry| entry.metric.as_str()).collect();
+        let named = [
+            "mongodb.connections",
+            "mongodb._leader",
+            "mongodb.Mixed Case",
+        ];
+        let wanted: Vec<&str> = named
+            .into_iter()
+            .filter(|name| is_metric_name(name))
+            .collect();
+        assert_eq!(read, wanted);
+        assert!(read.contains(&"mongodb.connections"));
+        assert_eq!(
+            failed("mongodb", "main", &columns, "no", time()).len(),
+            wanted.len()
+        );
+    }
+
+    #[test]
+    fn whether_a_database_is_up_is_a_yes_or_a_no() {
+        assert_eq!(
+            said(&up("pg", "main", true, time())),
+            all(&[("pg.up[main]", json!(true))])
+        );
+        assert_eq!(
+            said(&up("pg", "main", false, time())),
+            all(&[("pg.up[main]", json!(false))])
+        );
+    }
+
+    #[test]
+    fn what_an_account_may_do_is_a_yes_or_a_no_each_or_why_it_could_not_be_read() {
+        let account = Privileges {
+            writes: true,
+            ..Privileges::default()
+        };
+        assert_eq!(
+            said(&super::account("main", Ok(&account), time())),
+            all(&[
+                ("database_account.overprivileged[main]", json!(true)),
+                ("database_account.superuser[main]", json!(false)),
+                ("database_account.writes[main]", json!(true)),
+                ("database_account.manages[main]", json!(false)),
+                ("database_account.server_files[main]", json!(false)),
+            ])
+        );
+        let unread = super::account("main", Err("permission denied"), time());
+        assert_eq!(unread.len(), ACCOUNT_METRICS.len());
+        for (entry, metric) in unread.iter().zip(ACCOUNT_METRICS) {
+            assert_eq!(entry.metric, metric);
+            assert_eq!(entry.series, ["main"]);
+            assert_eq!(
+                entry.reading,
+                Reading::Error("permission denied".to_string())
+            );
+        }
+    }
+
+    fn work() -> TemplateWork {
+        let mut lag = query(&["slot"], &["sent"]);
+        lag.key = "lag".to_string();
+        let mut sessions = query(&[], &[]);
+        sessions.key = "sessions".to_string();
+        TemplateWork {
+            template: "pg".to_string(),
+            database: Some("main".to_string()),
+            discover: Vec::new(),
+            queries: vec![lag, sessions],
+            counters: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_database_that_could_not_be_reached_is_why_on_every_querys_metrics() {
+        let seen = BTreeMap::from([("sessions".to_string(), names(&["connections"]))]);
+        let runs = unreachable(&work(), "main", &seen, "connection refused", time());
+        let said: Vec<(&str, Vec<(String, Value)>)> = runs
+            .iter()
+            .map(|(query, entries)| (query.as_str(), said(entries)))
+            .collect();
+        let error = json!({ "error": "connection refused" });
+        assert_eq!(
+            said,
+            [
+                ("lag", all(&[("pg.sent[main]", error.clone())])),
+                ("sessions", all(&[("pg.connections[main]", error)])),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_templates_metrics_are_whether_it_is_up_and_its_queries_columns() {
+        assert_eq!(metrics(&work(), &BTreeMap::new()), ["pg.sent", "pg.up"]);
+        let seen = BTreeMap::from([
+            ("lag".to_string(), names(&["lag", "sent"])),
+            ("sessions".to_string(), names(&["connections", "_hidden"])),
+        ]);
+        let wanted: Vec<&str> = ["pg._hidden", "pg.connections", "pg.lag", "pg.sent", "pg.up"]
+            .into_iter()
+            .filter(|name| is_metric_name(name))
+            .collect();
+        assert_eq!(metrics(&work(), &seen), wanted);
+    }
+
+    /// An entry speaks for every series its own starts, so one with no series
+    /// would speak for other databases too.
+    #[test]
+    fn nothing_is_ever_said_without_the_database() {
+        let query = query(&["slot"], &["sent"]);
+        let rows = [row(&[
+            ("slot", Cell::Text("a".into())),
+            ("sent", Cell::Number(1.0)),
+        ])];
+        let columns = names(&["sent", "lag"]);
+        let account = Privileges::default();
+        let every = [
+            read("pg", "main", &query, &rows, &columns, time()),
+            read("pg", "main", &query, &[], &columns, time()),
+            failed("pg", "main", &columns, "no", time()),
+            up("pg", "main", false, time()),
+            super::account("main", Ok(&account), time()),
+            super::account("main", Err("no"), time()),
+        ];
+        for entry in every.iter().flatten() {
+            assert_eq!(entry.series.first().map(String::as_str), Some("main"));
+        }
+    }
+}

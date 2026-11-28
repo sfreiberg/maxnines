@@ -159,6 +159,22 @@ pub const fn metrics_of<const METRICS: usize>(
     metrics
 }
 
+/// A template's metric for one of the columns or counters it reads,
+/// `<its key>.<name>`, or nothing for a name that can't be a metric's, which has
+/// no entries.
+pub fn template_metric(template: &str, name: &str) -> Option<String> {
+    let metric = format!("{template}.{name}");
+    if maxnines_protocol::entries::is_metric_name(&metric) {
+        return Some(metric);
+    }
+    tracing::debug!(
+        template,
+        name,
+        "what a template reads can't be a metric's name, so it has no entry"
+    );
+    None
+}
+
 /// Metric names as a collector says them.
 pub fn names(metrics: &[&str]) -> Vec<String> {
     metrics.iter().map(|metric| metric.to_string()).collect()

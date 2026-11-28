@@ -15,6 +15,13 @@
 //! found under `discovered`, which the server uses to work out what to read next,
 //! and each database's account under `database_accounts`.
 //!
+//! The same readings are kept as entries too, as [`super::entries`] says them, for
+//! [`Reader::read`] to hand over apart from the above: the newest run of each
+//! query, whether the database answered, and its account, each with the time it
+//! was read, and each handed over once. Every run says its errors, not only the
+//! first to have them, and a database that can't be reached is that error on
+//! everything every query there reads.
+//!
 //! New work changes each task only as much as its work changed: one whose work is
 //! the same carries on, and one whose work changed keeps its connection, what it
 //! found, and the running totals of each query whose SQL is the same. One whose
@@ -25,6 +32,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use anyhow::Result;
+use chrono::{DateTime, Utc};
+use maxnines_protocol::entries::Entry;
 use maxnines_protocol::templates::work::{
     ACCOUNT, ACCOUNTS, CONNECTING, DISCOVERED, Discovered, ERRORS, TemplateErrors, TemplateWork,
     check_statement, collector_of, error_text, part_name,
@@ -37,7 +46,8 @@ use tokio::time::{Instant, sleep_until};
 use tracing::warn;
 
 use super::{
-    INSTANCE_LABEL, Privileges, Session, Totals, discovered, from_reply, metric_rows, picked,
+    INSTANCE_LABEL, Privileges, Session, Totals, discovered, entries, from_reply, metric_rows,
+    picked,
 };
 use crate::databases::{Database, TIMEOUT};
 use crate::jitter;
@@ -55,6 +65,26 @@ struct Read {
     accounts: BTreeMap<String, Privileges>,
     /// What's going wrong, for each template and database whose errors changed.
     errors: Vec<TemplateErrors>,
+    /// The entries of the newest run of each part of a template's reading of a
+    /// database, by template, database and part, until they're handed over. Kept
+    /// apart from the rows above, so taking either leaves the other.
+    runs: BTreeMap<(String, String, Part), Vec<Entry>>,
+    /// The entries of the newest reading of each database's account, by the
+    /// database's name, until they're handed over.
+    account_runs: BTreeMap<String, Vec<Entry>>,
+    /// The columns each query's rows last had, by template and database and then
+    /// the query's key, which is how a SELECT's metrics are known.
+    seen: BTreeMap<(String, String), BTreeMap<String, Vec<String>>>,
+}
+
+/// A part of a template's reading of a database that's read, and said as
+/// entries, on its own.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    /// Whether the database answered.
+    Up,
+    /// One query, by its key.
+    Query(String),
 }
 
 impl Read {
@@ -180,6 +210,8 @@ pub struct Reader {
     /// Why each template and database that can't be read can't, as last said, so
     /// it's said once until it changes.
     unreadable: HashMap<(String, String), String>,
+    /// What's read now, by template and database.
+    work: BTreeMap<(String, String), TemplateWork>,
     /// Each database's connection, by name, as long as a task reads it.
     sessions: HashMap<String, (Database, Weak<tokio::sync::Mutex<Shared>>)>,
 }
@@ -236,10 +268,21 @@ impl Reader {
         });
         {
             let mut read = self.results.lock();
+            let reads = |database: &String| wanted.keys().any(|(_, name)| name == database);
             read.up.retain(|key, _| wanted.contains_key(key));
-            read.accounts
-                .retain(|database, _| wanted.keys().any(|(_, name)| name == database));
+            read.accounts.retain(|database, _| reads(database));
+            read.runs.retain(|(template, database, part), _| {
+                wanted
+                    .get(&(template.clone(), database.clone()))
+                    .is_some_and(|work| part.is_of(work))
+            });
+            read.account_runs.retain(|database, _| reads(database));
+            read.seen.retain(|key, _| wanted.contains_key(key));
         }
+        self.work = wanted
+            .iter()
+            .map(|(key, work)| (key.clone(), (*work).clone()))
+            .collect();
 
         for (key, one) in wanted {
             if let Some(task) = self.tasks.get(&key) {
@@ -290,6 +333,69 @@ impl Reader {
         }
     }
 
+    /// Every metric what's read now can say something of: for each template and
+    /// database, whether it's up and its queries' columns, as far as they're
+    /// known, and what each database's account may do.
+    pub fn metrics(&self) -> Vec<String> {
+        let read = self.results.lock();
+        let none = BTreeMap::new();
+        let mut metrics: Vec<String> = self
+            .work
+            .iter()
+            .flat_map(|(key, work)| entries::metrics(work, read.seen.get(key).unwrap_or(&none)))
+            .collect();
+        if !self.work.is_empty() {
+            metrics.extend(entries::ACCOUNT_METRICS.map(String::from));
+        }
+        metrics.sort_unstable();
+        metrics.dedup();
+        metrics
+    }
+
+    /// What's been read since this was last asked, as entries, each with the time
+    /// it was read, and none twice: nothing before anything's been read. A
+    /// database that can't be said has no run to be read at, so it says why now,
+    /// at `time`, every time. Taking a sample's rows leaves these, and this leaves
+    /// those.
+    pub fn read(&self, time: DateTime<Utc>) -> Vec<Entry> {
+        let (runs, accounts) = {
+            let mut read = self.results.lock();
+            (
+                std::mem::take(&mut read.runs),
+                std::mem::take(&mut read.account_runs),
+            )
+        };
+        // Only what's still read, as a run may have finished as its work changed.
+        let mut all: Vec<Entry> = runs
+            .into_iter()
+            .filter(|((template, database, part), _)| {
+                self.work
+                    .get(&(template.clone(), database.clone()))
+                    .is_some_and(|work| part.is_of(work))
+            })
+            .flat_map(|(_, entries)| entries)
+            .collect();
+        let read = |database: &String| self.work.keys().any(|(_, name)| name == database);
+        all.extend(
+            accounts
+                .into_iter()
+                .filter(|(database, _)| read(database))
+                .flat_map(|(_, entries)| entries),
+        );
+        let none = BTreeMap::new();
+        for (key, work) in &self.work {
+            let Some(error) = self.unreadable.get(key) else {
+                continue;
+            };
+            let (template, database) = key;
+            all.extend(entries::up(template, database, false, time));
+            let error = error_text(error);
+            let queries = entries::unreachable(work, database, &none, &error, time);
+            all.extend(queries.into_iter().flat_map(|(_, entries)| entries));
+        }
+        all
+    }
+
     /// The connection to `name` that the templates reading it share, made anew if
     /// none reads it or it's somewhere else now.
     fn shared(&mut self, name: &str, database: &Database) -> Arc<tokio::sync::Mutex<Shared>> {
@@ -307,6 +413,16 @@ impl Reader {
                 .insert(name.to_string(), (database.clone(), weak));
             shared
         })
+    }
+}
+
+impl Part {
+    /// Whether `work` still has this read.
+    fn is_of(&self, work: &TemplateWork) -> bool {
+        match self {
+            Self::Up => true,
+            Self::Query(key) => work.queries.iter().any(|query| query.key == *key),
+        }
     }
 }
 
@@ -336,10 +452,22 @@ impl DiscoverAt {
     }
 }
 
-/// When one query runs next, and its running totals.
+/// When one query runs next, its running totals, and the columns its rows last
+/// had, which its entries are for when it gives no rows or fails.
 struct QueryAt {
     at: Instant,
     totals: Totals,
+    seen: Vec<String>,
+}
+
+impl QueryAt {
+    fn new(at: Instant) -> Self {
+        Self {
+            at,
+            totals: Totals::default(),
+            seen: Vec::new(),
+        }
+    }
 }
 
 /// Where a database's task is with what it was told, carried over when it's told
@@ -401,30 +529,19 @@ impl Schedule {
                         .queries
                         .iter()
                         .position(|old| old.key == query.key && old.sql == query.sql)?;
-                    let kept = std::mem::replace(
-                        &mut before.queries[index],
-                        QueryAt {
-                            at: now,
-                            totals: Totals::default(),
-                        },
-                    );
+                    let kept = std::mem::replace(&mut before.queries[index], QueryAt::new(now));
                     let old = before.work.queries[index].interval.unwrap_or(before.every);
-                    // Its totals carry on; it keeps its time unless that changed.
+                    // Its totals carry on, and what its rows had; it keeps its time
+                    // unless that changed.
                     let at = match old == interval {
                         true => kept.at,
                         false => now + jitter(interval.min(every)),
                     };
-                    Some(QueryAt {
-                        at,
-                        totals: kept.totals,
-                    })
+                    Some(QueryAt { at, ..kept })
                 });
                 // A new one starts at a random point in its first interval, as
                 // samples do.
-                same.unwrap_or_else(|| QueryAt {
-                    at: now + jitter(interval.min(every)),
-                    totals: Totals::default(),
-                })
+                same.unwrap_or_else(|| QueryAt::new(now + jitter(interval.min(every))))
             })
             .collect();
         Self {
@@ -485,15 +602,25 @@ async fn run(
         let mut discovered_now = false;
         let mut account = None;
         let mut rows = Vec::new();
+        // What this round says as entries: each query that ran, the account if it
+        // was read, and why the database couldn't be reached if it couldn't.
+        let mut runs: Vec<(Part, Vec<Entry>)> = Vec::new();
+        let mut account_run = None;
+        let mut unreached: Option<(String, DateTime<Utc>)> = None;
+        // Whether anything was asked of the database, so whether it answers was
+        // found out rather than remembered.
+        let mut asked = false;
         // One try at reaching it each time the wait runs out, whatever's due.
         let reachable = session.is_up() || {
             if now >= retry_at {
+                asked = true;
                 match session.open(TIMEOUT).await {
                     Ok(()) => {
                         retry = FIRST_RETRY;
                         errors.remove(CONNECTING);
                     }
                     Err(error) => {
+                        unreached = Some((said_of(&error), read_now()));
                         note(work, &database, CONNECTING, &error, &mut errors);
                         retry_at = Instant::now() + retry;
                         retry = (retry * 2).min(MAX_RETRY);
@@ -515,12 +642,19 @@ async fn run(
             let account_due = account_read
                 .is_none_or(|(on, at)| on != session.connections() || now >= at + ACCOUNT_EVERY);
             if account_at <= now && session.is_up() && account_due {
+                asked = true;
                 match session.privileges().await {
                     Ok(privileges) => {
+                        account_run =
+                            Some(entries::account(&database, Ok(&privileges), read_now()));
                         account = Some(privileges);
                         errors.remove(ACCOUNT);
                     }
-                    Err(error) => note(work, &database, ACCOUNT, &error, &mut errors),
+                    Err(error) => {
+                        let why = said_of(&error);
+                        account_run = Some(entries::account(&database, Err(&why), read_now()));
+                        note(work, &database, ACCOUNT, &error, &mut errors);
+                    }
                 }
                 *account_read = Some((session.connections(), now));
                 account_at = now + ACCOUNT_EVERY;
@@ -536,6 +670,7 @@ async fn run(
                 if block.at > now || !session.is_up() {
                     continue;
                 }
+                asked = true;
                 match session.run(sql, TIMEOUT).await {
                     Ok(rows) => {
                         let rows = from_reply(rows, &discover.columns, None);
@@ -560,26 +695,40 @@ async fn run(
                     continue;
                 }
                 at.at = now + query.interval.unwrap_or(every);
+                asked = true;
                 let ran = match check_statement(&query.key, &query.sql) {
                     Ok(()) => session.run(&query.sql, TIMEOUT).await,
                     Err(refused) => Err(refused),
                 };
-                match ran {
+                // When it was read, which everything this run says has.
+                let time = read_now();
+                let run = match ran {
                     Ok(read) => {
                         let read = picked(read, query);
                         rows.extend(metric_rows(&read, query, &database, &mut at.totals));
                         errors.remove(&part_name("query", &query.key));
+                        if let Some(seen) = entries::seen(query, &read) {
+                            at.seen = seen;
+                        }
+                        let columns = entries::columns(query, &at.seen);
+                        entries::read(&work.template, &database, query, &read, &columns, time)
                     }
                     Err(error) => {
                         let part = part_name("query", &query.key);
                         note(work, &database, &part, &error, &mut errors);
+                        let columns = entries::columns(query, &at.seen);
+                        let why = said_of(&error);
+                        entries::failed(&work.template, &database, &columns, &why, time)
                     }
-                }
+                };
+                runs.push((Part::Query(query.key.clone()), run));
                 check_at = now + every;
             }
             // Nothing ran for a while, so see that it still answers.
             if now >= check_at && session.is_up() {
+                asked = true;
                 if let Err(error) = session.ping(TIMEOUT).await {
+                    unreached = Some((said_of(&error), read_now()));
                     note(work, &database, CONNECTING, &error, &mut errors);
                 }
                 check_at = now + every;
@@ -588,6 +737,29 @@ async fn run(
                 retry_at = Instant::now() + retry;
                 retry = (retry * 2).min(MAX_RETRY);
             }
+        }
+        // What each query's rows last had, by its key.
+        let seen: BTreeMap<String, Vec<String>> = work
+            .queries
+            .iter()
+            .zip(query_at.iter())
+            .filter(|(_, at)| !at.seen.is_empty())
+            .map(|(query, at)| (query.key.clone(), at.seen.clone()))
+            .collect();
+        // It couldn't be reached, so nothing any query reads could be read.
+        if let Some((why, time)) = &unreached
+            && !session.is_up()
+        {
+            let queries = entries::unreachable(work, &database, &seen, why, *time);
+            runs.extend(
+                queries
+                    .into_iter()
+                    .map(|(query, entries)| (Part::Query(query), entries)),
+            );
+        }
+        if asked {
+            let up = entries::up(&work.template, &database, session.is_up(), read_now());
+            runs.push((Part::Up, up));
         }
         // Said again whenever discovery ran, and when what was found changes as
         // what it's told to discover does.
@@ -608,6 +780,18 @@ async fn run(
             read.up.insert(key.clone(), session.is_up());
             if let Some(account) = account {
                 read.accounts.insert(database.clone(), account);
+            }
+            // The newest run of each in place of one not handed over yet, so what's
+            // kept is no more than what's read.
+            for (part, entries) in runs {
+                read.runs
+                    .insert((key.0.clone(), key.1.clone(), part), entries);
+            }
+            if let Some(entries) = account_run {
+                read.account_runs.insert(database.clone(), entries);
+            }
+            if read.seen.get(&key) != Some(&seen) {
+                read.seen.insert(key.clone(), seen);
             }
             // Only what's still read, as what it's told to read may have changed.
             errors.retain(|part, _| still_read(work, part));
@@ -656,6 +840,16 @@ async fn run(
     }
 }
 
+/// When something was just read.
+fn read_now() -> DateTime<Utc> {
+    maxnines_protocol::time::now()
+}
+
+/// An error as it's said, by an entry and among a template's errors alike.
+fn said_of(error: &anyhow::Error) -> String {
+    error_text(&format!("{error:#}"))
+}
+
 /// Whether what an error is about is still read by `work`.
 fn still_read(work: &TemplateWork, part: &str) -> bool {
     part == CONNECTING
@@ -679,7 +873,7 @@ fn note(
     error: &anyhow::Error,
     errors: &mut BTreeMap<String, String>,
 ) {
-    let text = error_text(&format!("{error:#}"));
+    let text = said_of(error);
     if errors.get(key) != Some(&text) {
         warn!(
             template = work.template,
@@ -697,6 +891,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use anyhow::anyhow;
+    use maxnines_collectors::entries::testing::{said, time};
+    use maxnines_protocol::entries::{EntryValue, Reading};
     use maxnines_protocol::templates::work::{DiscoverWork, QueryWork};
     use maxnines_protocol::{Check, CheckKind};
     use tokio::net::{TcpListener, TcpStream};
@@ -842,6 +1038,279 @@ mod tests {
                 "errors": { "connecting": "no database by that name" },
             }])
         );
+    }
+
+    /// Reads entries until `done` says it has what it waits for, with all it read.
+    async fn read_until(reader: &Reader, done: impl Fn(&[Entry]) -> bool) -> Vec<Entry> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut all = Vec::new();
+        loop {
+            all.extend(reader.read(time()));
+            if done(&all) {
+                return all;
+            }
+            assert!(Instant::now() < deadline, "{all:?}");
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The readings of a metric for `main` alone, in the order they were read.
+    fn readings<'a>(entries: &'a [Entry], metric: &str) -> Vec<&'a Reading> {
+        entries
+            .iter()
+            .filter(|entry| entry.metric == metric && entry.series == ["main"])
+            .map(|entry| &entry.reading)
+            .collect()
+    }
+
+    fn key() -> (String, String) {
+        ("pg".to_string(), "main".to_string())
+    }
+
+    #[test]
+    fn nothing_is_handed_over_before_anything_is_read() {
+        let mut reader = Reader::new();
+        assert_eq!(reader.read(time()), []);
+        assert!(reader.metrics().is_empty());
+        reader.work.insert(key(), work("main"));
+        assert_eq!(reader.read(time()), []);
+    }
+
+    #[test]
+    fn each_run_is_handed_over_once_and_apart_from_a_samples_rows() {
+        let mut reader = Reader::new();
+        reader.work.insert(key(), work("main"));
+        let up = entries::up("pg", "main", true, time());
+        let account = entries::account("main", Ok(&Privileges::default()), time());
+        let finish = |reader: &Reader| {
+            let mut read = reader.results.lock();
+            let part = |part: Part| ("pg".to_string(), "main".to_string(), part);
+            read.runs.insert(part(Part::Up), up.clone());
+            // A run of a query that's no longer read, as its work changed meanwhile.
+            let gone = entries::failed("pg", "main", &["old".to_string()], "no", time());
+            read.runs
+                .insert(part(Part::Query("gone".to_string())), gone);
+            read.account_runs
+                .insert("main".to_string(), account.clone());
+            read.account_runs
+                .insert("elsewhere".to_string(), account.clone());
+            let row = json!({ "labels": { "instance": "main" }, "backends": 1.0 });
+            read.rows.insert("pg".to_string(), vec![row]);
+        };
+        let both: Vec<Entry> = up.iter().chain(&account).cloned().collect();
+
+        // Entries first: each once, and the sample's rows are still there.
+        finish(&reader);
+        assert_eq!(reader.read(time()), both);
+        assert_eq!(reader.read(time()), []);
+        let output = Value::Object(reader.results().take());
+        assert_eq!(output["template.pg"][0]["backends"], 1.0);
+
+        // The sample's rows first: the entries are still there.
+        finish(&reader);
+        assert!(has(&Value::Object(reader.results().take()), "backends"));
+        assert!(!has(&Value::Object(reader.results().take()), "backends"));
+        assert_eq!(reader.read(time()), both);
+        assert_eq!(reader.read(time()), []);
+    }
+
+    /// A database the reader can't be told of has no run to read at, so it's said
+    /// each time entries are read, though a sample is told why only once.
+    #[tokio::test]
+    async fn a_database_that_can_not_be_said_says_why_on_every_metric_every_time() {
+        let mut reader = Reader::new();
+        let mut pg = work("nowhere");
+        pg.queries[0].labels = vec!["name".to_string()];
+        reader.update(&[pg], Duration::from_secs(1), &Handle::current(), |_| {
+            Err(anyhow!("no database by that name"))
+        });
+        let mut metrics: Vec<&str> = entries::ACCOUNT_METRICS.to_vec();
+        metrics.extend(["pg.commits", "pg.up"]);
+        metrics.sort_unstable();
+        assert_eq!(reader.metrics(), metrics);
+        let wanted = [
+            ("pg.up[nowhere]".to_string(), json!(false)),
+            (
+                "pg.commits[nowhere]".to_string(),
+                json!({ "error": "no database by that name" }),
+            ),
+        ];
+        assert_eq!(said(&reader.read(time())), wanted);
+        assert!(reader.results().take().contains_key(ERRORS));
+        assert_eq!(said(&reader.read(time())), wanted);
+        assert!(!reader.results().take().contains_key(ERRORS));
+
+        // No longer read, so no longer said.
+        reader.update(&[], Duration::from_secs(1), &Handle::current(), |_| {
+            Err(anyhow!("no database by that name"))
+        });
+        assert_eq!(reader.read(time()), []);
+        assert!(reader.metrics().is_empty());
+    }
+
+    /// Nothing can listen on port 0, so this database never answers.
+    #[tokio::test]
+    async fn a_database_that_does_not_answer_says_why_on_every_metric_every_try() {
+        let database = Database {
+            check: Check::new("main", CheckKind::Postgres, "127.0.0.1:0"),
+            credentials: Credentials::default(),
+        };
+        let mut both = work("main");
+        both.queries.push(QueryWork {
+            key: "sessions".to_string(),
+            sql: "SELECT count(*) AS sessions FROM pg_stat_activity".to_string(),
+            rows: None,
+            interval: Some(Duration::from_secs(3600)),
+            labels: Vec::new(),
+            columns: [("sessions".to_string(), "sessions".to_string())].into(),
+            totals: Vec::new(),
+            omit: Vec::new(),
+        });
+        let reader = reading(&[both], Duration::from_secs(3600), &database);
+        let results = reader.results();
+
+        // Two tries, each saying it of both queries' metrics, whenever they're due.
+        let tried = |entries: &[Entry], times: usize| {
+            ["pg.up", "pg.commits", "pg.sessions"]
+                .iter()
+                .all(|metric| readings(entries, metric).len() >= times)
+        };
+        let mut sample = Map::new();
+        let first = read_until(&reader, |entries| tried(entries, 1)).await;
+        sample.extend(results.take());
+        let mut all = read_until(&reader, |entries| tried(entries, 1)).await;
+        sample.extend(results.take());
+        all.splice(0..0, first);
+
+        assert!(all.iter().all(|entry| entry.series == ["main"]), "{all:?}");
+        for up in readings(&all, "pg.up") {
+            assert_eq!(*up, Reading::Value(EntryValue::Bool(false)));
+        }
+        let Reading::Error(why) = readings(&all, "pg.commits")[0] else {
+            panic!("{all:?}");
+        };
+        assert!(!why.trim().is_empty());
+        for metric in ["pg.commits", "pg.sessions"] {
+            let said = readings(&all, metric);
+            assert!(said.len() >= 2, "{all:?}");
+            for reading in said {
+                assert_eq!(*reading, Reading::Error(why.clone()), "{metric}");
+            }
+        }
+        // One try's entries have one time, which is when it was tried, not when
+        // they were asked for.
+        let times = |metric: &str| -> Vec<DateTime<Utc>> {
+            let of = all.iter().filter(|entry| entry.metric == metric);
+            of.map(|entry| entry.time).collect()
+        };
+        assert_eq!(times("pg.commits")[..2], times("pg.sessions")[..2]);
+        assert!(all.iter().all(|entry| entry.time != time()), "{all:?}");
+        // Its account was never read, so nothing is said of it.
+        assert!(all.iter().all(|entry| entry.metric.starts_with("pg.")));
+        // A sample is still told why once, however many tries there were.
+        assert_eq!(
+            sample[ERRORS],
+            json!([{ "template": "pg", "database": "main", "errors": { "connecting": why } }])
+        );
+        for entry in &all {
+            assert!(reader.metrics().contains(&entry.metric), "{entry:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_real_database_says_each_run_as_entries() {
+        let Some(database) = real(None) else {
+            return;
+        };
+        let every = Duration::from_millis(200);
+        let mut pg = work("main");
+        // One that fails every time, and one that never has rows.
+        let query = |key: &str, sql: &str, labels: &[&str], totals: &[&str]| QueryWork {
+            key: key.to_string(),
+            sql: sql.to_string(),
+            rows: None,
+            interval: None,
+            labels: labels.iter().map(|label| (*label).to_string()).collect(),
+            columns: Default::default(),
+            totals: totals.iter().map(|total| (*total).to_string()).collect(),
+            omit: Vec::new(),
+        };
+        pg.queries.push(query(
+            "broken",
+            "SELECT nope AS broken_total",
+            &[],
+            &["broken_total"],
+        ));
+        pg.queries.push(query(
+            "empty",
+            "SELECT 'a' AS slot, 1 AS retained_total, true AS active WHERE false",
+            &["slot"],
+            &["retained_total"],
+        ));
+        pg.queries.push(query(
+            "flags",
+            "SELECT true AS writable, NULL::int AS missing",
+            &[],
+            &[],
+        ));
+        let reader = reading(&[pg], every, &database);
+        let of = |entries: &[Entry], metric: &str| -> Vec<Entry> {
+            let of = entries.iter().filter(|entry| entry.metric == metric);
+            of.cloned().collect()
+        };
+        // Two runs of everything.
+        let all = read_until(&reader, |entries| {
+            ["pg.commits", "pg.broken_total", "pg.retained_total"]
+                .iter()
+                .all(|metric| of(entries, metric).len() >= 2)
+        })
+        .await;
+
+        // A row's columns under the database and its label, a running total as
+        // the total it is from the first run on.
+        let commits = of(&all, "pg.commits");
+        assert_eq!(commits[0].series, ["main", "postgres"]);
+        assert!(matches!(
+            commits[0].reading,
+            Reading::Value(EntryValue::Number(_))
+        ));
+        let backends = of(&all, "pg.backends");
+        assert_eq!(backends[0].time, commits[0].time);
+        // A yes or no is one, and a NULL is nothing for its series.
+        assert_eq!(
+            of(&all, "pg.writable")[0].reading,
+            Reading::Value(EntryValue::Bool(true))
+        );
+        assert_eq!(of(&all, "pg.missing")[0].reading, Reading::Nothing);
+        assert_eq!(of(&all, "pg.missing")[0].series, ["main"]);
+        // A query that fails says so every run, on the database alone.
+        for broken in of(&all, "pg.broken_total") {
+            assert_eq!(broken.series, ["main"]);
+            let Reading::Error(why) = &broken.reading else {
+                panic!("{broken:?}");
+            };
+            assert!(why.contains("nope"), "{why}");
+        }
+        // One with no rows says nothing of what it's known to read.
+        for empty in of(&all, "pg.retained_total") {
+            assert_eq!(empty.series, ["main"]);
+            assert_eq!(empty.reading, Reading::Nothing);
+        }
+        assert!(of(&all, "pg.active").is_empty());
+        for up in of(&all, "pg.up") {
+            assert_eq!(up.series, ["main"]);
+            assert_eq!(up.reading, Reading::Value(EntryValue::Bool(true)));
+        }
+        // The tests sign in as the throwaway server's superuser.
+        for metric in entries::ACCOUNT_METRICS {
+            let said = of(&all, metric);
+            assert_eq!(said.len(), 1, "{metric}");
+            assert_eq!(said[0].series, ["main"]);
+            assert_eq!(said[0].reading, Reading::Value(EntryValue::Bool(true)));
+        }
+        for entry in &all {
+            assert!(reader.metrics().contains(&entry.metric), "{entry:?}");
+        }
     }
 
     #[tokio::test]

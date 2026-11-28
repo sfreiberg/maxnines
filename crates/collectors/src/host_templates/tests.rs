@@ -4,6 +4,9 @@ use maxnines_protocol::templates::work::JoinWork;
 use serde_json::json;
 
 use super::*;
+use crate::entries::testing::{said, time};
+#[cfg(windows)]
+use maxnines_protocol::entries::Reading;
 
 fn metric(key: &str, counter: &str) -> CounterWork {
     CounterWork {
@@ -300,6 +303,255 @@ fn the_counters_a_block_reads_are_each_read_once() {
     );
 }
 
+fn all(pairs: &[(&str, Value)]) -> Vec<(String, Value)> {
+    pairs
+        .iter()
+        .map(|(name, value)| ((*name).to_string(), value.clone()))
+        .collect()
+}
+
+#[test]
+fn a_reads_entries_are_each_series_metrics_with_a_running_total_as_the_total() {
+    let mut work = block(
+        Instances::Labelled("site".to_string()),
+        vec![
+            metric("connections", "Current Connections"),
+            CounterWork {
+                total: true,
+                ..metric("requests", "Total Method Requests")
+            },
+        ],
+    );
+    work.exclude = vec!["Old".to_string()];
+    let read = readings(&[
+        (
+            "Current Connections",
+            &[("_Total", 9.0), ("Shop", 5.0), ("Old", 1.0), ("Blog", 3.0)],
+        ),
+        // One instance has nothing for it, and another nothing that's a number.
+        (
+            "Total Method Requests",
+            &[("_Total", 900.0), ("Shop", 500.0), ("Blog", f64::NAN)],
+        ),
+    ]);
+    // The same every read, as nothing is worked out from the read before.
+    for _ in 0..2 {
+        assert_eq!(
+            said(&entries("iis", &work, Ok(&read), &[], time())),
+            all(&[
+                ("iis.connections[Blog]", json!(3.0)),
+                ("iis.connections[Shop]", json!(5.0)),
+                ("iis.requests[Blog]", Value::Null),
+                ("iis.requests[Shop]", json!(500.0)),
+            ])
+        );
+    }
+}
+
+#[test]
+fn a_series_is_its_labels_values_in_the_order_the_server_names_them() {
+    // A pattern's groups in the order it has them, after any read from counters.
+    let mut work = block(
+        Instances::Pattern(r"^(?<site>[a-z]+)_(?<app>[a-z]+)$".to_string()),
+        vec![metric("requests", "Requests")],
+    );
+    work.groups = BTreeMap::from([("pid".to_string(), "ID Process".to_string())]);
+    assert_eq!(labels(&work), ["pid", "site", "app"]);
+    let read = readings(&[
+        ("Requests", &[("shop_cart", 2.0), ("odd", 1.0)]),
+        ("ID Process", &[("shop_cart", 41.0), ("odd", 7.0)]),
+    ]);
+    assert_eq!(
+        said(&entries("iis", &work, Ok(&read), &[], time())),
+        all(&[("iis.requests[41, shop, cart]", json!(2.0))])
+    );
+
+    // A group in both patterns is only for joining, and the other's groups label.
+    let mut joined = block(
+        Instances::Pattern(r"^w3wp:(?<pid>\d+)$".to_string()),
+        vec![metric("pool_memory", "Working Set - Private")],
+    );
+    joined.join = Some(JoinWork {
+        object: "W3SVC_W3WP".to_string(),
+        pattern: r"^(?<pid>\d+)_(?<pool>.+)$".to_string(),
+    });
+    assert_eq!(labels(&joined), ["pool"]);
+    let mut read = readings(&[(
+        "Working Set - Private",
+        &[("w3wp:41", 100.0), ("w3wp:52", 50.0), ("w3wp:99", 7.0)],
+    )]);
+    read.joined = ["41_shop", "52_shop"].map(String::from).to_vec();
+    assert_eq!(
+        said(&entries("iis", &joined, Ok(&read), &[], time())),
+        all(&[("iis.pool_memory[shop]", json!(150.0))])
+    );
+
+    // One instance, or a set with none, is one series with no labels.
+    let one = block(
+        Instances::One("_Total".to_string()),
+        vec![metric("connections", "Current Connections")],
+    );
+    assert!(labels(&one).is_empty());
+    let read = readings(&[("Current Connections", &[(ONLY, 9.0)])]);
+    assert_eq!(
+        said(&entries("iis", &one, Ok(&read), &[], time())),
+        all(&[("iis.connections", json!(9.0))])
+    );
+}
+
+#[test]
+fn a_block_with_no_instances_says_nothing_of_each_metric() {
+    let work = block(
+        Instances::Labelled("site".to_string()),
+        vec![
+            metric("connections", "Current Connections"),
+            metric("requests", "Requests"),
+        ],
+    );
+    let none = all(&[
+        ("iis.connections", Value::Null),
+        ("iis.requests", Value::Null),
+    ]);
+    // None but the total, and none at all.
+    let only_total = readings(&[("Current Connections", &[("_Total", 0.0)])]);
+    for read in [only_total, Readings::default()] {
+        assert_eq!(said(&entries("iis", &work, Ok(&read), &[], time())), none);
+    }
+}
+
+#[test]
+fn counters_that_could_not_be_read_are_why_on_the_metrics_they_would_have_been() {
+    let mut work = block(
+        Instances::Labelled("site".to_string()),
+        vec![
+            metric("connections", "Current Connections"),
+            metric("requests", "Requests"),
+        ],
+    );
+    let read = readings(&[("Current Connections", &[("Shop", 5.0)])]);
+
+    // A counter the host hasn't got is that metric's error, and the rest are read.
+    let lacking = ["Requests".to_string()];
+    assert_eq!(
+        said(&entries("iis", &work, Ok(&read), &lacking, time())),
+        all(&[
+            ("iis.connections[Shop]", json!(5.0)),
+            (
+                "iis.requests",
+                json!({ "error": r"Windows has no counter \W3SVC_W3WP(*)\Requests" })
+            ),
+        ])
+    );
+
+    // Without a counter its instances are labelled from, none of it can be read.
+    work.groups = BTreeMap::from([("pid".to_string(), "ID Process".to_string())]);
+    let lacking = ["ID Process".to_string()];
+    let why = json!({ "error": r"Windows has no counter \W3SVC_W3WP(*)\ID Process" });
+    assert_eq!(
+        said(&entries("iis", &work, Ok(&read), &lacking, time())),
+        all(&[("iis.connections", why.clone()), ("iis.requests", why)])
+    );
+
+    // Nor when its counters couldn't be opened at all, which is said every read.
+    for _ in 0..2 {
+        let why = "Windows wouldn't open a query for its counters";
+        assert_eq!(
+            said(&entries("iis", &work, Err(why), &[], time())),
+            all(&[
+                ("iis.connections", json!({ "error": why })),
+                ("iis.requests", json!({ "error": why })),
+            ])
+        );
+    }
+
+    // A pattern that isn't one reads nothing, and says so.
+    let bad = block(
+        Instances::Pattern("(".to_string()),
+        vec![metric("connections", "Current Connections")],
+    );
+    let said = said(&entries("iis", &bad, Ok(&read), &[], time()));
+    assert_eq!(said.len(), 1);
+    assert!(said[0].1["error"].is_string(), "{said:?}");
+}
+
+/// A metric whose name can't be one has no entry, rather than one the server
+/// would refuse.
+#[test]
+fn a_metric_has_entries_only_if_its_name_can_be_a_metrics() {
+    let work = block(
+        Instances::None,
+        vec![
+            metric("connections", "Current Connections"),
+            metric("Not One", "Requests"),
+        ],
+    );
+    let read = readings(&[
+        ("Current Connections", &[(ONLY, 5.0)]),
+        ("Requests", &[(ONLY, 7.0)]),
+    ]);
+    let read = said(&entries("iis", &work, Ok(&read), &[], time()));
+    assert_eq!(read, all(&[("iis.connections", json!(5.0))]));
+}
+
+/// A template on the host with one counters block that isn't due for an hour, so
+/// only what's put there is there to take.
+fn waiting(templates: &mut HostTemplates) -> &mut CountersAt {
+    let work = block(
+        Instances::Labelled("site".to_string()),
+        vec![metric("connections", "Current Connections")],
+    );
+    let later = Instant::now() + Duration::from_secs(3600);
+    let running = HostTemplate {
+        work: TemplateWork {
+            template: "iis".to_string(),
+            database: None,
+            discover: Vec::new(),
+            queries: Vec::new(),
+            counters: vec![work.clone()],
+        },
+        discover_at: Vec::new(),
+        said: None,
+        said_errors: Some(BTreeMap::new()),
+        unsent_found: None,
+        unsent_errors: None,
+        counters: vec![CountersAt::new(&work, later)],
+    };
+    templates.templates.insert("iis".to_string(), running);
+    let running = templates.templates.get_mut("iis").unwrap();
+    &mut running.counters[0]
+}
+
+#[test]
+fn a_read_is_handed_over_once_as_entries_and_apart_from_a_samples_rows() {
+    let mut templates = HostTemplates::default();
+    let every = Duration::from_secs(10);
+    // Nothing before anything's read.
+    waiting(&mut templates);
+    assert_eq!(templates.read(every, time()), []);
+    assert_eq!(templates.metrics(), ["iis.connections"]);
+
+    let read = readings(&[("Current Connections", &[("Shop", 5.0)])]);
+    let finish = |templates: &mut HostTemplates| {
+        let counters = waiting(templates);
+        counters.rows = rows(&counters.work, &read, &mut Totals::default());
+        counters.entries = entries("iis", &counters.work, Ok(&read), &[], time());
+    };
+    let wanted = all(&[("iis.connections[Shop]", json!(5.0))]);
+
+    // Entries first: once, and the sample's rows are still there.
+    finish(&mut templates);
+    assert_eq!(said(&templates.read(every, time())), wanted);
+    assert_eq!(templates.read(every, time()), []);
+    assert_eq!(templates.collect(every).rows["iis"].len(), 1);
+    assert!(templates.collect(every).rows.is_empty());
+
+    // The sample's rows first: the entries are still there.
+    finish(&mut templates);
+    assert_eq!(templates.collect(every).rows["iis"].len(), 1);
+    assert_eq!(said(&templates.read(every, time())), wanted);
+    assert_eq!(templates.read(every, time()), []);
+}
+
 #[cfg(not(windows))]
 #[test]
 fn elsewhere_nothing_is_read_for_templates_on_the_host() {
@@ -317,6 +569,8 @@ fn elsewhere_nothing_is_read_for_templates_on_the_host() {
     templates.update(&[work]);
     let read = templates.collect(Duration::from_secs(10));
     assert!(read.rows.is_empty() && read.discovered.is_empty());
+    assert_eq!(templates.read(Duration::from_secs(10), time()), []);
+    assert!(templates.metrics().is_empty());
 }
 
 /// What a Windows host has: its own processor's counters, and a registry value
@@ -424,6 +678,38 @@ fn this_host_reads_counters_counter_sets_and_the_registry() {
     let again = templates.collect(Duration::ZERO);
     assert!(again.discovered.is_empty());
     assert!(!again.rows["win"].is_empty());
+
+    // The same reads as entries, which the samples above left: a series for each
+    // core, memory with none, and a process by the core it's joined to.
+    let entries = templates.read(Duration::ZERO, time());
+    let of = |metric: &str| -> Vec<&Entry> {
+        let of = entries.iter().filter(|entry| entry.metric == metric);
+        of.collect()
+    };
+    let busy = of("win.busy");
+    assert!(!busy.is_empty(), "{entries:?}");
+    assert!(
+        busy.iter()
+            .all(|entry| entry.series.len() == 1 && entry.series[0] != TOTAL),
+        "{entries:?}"
+    );
+    let available = of("win.available");
+    assert_eq!(available.len(), 1, "{entries:?}");
+    assert!(available[0].series.is_empty(), "{entries:?}");
+    assert!(
+        matches!(available[0].reading, Reading::Value(_)),
+        "{entries:?}"
+    );
+    assert!(
+        of("win.threads").iter().any(|entry| entry.series == ["0"]),
+        "{entries:?}"
+    );
+    assert!(entries.iter().all(|entry| entry.time == time()));
+    for entry in &entries {
+        assert!(templates.metrics().contains(&entry.metric), "{entry:?}");
+    }
+    // And a sample's rows are still there after them.
+    assert!(!templates.collect(Duration::ZERO).rows["win"].is_empty());
 
     // A discover block that changed runs at once, and what it found before goes.
     let mut changed = work.clone();

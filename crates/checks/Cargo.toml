@@ -18,6 +18,9 @@ hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 # The columns a template's MongoDB query names, in order, as the protocol sends them.
 indexmap = "2.14.2"
+# The entries a template's reading is said as, built as every collector's are. The
+# agent and the server both have it already, so nothing new is built.
+maxnines-collectors.workspace = true
 maxnines-protocol.workspace = true
 # Spreading out when reads start, as the agent already does with the same version.
 rand = "0.10"
@@ -66,4 +69,5 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Network
 fake-unifi = ["dep:rcgen"]
 
 [dev-dependencies]
+maxnines-collectors = { workspace = true, features = ["testing"] }
 rcgen = "0.14"

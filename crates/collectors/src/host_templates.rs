@@ -15,17 +15,27 @@
 //! running total is sent as its change since the last read. Each row says which
 //! counters block it's from.
 //!
+//! Each read of a counters block is kept as entries too, for [`HostTemplates::read`]
+//! to hand over apart from a sample's rows: each metric as `<template>.<metric>`,
+//! each series by its labels' values, a running total as the total read, and why
+//! on each metric whose counter couldn't be read, every read rather than once.
+//!
 //! Other systems have none of this, so an agent on one reads nothing for them.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
+use maxnines_protocol::entries::Entry;
+use maxnines_protocol::templates::named_groups;
 use maxnines_protocol::templates::work::{
     CounterWork, CountersWork, Discovered, Instances, MAX_INSTANCES, QUERY_FIELD, TemplateErrors,
     TemplateWork, error_text, part_name,
 };
 use regex_lite::Regex;
 use serde_json::{Map, Value, json};
+
+use crate::entries::{Entries, template_metric};
 
 /// The instance a counter set with none, or the one instance read, is read as.
 pub const ONLY: &str = "";
@@ -56,19 +66,72 @@ const TOTAL_MISSES: u32 = 5;
 /// One counters block's rows: each series' metrics, labelled, with which block
 /// they're from. Instances it doesn't read or can't label give nothing.
 pub fn rows(work: &CountersWork, readings: &Readings, totals: &mut Totals) -> Vec<Value> {
+    // The server checks patterns, so there's nothing to read with one that's bad.
+    let Some(series) = series(work, readings) else {
+        return Vec::new();
+    };
+
+    let mut read = Vec::with_capacity(series.len());
+    let mut seen = HashSet::new();
+    for (labels, metrics) in series {
+        let key = serde_json::to_string(&labels).unwrap_or_default();
+        let mut row = Map::new();
+        for metric in &work.metrics {
+            let Some(value) = metrics.get(&metric.key).copied() else {
+                continue;
+            };
+            if metric.total {
+                let total = format!("{key}\n{}", metric.key);
+                let last = totals
+                    .0
+                    .insert(total.clone(), (value, 0))
+                    .map(|(last, _)| last);
+                seen.insert(total);
+                match last {
+                    // A total that went down started again from nothing.
+                    Some(last) => row.insert(
+                        metric.key.clone(),
+                        json!(if value >= last { value - last } else { value }),
+                    ),
+                    None => continue,
+                };
+            } else {
+                row.insert(metric.key.clone(), json!(value));
+            }
+        }
+        if !row.is_empty() {
+            row.insert("labels".to_string(), json!(labels));
+            row.insert(QUERY_FIELD.to_string(), json!(work.key));
+            read.push(Value::Object(row));
+        }
+    }
+    // One that missed a read, as a counter can, keeps its last reading for a while,
+    // so what happened meanwhile isn't lost when it's back.
+    totals.0.retain(|total, (_, misses)| {
+        if !seen.contains(total) {
+            *misses += 1;
+        }
+        *misses <= TOTAL_MISSES
+    });
+    read
+}
+
+/// A series' labels, by name, and each of its metrics' values as read, by key.
+type Series = BTreeMap<BTreeMap<String, String>, BTreeMap<String, f64>>;
+
+/// Each series a counters block read: its labels, and each metric's value as its
+/// counter gave it, instances with the same labels added up or the highest taken.
+/// Nothing for a block whose pattern isn't a regular expression.
+fn series(work: &CountersWork, readings: &Readings) -> Option<Series> {
     let pattern = match &work.instances {
-        Instances::Pattern(pattern) => match Regex::new(pattern) {
-            Ok(regex) => Some(regex),
-            // The server checks patterns, so there's nothing to read with one that's bad.
-            Err(_) => return Vec::new(),
-        },
+        Instances::Pattern(pattern) => Some(Regex::new(pattern).ok()?),
         _ => None,
     };
     let join = match &work.join {
-        Some(join) => match Regex::new(&join.pattern) {
-            Ok(regex) => Some(joined_labels(&regex, &readings.joined)),
-            Err(_) => return Vec::new(),
-        },
+        Some(join) => {
+            let regex = Regex::new(&join.pattern).ok()?;
+            Some(joined_labels(&regex, &readings.joined))
+        }
         None => None,
     };
     let every_instance = matches!(
@@ -98,7 +161,7 @@ pub fn rows(work: &CountersWork, readings: &Readings, totals: &mut Totals) -> Ve
         }
     }
 
-    let mut series: BTreeMap<BTreeMap<String, String>, BTreeMap<String, f64>> = BTreeMap::new();
+    let mut series = Series::new();
     for name in names {
         if every_instance && name == TOTAL || work.exclude.contains(name) {
             continue;
@@ -148,50 +211,93 @@ pub fn rows(work: &CountersWork, readings: &Readings, totals: &mut Totals) -> Ve
                 .or_insert(value);
         }
     }
+    Some(series)
+}
 
-    let mut read = Vec::with_capacity(series.len());
-    let mut seen = HashSet::new();
-    for (labels, metrics) in series {
-        let key = serde_json::to_string(&labels).unwrap_or_default();
-        let mut row = Map::new();
-        for metric in &work.metrics {
-            let Some(value) = metrics.get(&metric.key).copied() else {
-                continue;
-            };
-            if metric.total {
-                let total = format!("{key}\n{}", metric.key);
-                let last = totals
-                    .0
-                    .insert(total.clone(), (value, 0))
-                    .map(|(last, _)| last);
-                seen.insert(total);
-                match last {
-                    // A total that went down started again from nothing.
-                    Some(last) => row.insert(
-                        metric.key.clone(),
-                        json!(if value >= last { value - last } else { value }),
-                    ),
-                    None => continue,
-                };
-            } else {
-                row.insert(metric.key.clone(), json!(value));
-            }
+/// The labels a counters block's series have, in the order the server names them:
+/// the label, or the groups read from counters, then the pattern's, less those only
+/// for joining, then the groups only the joined counter set's pattern has.
+pub fn labels(work: &CountersWork) -> Vec<String> {
+    let mut own: Vec<String> = match &work.instances {
+        Instances::Labelled(label) => return vec![label.clone()],
+        _ => work.groups.keys().cloned().collect(),
+    };
+    if let Instances::Pattern(pattern) = &work.instances {
+        own.extend(named_groups(pattern).unwrap_or_default());
+    }
+    let Some(join) = &work.join else {
+        return own;
+    };
+    let theirs = named_groups(&join.pattern).unwrap_or_default();
+    let mut labels: Vec<String> = own
+        .iter()
+        .filter(|name| !theirs.contains(name))
+        .cloned()
+        .collect();
+    labels.extend(theirs.iter().filter(|name| !own.contains(name)).cloned());
+    labels
+}
+
+/// What's said of a counter the host hasn't got.
+fn no_counter(work: &CountersWork, counter: &str) -> String {
+    format!("Windows has no counter {}", path(work, counter))
+}
+
+/// One read of a template's counters block, at `time`, as entries: each metric's
+/// value for each series, by its labels' values in the order [`labels`] has them,
+/// a running total as the total read. `read` is what its counters gave, or why
+/// they couldn't be read at all, and `lacking` the counters the host hasn't got.
+/// What couldn't be read is why, on each metric it would have been, and a metric
+/// no instance had anything for is nothing.
+pub fn entries(
+    template: &str,
+    work: &CountersWork,
+    read: Result<&Readings, &str>,
+    lacking: &[String],
+    time: DateTime<Utc>,
+) -> Vec<Entry> {
+    let metrics: Vec<(String, &CounterWork)> = work
+        .metrics
+        .iter()
+        .filter_map(|metric| Some((template_metric(template, &metric.key)?, metric)))
+        .collect();
+    let mut entries = Entries::at(time);
+    let failed = |mut entries: Entries, why: &str| {
+        for (name, _) in &metrics {
+            entries.error(name, &[], why);
         }
-        if !row.is_empty() {
-            row.insert("labels".to_string(), json!(labels));
-            row.insert(QUERY_FIELD.to_string(), json!(work.key));
-            read.push(Value::Object(row));
+        entries.done()
+    };
+    let readings = match read {
+        Ok(readings) => readings,
+        Err(why) => return failed(entries, why),
+    };
+    let lacks = |counter: &String| lacking.contains(counter);
+    // Without a counter its groups are read from, no instance can be labelled.
+    if let Some(counter) = work.groups.values().find(|counter| lacks(counter)) {
+        return failed(entries, &no_counter(work, counter));
+    }
+    let Some(series) = series(work, readings) else {
+        return failed(entries, "its pattern isn't a regular expression");
+    };
+    let labels = labels(work);
+    for (name, metric) in &metrics {
+        if lacks(&metric.counter) {
+            entries.error(name, &[], &no_counter(work, &metric.counter));
+            continue;
+        }
+        for (found, values) in &series {
+            let series: Vec<&str> = labels
+                .iter()
+                .map(|label| found.get(label).map_or("", String::as_str))
+                .collect();
+            entries.number(name, &series, values.get(&metric.key).copied());
         }
     }
-    // One that missed a read, as a counter can, keeps its last reading for a while,
-    // so what happened meanwhile isn't lost when it's back.
-    totals.0.retain(|total, (_, misses)| {
-        if !seen.contains(total) {
-            *misses += 1;
-        }
-        *misses <= TOTAL_MISSES
-    });
-    read
+    // No instances, or none with anything for a metric.
+    let names: Vec<&str> = metrics.iter().map(|(name, _)| name.as_str()).collect();
+    entries.fill(&names);
+    entries.done()
 }
 
 fn value_of(
@@ -287,6 +393,10 @@ struct HostTemplate {
     /// What was last sent of what's going wrong: nothing yet, so the first
     /// collection says it, even that all's well.
     said_errors: Option<BTreeMap<String, String>>,
+    /// What discovery found, and what's going wrong, as last read and still to go
+    /// in a sample.
+    unsent_found: Option<Map<String, Value>>,
+    unsent_errors: Option<BTreeMap<String, String>>,
 }
 
 impl HostTemplate {
@@ -311,6 +421,11 @@ struct CountersAt {
     reader: platform::CounterReader,
     at: Instant,
     totals: Totals,
+    /// Its newest read's rows, until a sample takes them.
+    rows: Vec<Value>,
+    /// Its newest read's entries, until they're handed over. Kept apart from the
+    /// rows, so taking either leaves the other.
+    entries: Vec<Entry>,
 }
 
 /// What templates on the host read at one collection.
@@ -381,6 +496,8 @@ impl HostTemplates {
                             discover_at: vec![(now, None); one.discover.len()],
                             said: None,
                             said_errors: None,
+                            unsent_found: None,
+                            unsent_errors: None,
                             counters: one
                                 .counters
                                 .iter()
@@ -393,11 +510,73 @@ impl HostTemplates {
         }
     }
 
-    /// Reads what's due: each discover block on its interval, and each counters
-    /// block every sample, `every`, unless it says.
+    /// Reads what's due, and gives what's been read since a sample last took it:
+    /// each discover block on its interval, and each counters block every sample,
+    /// `every`, unless it says.
     pub fn collect(&mut self, every: Duration) -> HostRead {
-        let now = Instant::now();
+        self.advance(every, maxnines_protocol::time::now());
         let mut read = HostRead::default();
+        for (key, running) in &mut self.templates {
+            if let Some(values) = running.unsent_found.take() {
+                read.discovered.push(Discovered {
+                    template: key.clone(),
+                    database: None,
+                    values,
+                });
+            }
+            let rows: Vec<Value> = running
+                .counters
+                .iter_mut()
+                .flat_map(|counters| std::mem::take(&mut counters.rows))
+                .collect();
+            if !rows.is_empty() {
+                read.rows.insert(key.clone(), rows);
+            }
+            if let Some(errors) = running.unsent_errors.take() {
+                read.errors.push(TemplateErrors {
+                    template: key.clone(),
+                    database: None,
+                    errors,
+                });
+            }
+        }
+        read
+    }
+
+    /// Reads what's due, at `time`, and gives each counters block's read since
+    /// this was last asked as entries, each with the time it was read, and none
+    /// twice. A sample's rows are left for [`Self::collect`], which leaves these.
+    pub fn read(&mut self, every: Duration, time: DateTime<Utc>) -> Vec<Entry> {
+        self.advance(every, time);
+        self.templates
+            .values_mut()
+            .flat_map(|running| &mut running.counters)
+            .flat_map(|counters| std::mem::take(&mut counters.entries))
+            .collect()
+    }
+
+    /// Every metric the counters blocks read now can say something of.
+    pub fn metrics(&self) -> Vec<String> {
+        let mut metrics: Vec<String> = self
+            .templates
+            .iter()
+            .flat_map(|(key, running)| {
+                let read = running
+                    .counters
+                    .iter()
+                    .flat_map(|counters| &counters.work.metrics);
+                read.filter_map(move |metric| template_metric(key, &metric.key))
+            })
+            .collect();
+        metrics.sort_unstable();
+        metrics.dedup();
+        metrics
+    }
+
+    /// Reads what's due, at `time`, keeping it for a sample and as entries: the
+    /// newest read of each block in place of one neither has taken yet.
+    fn advance(&mut self, every: Duration, time: DateTime<Utc>) {
+        let now = Instant::now();
         for (key, running) in &mut self.templates {
             let mut discovered = false;
             let mut refreshed = false;
@@ -436,25 +615,27 @@ impl HostTemplates {
             if let Some(values) = &found
                 && (discovered || found != running.said)
             {
-                read.discovered.push(Discovered {
-                    template: key.clone(),
-                    database: None,
-                    values: values.clone(),
-                });
+                running.unsent_found = Some(values.clone());
                 running.said = found;
             }
-            let mut read_now = Vec::new();
             for counters in &mut running.counters {
                 if counters.at > now {
                     continue;
                 }
                 counters.at = now + counters.work.interval.unwrap_or(every);
-                if let Some(readings) = counters.reader.read() {
-                    read_now.extend(rows(&counters.work, &readings, &mut counters.totals));
-                }
-            }
-            if !read_now.is_empty() {
-                read.rows.insert(key.clone(), read_now);
+                let readings = counters.reader.read();
+                counters.rows = match &readings {
+                    Some(readings) => rows(&counters.work, readings, &mut counters.totals),
+                    None => Vec::new(),
+                };
+                let problem = counters.reader.problem().unwrap_or_default();
+                counters.entries = entries(
+                    key,
+                    &counters.work,
+                    readings.as_ref().ok_or(problem.as_str()),
+                    &counters.reader.lacking(),
+                    time,
+                );
             }
             let errors: BTreeMap<String, String> = running
                 .counters
@@ -468,15 +649,10 @@ impl HostTemplates {
                 })
                 .collect();
             if running.said_errors.as_ref() != Some(&errors) {
-                read.errors.push(TemplateErrors {
-                    template: key.clone(),
-                    database: None,
-                    errors: errors.clone(),
-                });
+                running.unsent_errors = Some(errors.clone());
                 running.said_errors = Some(errors);
             }
         }
-        read
     }
 }
 
@@ -487,6 +663,8 @@ impl CountersAt {
             work: work.clone(),
             at: now,
             totals: Totals::default(),
+            rows: Vec::new(),
+            entries: Vec::new(),
         }
     }
 }
@@ -673,6 +851,15 @@ mod platform {
                     rest.len()
                 )),
             }
+        }
+
+        /// The counters it reads that Windows hasn't got, by name.
+        pub fn lacking(&self) -> Vec<String> {
+            self.counters
+                .iter()
+                .filter(|(_, _, handle)| handle.is_none())
+                .map(|(counter, _, _)| counter.clone())
+                .collect()
         }
     }
 
@@ -922,6 +1109,10 @@ mod platform {
 
         pub fn problem(&self) -> Option<String> {
             None
+        }
+
+        pub fn lacking(&self) -> Vec<String> {
+            Vec::new()
         }
     }
 
