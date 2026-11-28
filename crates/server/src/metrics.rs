@@ -2818,6 +2818,13 @@ mod tests {
         "container.memory_limit",
     ];
 
+    /// The metrics named here that collectors send under another name, and it.
+    const RENAMED: [(&str, &str); 1] = [
+        // Here it's the rate each of a page's running totals changes at.
+        // Collectors send the totals themselves, so it's named for those.
+        ("openmetrics.rate", "openmetrics.total"),
+    ];
+
     /// Whether a metric is shown as how fast a count changes.
     fn is_rate(source: &Source) -> bool {
         let rate = |reading: &Reading| matches!(reading, Reading::Rate(_));
@@ -2873,8 +2880,12 @@ mod tests {
                 continue;
             }
             let name = metric.name;
+            let sent_as = RENAMED
+                .iter()
+                .find(|(here, _)| *here == name)
+                .map_or(name, |(_, sent_as)| sent_as);
             let description = described
-                .get(name)
+                .get(sent_as)
                 .unwrap_or_else(|| panic!("no collector describes {name}"));
             if DESCRIBED_OTHERWISE.contains(&name) {
                 continue;
@@ -2905,6 +2916,12 @@ mod tests {
                     || description.unit != sent(metric.unit, is_rate(&metric.source)),
                 "{name}"
             );
+        }
+        // A name that's sent as it is here by now isn't renamed.
+        for (here, sent_as) in RENAMED {
+            assert!(find(here).is_some(), "{here} isn't named here");
+            assert!(!described.contains_key(here), "{here}");
+            assert!(described.contains_key(sent_as), "{sent_as}");
         }
         // So a slip in what's left out can't leave nothing compared.
         assert_eq!(compared, 169);

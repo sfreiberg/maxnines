@@ -221,7 +221,7 @@ impl Collector for OpenMetricsCollector {
                 match line_of(page, row) {
                     // The running total as the page gave it, not its change.
                     Some((page, line)) if is_total(row) => {
-                        entries.read("openmetrics.rate", &[page, line], at(row, "change_total"));
+                        entries.read("openmetrics.total", &[page, line], at(row, "change_total"));
                     }
                     Some((page, line)) => {
                         entries.read("openmetrics.value", &[page, line], at(row, "value"));
@@ -246,7 +246,7 @@ impl Collector for OpenMetricsCollector {
                 rest.take_while(|row| row.get("up").is_none())
                     .filter(|row| line_of(page, row).is_some())
             };
-            for (metric, total) in [("openmetrics.value", false), ("openmetrics.rate", true)] {
+            for (metric, total) in [("openmetrics.value", false), ("openmetrics.total", true)] {
                 match why {
                     Some(why) => entries.error(metric, &[name], why),
                     None if lines().any(|row| is_total(row) == total) => {}
@@ -440,12 +440,12 @@ mod tests {
                 (of("openmetrics.value[app:9100, queue]"), json!(1.5)),
                 // The running total, under the line as written, labels and all.
                 (
-                    format!("openmetrics.rate[app:9100, {requests}]"),
+                    format!("openmetrics.total[app:9100, {requests}]"),
                     json!(1057.0)
                 ),
-                (of("openmetrics.rate[app:9100, jobs_total]"), Value::Null),
+                (of("openmetrics.total[app:9100, jobs_total]"), Value::Null),
                 (of("openmetrics.value[app:9100, odd]"), Value::Null),
-                (of("openmetrics.rate[app:9100, new_total]"), json!(7.0)),
+                (of("openmetrics.total[app:9100, new_total]"), json!(7.0)),
                 // Not answering is what was found, and why is the error of
                 // everything the page would have said.
                 (of("openmetrics.up[node]"), json!(false)),
@@ -458,18 +458,18 @@ mod tests {
                     json!({ "error": "timed out" })
                 ),
                 (
-                    of("openmetrics.rate[node]"),
+                    of("openmetrics.total[node]"),
                     json!({ "error": "timed out" })
                 ),
                 // With no lines of a kind, the page has nothing of that kind.
                 (of("openmetrics.up[db]"), json!(true)),
                 (of("openmetrics.dropped[db]"), json!(0)),
-                (of("openmetrics.rate[db]"), Value::Null),
+                (of("openmetrics.total[db]"), Value::Null),
                 (of("openmetrics.value[db, queue]"), json!(2.0)),
                 (of("openmetrics.up[idle]"), json!(true)),
                 (of("openmetrics.dropped[idle]"), json!(0)),
                 (of("openmetrics.value[idle]"), Value::Null),
-                (of("openmetrics.rate[idle]"), Value::Null),
+                (of("openmetrics.total[idle]"), Value::Null),
             ]
         );
         every_metric_has_an_entry(&collector, &entries);
@@ -493,7 +493,7 @@ mod tests {
             let entries = collector.entries(&rows, time());
             assert!(
                 said(&entries).contains(&(
-                    "openmetrics.rate[app:9100, jobs_total]".to_string(),
+                    "openmetrics.total[app:9100, jobs_total]".to_string(),
                     json!(jobs)
                 )),
                 "{entries:?}"

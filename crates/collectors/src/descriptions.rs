@@ -430,7 +430,7 @@ pub const OPENMETRICS: [Description; 4] = [
     Description::new("openmetrics.value", "OpenMetrics values", Unit::Number)
         .labels(&["page", "line"])
         .described("Each of the page's levels"),
-    Description::new("openmetrics.rate", "OpenMetrics rates", Unit::Number)
+    Description::new("openmetrics.total", "OpenMetrics rates", Unit::Number)
         .labels(&["page", "line"])
         .total()
         .described("Each of the page's running totals, as the page gave it"),
