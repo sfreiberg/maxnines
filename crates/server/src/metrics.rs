@@ -2806,6 +2806,110 @@ mod tests {
         assert_eq!(find("cpu.nonsense"), None);
     }
 
+    /// The collectors only the server has, so nothing it shares with agents
+    /// describes their metrics.
+    const SERVER_ONLY: [&str; 3] = ["server", "unifi", crate::clock::COLLECTOR];
+
+    /// The metrics named here that the collectors describe otherwise, and how.
+    const DESCRIBED_OTHERWISE: [&str; 1] = [
+        // Here it's how much of its limit a container's memory is, as a
+        // percentage. Collectors send that as `container.memory_usage`, and under
+        // this name the limit itself, in bytes.
+        "container.memory_limit",
+    ];
+
+    /// Whether a metric is shown as how fast a count changes.
+    fn is_rate(source: &Source) -> bool {
+        let rate = |reading: &Reading| matches!(reading, Reading::Rate(_));
+        match source {
+            Source::Fields(fields) => fields.iter().any(|(_, reading)| rate(reading)),
+            Source::Items { reading, .. } | Source::Entries(reading) => rate(reading),
+            Source::Labelled(_) => false,
+        }
+    }
+
+    /// What a collector sends for a metric shown here in this unit: the count
+    /// itself for one shown as its rate, which is a running total.
+    fn sent(unit: Unit, rate: bool) -> maxnines_protocol::descriptions::Unit {
+        use maxnines_protocol::descriptions::Unit as Sent;
+        match unit {
+            Unit::Percent => Sent::Percent,
+            Unit::Number => Sent::Number,
+            Unit::BytesPerSecond if rate => Sent::Bytes,
+            Unit::BytesPerSecond => Sent::BytesPerSecond,
+            Unit::PerSecond if rate => Sent::Number,
+            Unit::PerSecond => Sent::PerSecond,
+            Unit::Bytes => Sent::Bytes,
+            Unit::Seconds => Sent::Seconds,
+            Unit::Celsius => Sent::Celsius,
+        }
+    }
+
+    /// Every metric named here that an agent sends is one its collector describes,
+    /// in the crates the server shares with agents, and the two say the same of
+    /// it: its title, what's sent for it, whether that's a running total, and
+    /// whether it has one series or several. So the descriptions can take over
+    /// from what's named here with nothing changing but what's listed.
+    #[test]
+    fn every_metric_an_agent_sends_is_described_by_its_collector_the_same_way() {
+        use maxnines_protocol::descriptions::Unit as Sent;
+
+        let described: HashMap<&str, &maxnines_protocol::descriptions::Description> =
+            maxnines_collectors::descriptions::all()
+                .chain(maxnines_checks::descriptions::all())
+                .map(|description| (description.name, description))
+                .collect();
+        // Nothing shared describes what only the server reads.
+        for name in described.keys() {
+            let prefix = split_metric(name).map(|(prefix, _)| prefix);
+            assert!(
+                !prefix.is_some_and(|prefix| SERVER_ONLY.contains(&prefix)),
+                "{name}"
+            );
+        }
+        let mut compared = 0;
+        for metric in METRICS {
+            if SERVER_ONLY.contains(&metric.collector) {
+                continue;
+            }
+            let name = metric.name;
+            let description = described
+                .get(name)
+                .unwrap_or_else(|| panic!("no collector describes {name}"));
+            if DESCRIBED_OTHERWISE.contains(&name) {
+                continue;
+            }
+            compared += 1;
+            assert_eq!(description.title, metric.title, "{name}");
+            let rate = is_rate(&metric.source);
+            assert_eq!(description.total, rate, "{name}");
+            // A yes or a no is stored here as 1 or 0, so it's named as a number.
+            let unit = match description.unit {
+                Sent::YesOrNo => Sent::Number,
+                unit => unit,
+            };
+            assert_eq!(unit, sent(metric.unit, rate), "{name}");
+            let several = match &metric.source {
+                Source::Fields(fields) => fields.len() > 1,
+                _ => true,
+            };
+            assert_eq!(!description.labels.is_empty(), several, "{name}");
+        }
+        // Each difference is still one: a name that's gone, or that agrees by now,
+        // has no business being listed.
+        for name in DESCRIBED_OTHERWISE {
+            let metric = find(name).unwrap_or_else(|| panic!("{name} isn't named here"));
+            let description = described[name];
+            assert!(
+                description.title != metric.title
+                    || description.unit != sent(metric.unit, is_rate(&metric.source)),
+                "{name}"
+            );
+        }
+        // So a slip in what's left out can't leave nothing compared.
+        assert_eq!(compared, 169);
+    }
+
     #[test]
     fn the_step_keeps_a_range_within_the_point_limit() {
         for (range, step) in [
