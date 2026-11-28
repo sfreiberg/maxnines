@@ -15,7 +15,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use maxnines_collectors::entries::{Entries, at, filled, metrics_of, named, names};
+use maxnines_collectors::descriptions::RAID;
+use maxnines_collectors::entries::{Entries, at, filled, metrics_of, named};
+use maxnines_protocol::descriptions::{Description, names_of};
 use maxnines_protocol::entries::Entry;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -65,8 +67,8 @@ impl Collector for RaidCollector {
         Ok(self.background.rows())
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&RAID_METRICS)
+    fn descriptions(&self) -> &'static [Description] {
+        &RAID
     }
 
     fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
@@ -92,7 +94,7 @@ impl Collector for RaidCollector {
         let Some(rows) = output.as_array() else {
             return Vec::new();
         };
-        let mut entries = Entries::at(time).yes_or_no(&RAID_YES_OR_NO);
+        let mut entries = Entries::at(time).described(&RAID);
         let problem_of = |row| filled(at(row, "problem")).as_str();
         let unread_of = |row| at(row, "unread").as_str();
         let is_pool = |row: &Value| at(row, "kind") == "zfs";
@@ -141,10 +143,6 @@ impl Collector for RaidCollector {
     }
 }
 
-/// Which of an array's metrics are a yes or a no. Today's message carries each as 1 or 0,
-/// and its entry says true or false.
-const RAID_YES_OR_NO: [&str; 3] = ["raid.degraded", "raid.failed", "raid.rebuilding"];
-
 /// The metrics every array has, and what each is read from: how it is, then what it
 /// is and what its system says of it. The devices that aren't working are one text,
 /// each with what's wrong with it, as that's all that's known of them.
@@ -181,7 +179,7 @@ const ZFS_FIELDS: [(&str, &str); 10] = [
 const ARRAY_METRICS: [&str; 13] = metrics_of(&[], &RAID_FIELDS);
 const ZFS_METRICS: [&str; 10] = metrics_of(&[], &ZFS_FIELDS);
 /// Every metric: each array's, then each pool's.
-const RAID_METRICS: [&str; 23] = metrics_of(&ARRAY_METRICS, &ZFS_FIELDS);
+const RAID_METRICS: [&str; 23] = names_of(&RAID);
 
 /// What a problem kept from being read, which says which metrics it's the error
 /// of.
@@ -1311,19 +1309,18 @@ mod tests {
     use super::*;
     use crate::background::testing::read_once;
 
+    /// So none is described and never read, or read under a name nothing describes.
+    #[test]
+    fn what_arrays_and_pools_are_read_for_is_what_is_described() {
+        let read: Vec<&str> = ARRAY_METRICS.into_iter().chain(ZFS_METRICS).collect();
+        assert_eq!(read, RAID_METRICS);
+    }
+
     /// A collector that never looks at anything.
     fn looking_at_nothing() -> RaidCollector {
         RaidCollector {
             background: Background::new(),
         }
-    }
-
-    #[test]
-    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
-        maxnines_collectors::entries::testing::yes_or_no_are_metrics(
-            &RAID_METRICS,
-            &RAID_YES_OR_NO,
-        );
     }
 
     #[test]

@@ -16,8 +16,10 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use maxnines_checks::fetch_page;
-use maxnines_collectors::entries::{Entries, at, filled, metrics_of, named, names, percent};
+use maxnines_collectors::descriptions::{APACHE, NGINX, PHP_FPM};
+use maxnines_collectors::entries::{Entries, at, filled, named, percent};
 use maxnines_protocol::default_status_page;
+use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::totals::Change;
 use serde_json::{Map, Value, json};
@@ -108,12 +110,12 @@ impl Software {
         }
     }
 
-    /// Every metric a page has.
-    fn metrics(self) -> &'static [&'static str] {
+    /// What's said of every metric a page has.
+    fn descriptions(self) -> &'static [Description] {
         match self {
-            Self::Apache => &APACHE_METRICS,
-            Self::Nginx => &NGINX_METRICS,
-            Self::PhpFpm => &PHP_FPM_METRICS,
+            Self::Apache => &APACHE,
+            Self::Nginx => &NGINX,
+            Self::PhpFpm => &PHP_FPM,
         }
     }
 
@@ -121,7 +123,7 @@ impl Software {
     /// only, as each is read apart from the others. It's apart from the collector
     /// so it can be tried without one, which would ask for a page.
     fn entries(self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time).yes_or_no(&UP_YES_OR_NO);
+        let mut entries = Entries::at(time).described(self.descriptions());
         for (name, page) in named(rows_of(output), "name") {
             let series = [name];
             // A page that didn't answer is a value of whether it's up, and why is
@@ -144,10 +146,6 @@ impl Software {
         entries.done()
     }
 }
-
-/// Which of the pages' metrics are a yes or a no. Today's message carries each as 1 or 0,
-/// and its entry says true or false.
-const UP_YES_OR_NO: [&str; 3] = ["apache.up", "nginx.up", "php_fpm.up"];
 
 const APACHE_FIELDS: [(&str, &str); 8] = [
     ("apache.requests", "requests_total"),
@@ -180,13 +178,6 @@ const PHP_FPM_FIELDS: [(&str, &str); 8] = [
     ("php_fpm.slow_requests", "slow_requests_total"),
     ("php_fpm.uptime", "uptime_secs"),
 ];
-
-/// Every metric of a page: what's said or worked out apart from its fields, then
-/// each field's.
-const APACHE_METRICS: [&str; 10] =
-    metrics_of(&["apache.up", "apache.worker_usage"], &APACHE_FIELDS);
-const NGINX_METRICS: [&str; 8] = metrics_of(&["nginx.up"], &NGINX_FIELDS);
-const PHP_FPM_METRICS: [&str; 9] = metrics_of(&["php_fpm.up"], &PHP_FPM_FIELDS);
 
 /// What a page is called on charts: its address without the query, which is
 /// only ever options such as `?auto` or `?json`.
@@ -435,8 +426,8 @@ impl Collector for StatusPageCollector {
         Ok(self.background.rows())
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(self.software.metrics())
+    fn descriptions(&self) -> &'static [Description] {
+        self.software.descriptions()
     }
 
     fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
@@ -474,16 +465,24 @@ mod tests {
         }
     }
 
+    /// So none is described and never read, or read under a name nothing describes:
+    /// whether a page answered, what's worked out apart from its fields, then each
+    /// field's.
     #[test]
-    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
-        maxnines_collectors::entries::testing::yes_or_no_are_metrics(
-            &[
-                Software::Apache.up(),
-                Software::Nginx.up(),
-                Software::PhpFpm.up(),
-            ],
-            &UP_YES_OR_NO,
-        );
+    fn every_page_reads_what_it_describes() {
+        for software in [Software::Apache, Software::Nginx, Software::PhpFpm] {
+            let mut read = vec![software.up()];
+            if software == Software::Apache {
+                read.push("apache.worker_usage");
+            }
+            read.extend(software.fields().iter().map(|(metric, _)| *metric));
+            let described: Vec<&str> = software
+                .descriptions()
+                .iter()
+                .map(|description| description.name)
+                .collect();
+            assert_eq!(read, described);
+        }
     }
 
     #[test]
@@ -715,7 +714,7 @@ mod tests {
             background: Background::holding([up, down]),
         };
         let read = read_once(&mut collector);
-        assert_eq!(read.len(), 2 * NGINX_METRICS.len());
+        assert_eq!(read.len(), 2 * Software::Nginx.descriptions().len());
         each_is_for_a_series(&read);
         every_entry_is_for_its_metrics(&collector, &read);
     }

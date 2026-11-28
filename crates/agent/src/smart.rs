@@ -19,7 +19,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use maxnines_collectors::entries::{Entries, at, failed, filled, metrics_of, named, names};
+use maxnines_collectors::descriptions::SMART;
+use maxnines_collectors::entries::{Entries, at, failed, filled, named};
+use maxnines_protocol::descriptions::{Description, names_of};
 use maxnines_protocol::entries::Entry;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -75,8 +77,8 @@ impl Collector for SmartCollector {
         Ok(self.background.rows())
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&SMART_METRICS)
+    fn descriptions(&self) -> &'static [Description] {
+        &SMART
     }
 
     fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
@@ -104,7 +106,7 @@ impl Collector for SmartCollector {
         if let Some(problem) = problem {
             return failed(&SMART_METRICS, time, problem);
         }
-        let mut entries = Entries::at(time).yes_or_no(&SMART_YES_OR_NO);
+        let mut entries = Entries::at(time).described(&SMART);
         // A drive that can't be read is named by its device, and keeps the series
         // it was last read as, which is the one that has nothing now. Unless this
         // look read that series: the same drive under another device, which is
@@ -133,10 +135,6 @@ impl Collector for SmartCollector {
     }
 }
 
-/// Which of a drive's metrics are a yes or a no. Today's message carries each as 1 or 0,
-/// and its entry says true or false.
-const SMART_YES_OR_NO: [&str; 2] = ["smart.healthy", "smart.asleep"];
-
 /// A drive's metrics, and what each is read from: what the drive counts, then what
 /// it is, where it is and whether it was asleep.
 const SMART_FIELDS: [(&str, &str); 19] = [
@@ -161,7 +159,7 @@ const SMART_FIELDS: [(&str, &str); 19] = [
     ("smart.asleep", "asleep"),
 ];
 
-const SMART_METRICS: [&str; 19] = metrics_of(&[], &SMART_FIELDS);
+const SMART_METRICS: [&str; 19] = names_of(&SMART);
 
 /// What one look at every drive found.
 #[derive(Debug, PartialEq)]
@@ -673,19 +671,17 @@ mod tests {
     use super::*;
     use crate::background::testing::read_once;
 
+    /// So none is described and never read, or read under a name nothing describes.
+    #[test]
+    fn every_field_of_a_drive_is_a_metric_it_describes() {
+        assert_eq!(SMART_FIELDS.map(|(metric, _)| metric), SMART_METRICS);
+    }
+
     /// A collector that never asks a drive anything.
     fn asking_nothing() -> SmartCollector {
         SmartCollector {
             background: Background::new(),
         }
-    }
-
-    #[test]
-    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
-        maxnines_collectors::entries::testing::yes_or_no_are_metrics(
-            &SMART_METRICS,
-            &SMART_YES_OR_NO,
-        );
     }
 
     #[test]

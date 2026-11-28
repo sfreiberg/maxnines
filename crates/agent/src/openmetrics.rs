@@ -18,7 +18,9 @@ use maxnines_checks::Login;
 use maxnines_checks::openmetrics::{
     MAX_SERIES, Page, TIMED_OUT, TIMEOUT, Totals, without_new_totals,
 };
-use maxnines_collectors::entries::{Entries, at, filled, names, under};
+use maxnines_collectors::descriptions::OPENMETRICS;
+use maxnines_collectors::entries::{Entries, at, filled, under};
+use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::{check_metrics_pages, is_page_name};
 use serde::Deserialize;
@@ -194,8 +196,8 @@ impl Collector for OpenMetricsCollector {
         Ok(rows)
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&OPENMETRICS_METRICS)
+    fn descriptions(&self) -> &'static [Description] {
+        &OPENMETRICS
     }
 
     fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
@@ -209,7 +211,7 @@ impl Collector for OpenMetricsCollector {
     /// up, and each of its lines is a row after it, which is a series under the
     /// page's: the page, then the line, labels and all.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time).yes_or_no(&OPENMETRICS_YES_OR_NO);
+        let mut entries = Entries::at(time).described(&OPENMETRICS);
         let rows = rows_of(output);
         // The page whose lines the rows that follow are.
         let mut page = None;
@@ -268,19 +270,6 @@ fn line_of<'a>(page: Option<&'a str>, row: &'a Value) -> Option<(&'a str, &'a st
 fn is_total(row: &Value) -> bool {
     row.get("change").is_some() || row.get("change_total").is_some()
 }
-
-/// Which of a page's metrics are a yes or a no. Today's message carries each as 1 or 0,
-/// and its entry says true or false.
-const OPENMETRICS_YES_OR_NO: [&str; 1] = ["openmetrics.up"];
-
-/// A page's metrics: whether it answered and how many series were over the limit,
-/// then each of its lines, as a level or as a running total.
-const OPENMETRICS_METRICS: [&str; 4] = [
-    "openmetrics.up",
-    "openmetrics.dropped",
-    "openmetrics.value",
-    "openmetrics.rate",
-];
 
 #[cfg(test)]
 mod tests {
@@ -363,14 +352,6 @@ mod tests {
 
     fn row<'a>(output: &'a Value, name: &str) -> Option<&'a Value> {
         output.as_array()?.iter().find(|row| row["name"] == name)
-    }
-
-    #[test]
-    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
-        maxnines_collectors::entries::testing::yes_or_no_are_metrics(
-            &OPENMETRICS_METRICS,
-            &OPENMETRICS_YES_OR_NO,
-        );
     }
 
     #[test]
@@ -547,7 +528,7 @@ mod tests {
             OpenMetricsCollector::new(Vec::new(), &local, &[], &PageDefinitions::new(), interval)
                 .unwrap();
         let read = read_every_time(&mut collector);
-        assert_eq!(read.len(), OPENMETRICS_METRICS.len());
+        assert_eq!(read.len(), OPENMETRICS.len());
         each_is_for_a_series(&read);
         every_metric_has_an_entry(&collector, &read);
     }

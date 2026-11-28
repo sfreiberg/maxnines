@@ -1,6 +1,8 @@
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
-use maxnines_collectors::entries::{Entries, at, names};
+use maxnines_collectors::descriptions::AGENT;
+use maxnines_collectors::entries::{Entries, at};
+use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 use serde_json::{Value, json};
 use sysinfo::{CpuRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
@@ -135,8 +137,8 @@ impl Collector for OwnUsageCollector {
         }))
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&OWN_METRICS)
+    fn descriptions(&self) -> &'static [Description] {
+        &AGENT
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
@@ -147,8 +149,6 @@ impl Collector for OwnUsageCollector {
         entries.done()
     }
 }
-
-const OWN_METRICS: [&str; 3] = ["agent.memory", "agent.cpu", "agent.uptime"];
 
 #[cfg(test)]
 mod tests {

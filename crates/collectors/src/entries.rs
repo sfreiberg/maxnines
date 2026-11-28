@@ -20,9 +20,6 @@ pub struct Entries {
     entries: Vec<Entry>,
     /// The series each metric has an entry for, by the metric's name.
     said: HashMap<String, HashSet<Vec<String>>>,
-    /// The metrics that are a yes or a no, as the collector whose reading this is
-    /// says.
-    yes_or_no: &'static [&'static str],
     /// What the collector whose reading this is says of its metrics.
     described: &'static [Description],
 }
@@ -33,7 +30,6 @@ impl Entries {
             time,
             entries: Vec::new(),
             said: HashMap::new(),
-            yes_or_no: &[],
             described: &[],
         }
     }
@@ -43,14 +39,6 @@ impl Entries {
     /// them as 1 or 0, and an entry for one says true or false.
     pub fn described(mut self, descriptions: &'static [Description]) -> Self {
         self.described = descriptions;
-        self
-    }
-
-    /// Says which of a collector's metrics are a yes or a no, which it knows as it
-    /// knows what each is read from. Today's message carries most of them as 1 or
-    /// 0, and an entry for one says true or false.
-    pub fn yes_or_no(mut self, metrics: &'static [&'static str]) -> Self {
-        self.yes_or_no = metrics;
         self
     }
 
@@ -75,9 +63,7 @@ impl Entries {
 
     /// Whether a metric is a yes or a no, as its collector says.
     fn is_yes_or_no(&self, metric: &str) -> bool {
-        self.yes_or_no.contains(&metric)
-            || find(self.described, metric)
-                .is_some_and(|description| description.unit == Unit::YesOrNo)
+        find(self.described, metric).is_some_and(|description| description.unit == Unit::YesOrNo)
     }
 
     /// A number worked out from what was read, or nothing for one that can't be,
@@ -392,16 +378,6 @@ pub mod testing {
         assert!(!names.is_empty());
     }
 
-    /// Each metric a collector says is a yes or a no is one of its `metrics`, named
-    /// once, so none is missed for being misnamed.
-    pub fn yes_or_no_are_metrics(metrics: &[&str], yes_or_no: &[&str]) {
-        assert!(!yes_or_no.is_empty());
-        for (at, metric) in yes_or_no.iter().enumerate() {
-            assert!(metrics.contains(metric), "{metric}");
-            assert!(!yes_or_no[..at].contains(metric), "{metric} twice");
-        }
-    }
-
     /// Every entry is for a metric the collector says it reads: what holds of one
     /// item's reading, which has only the metrics its kind of item is read for.
     pub fn every_entry_is_for_its_metrics(collector: &dyn crate::Collector, entries: &[Entry]) {
@@ -422,7 +398,11 @@ mod tests {
 
     #[test]
     fn a_yes_or_no_says_true_or_false_however_it_was_read() {
-        let mut entries = Entries::at(time()).yes_or_no(&["service.running"]);
+        const DESCRIBED: [Description; 2] = [
+            Description::new("service.running", "Services running", Unit::YesOrNo),
+            Description::new("raid.devices", "RAID devices", Unit::Number),
+        ];
+        let mut entries = Entries::at(time()).described(&DESCRIBED);
         entries.read("service.running", &["a"], &json!(1));
         entries.read("service.running", &["b"], &json!(0));
         entries.read("service.running", &["c"], &json!(true));
@@ -452,7 +432,7 @@ mod tests {
     }
 
     /// Only the collector whose reading it is says which metrics are a yes or a
-    /// no, so a number is a number unless it's said to be one.
+    /// no, so a number is a number unless it's described as one.
     #[test]
     fn a_number_is_a_yes_or_no_only_where_its_collector_says() {
         let mut entries = Entries::at(time());

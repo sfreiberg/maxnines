@@ -261,7 +261,7 @@ pub const TIME_SYNC_DESCRIPTIONS: [Description; 4] = [
     )
     .described(
         "The most the clock could be out, by the kernel's reckoning, on Linux, FreeBSD and \
-             macOS",
+         macOS",
     ),
     Description::new(
         "time_sync.offset",

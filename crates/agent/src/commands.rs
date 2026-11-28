@@ -20,7 +20,9 @@ use crate::collector::Collector;
 use crate::custom::{Failure, run_command};
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
-use maxnines_collectors::entries::{Entries, at, filled, names, under};
+use maxnines_collectors::descriptions::COMMAND;
+use maxnines_collectors::entries::{Entries, at, filled, under};
+use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::is_custom_metric_name;
 use serde::Deserialize;
@@ -143,8 +145,8 @@ impl Collector for CommandCollector {
         Ok(self.background.rows())
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&COMMAND_METRICS)
+    fn descriptions(&self) -> &'static [Description] {
+        &COMMAND
     }
 
     fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
@@ -158,7 +160,7 @@ impl Collector for CommandCollector {
     /// status, and each of its values is an item after it without one, which is a
     /// series under the plugin's: the plugin, then the value's label.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time).yes_or_no(&COMMAND_YES_OR_NO);
+        let mut entries = Entries::at(time).described(&COMMAND);
         let items = rows_of(output);
         // The plugin whose values the items that follow are.
         let mut plugin = None;
@@ -205,19 +207,6 @@ fn value_of<'a>(plugin: Option<&'a str>, name: Option<&'a str>) -> Option<(&'a s
     let plugin = plugin?;
     Some((plugin, under(name?, plugin, '.')?))
 }
-
-/// Which of a plugin's metrics are a yes or a no. Today's message carries each as 1 or 0,
-/// and its entry says true or false.
-const COMMAND_YES_OR_NO: [&str; 1] = ["command.ok"];
-
-/// A plugin's metrics: how it exited, whether that was OK, the first line it
-/// printed, and each value of its performance data.
-const COMMAND_METRICS: [&str; 4] = [
-    "command.status",
-    "command.ok",
-    "command.message",
-    "command.value",
-];
 
 /// How a plugin's run went.
 #[derive(Debug, PartialEq)]
@@ -422,14 +411,6 @@ mod tests {
     /// Running nothing, so no program is started.
     fn running_nothing() -> CommandCollector {
         CommandCollector::new(Vec::new(), &CheckCommands::new(), Duration::from_secs(3600)).unwrap()
-    }
-
-    #[test]
-    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
-        maxnines_collectors::entries::testing::yes_or_no_are_metrics(
-            &COMMAND_METRICS,
-            &COMMAND_YES_OR_NO,
-        );
     }
 
     #[test]

@@ -2,10 +2,12 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use maxnines_collectors::entries::{Entries, at, failed, names, percent};
+use maxnines_collectors::descriptions::SYSTEM;
+use maxnines_collectors::entries::{Entries, at, failed, percent};
 use maxnines_collectors::failed_services::failed_services;
 use maxnines_collectors::system::{limits, login_sessions, report};
 use maxnines_collectors::tcp::tcp_states;
+use maxnines_protocol::descriptions::{Description, names_of};
 use maxnines_protocol::entries::Entry;
 use serde_json::Value;
 
@@ -51,8 +53,8 @@ impl Collector for SystemCollector {
         Ok(self.background.latest().pop().unwrap_or_default())
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&SYSTEM_METRICS)
+    fn descriptions(&self) -> &'static [Description] {
+        &SYSTEM
     }
 
     fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
@@ -96,21 +98,7 @@ impl Collector for SystemCollector {
     }
 }
 
-const SYSTEM_METRICS: [&str; 13] = [
-    "system.open_files",
-    "system.open_files_used",
-    "system.processes",
-    "system.processes_used",
-    "system.threads",
-    "system.threads_used",
-    "system.conntrack",
-    "system.conntrack_used",
-    "system.sessions",
-    "system.tcp",
-    "system.tcp_total",
-    "system.failed_services",
-    "system.failed_service_names",
-];
+const SYSTEM_METRICS: [&str; 13] = names_of(&SYSTEM);
 
 /// What the host has a limit on: the metric counting it, the metric of how much of
 /// the limit is used, what the count's series is called, and what the count and

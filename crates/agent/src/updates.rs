@@ -17,7 +17,9 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use maxnines_collectors::entries::{Entries, at, filled, names};
+use maxnines_collectors::descriptions::UPDATES;
+use maxnines_collectors::entries::{Entries, at, filled};
+use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 use serde_json::{Map, Value, json};
 
@@ -68,8 +70,8 @@ impl Collector for UpdatesCollector {
             .unwrap_or(Value::Null))
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&UPDATES_METRICS)
+    fn descriptions(&self) -> &'static [Description] {
+        &UPDATES
     }
 
     fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
@@ -99,7 +101,7 @@ impl Collector for UpdatesCollector {
 
 /// What a look's row says of each metric.
 fn look_entries(output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-    let mut entries = Entries::at(time).yes_or_no(&UPDATES_YES_OR_NO);
+    let mut entries = Entries::at(time).described(&UPDATES);
     // Why nothing could be asked is the error of the numbers this system's
     // package manager would have said and didn't. What was asked is still
     // known, and each system says its own numbers, so the others have nothing.
@@ -114,10 +116,6 @@ fn look_entries(output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
     entries.done()
 }
 
-/// Which of the metrics are a yes or a no. Today's message carries each as 1 or 0,
-/// and its entry says true or false.
-const UPDATES_YES_OR_NO: [&str; 1] = ["updates.reboot_required"];
-
 /// The metrics, and what each is read from: the numbers, then what was asked and
 /// what went wrong with part of asking. A number that's asked for apart from the
 /// rest also has where a row says why it alone couldn't be counted.
@@ -130,16 +128,6 @@ const UPDATES_FIELDS: [(&str, &str, Option<&str>); 7] = [
     ("updates.manager", "manager", None),
     ("updates.note", "note", None),
 ];
-
-const UPDATES_METRICS: [&str; 7] = {
-    let mut metrics = [""; 7];
-    let mut at = 0;
-    while at < metrics.len() {
-        metrics[at] = UPDATES_FIELDS[at].0;
-        at += 1;
-    }
-    metrics
-};
 
 /// Every number there is to ask a package manager for.
 const UPDATES_NUMBERS: [&str; 5] = [
@@ -984,19 +972,13 @@ mod tests {
     use crate::background::{FAILED_UNEXPECTEDLY, Missed};
     use maxnines_protocol::entries::Reading;
 
+    const UPDATES_METRICS: [&str; 7] = maxnines_protocol::descriptions::names_of(&UPDATES);
+
     /// A collector that never asks a package manager anything.
     fn asking_nothing() -> UpdatesCollector {
         UpdatesCollector {
             background: Background::new(),
         }
-    }
-
-    #[test]
-    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
-        maxnines_collectors::entries::testing::yes_or_no_are_metrics(
-            &UPDATES_METRICS,
-            &UPDATES_YES_OR_NO,
-        );
     }
 
     #[test]
@@ -1111,6 +1093,12 @@ mod tests {
             };
             assert_eq!(entry.reading, expected, "{}", entry.metric);
         }
+    }
+
+    /// So none is described and never read, or read under a name nothing describes.
+    #[test]
+    fn every_field_is_a_metric_it_describes() {
+        assert_eq!(UPDATES_FIELDS.map(|(metric, ..)| metric), UPDATES_METRICS);
     }
 
     #[test]

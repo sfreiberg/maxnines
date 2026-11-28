@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use maxnines_collectors::entries::{Entries, at, named, names};
+use maxnines_collectors::descriptions::SERVICE;
+use maxnines_collectors::entries::{Entries, at, named};
+use maxnines_protocol::descriptions::{Description, names_of};
 use maxnines_protocol::entries::Entry;
 use serde_json::{Value, json};
 
@@ -63,8 +65,8 @@ impl Collector for ServiceCollector {
         Ok(self.background.rows())
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&SERVICE_METRICS)
+    fn descriptions(&self) -> &'static [Description] {
+        &SERVICE
     }
 
     fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
@@ -76,7 +78,7 @@ impl Collector for ServiceCollector {
     /// What was said of one service, or of each in a list, under its own name
     /// only, as each is asked about apart from the others.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time).yes_or_no(&SERVICE_YES_OR_NO);
+        let mut entries = Entries::at(time).described(&SERVICE);
         for (name, service) in named(rows_of(output), "name") {
             let (running, state) = (at(service, "running"), at(service, "state"));
             // One that couldn't be asked about has why as its state, which is the
@@ -100,13 +102,7 @@ impl Collector for ServiceCollector {
     }
 }
 
-/// Which of a service's metrics are a yes or a no. Today's message carries each as 1 or 0,
-/// and its entry says true or false.
-const SERVICE_YES_OR_NO: [&str; 1] = ["service.running"];
-
-/// A service's metrics: whether it's running, and the service manager's own word
-/// for its state.
-const SERVICE_METRICS: [&str; 2] = ["service.running", "service.state"];
+const SERVICE_METRICS: [&str; 2] = names_of(&SERVICE);
 
 /// A service being watched.
 struct Watched {
@@ -345,14 +341,6 @@ mod tests {
     /// Watching nothing, so nothing is asked of the service manager.
     fn watching_nothing() -> ServiceCollector {
         ServiceCollector::new(Vec::new(), Duration::from_secs(3600)).unwrap()
-    }
-
-    #[test]
-    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
-        maxnines_collectors::entries::testing::yes_or_no_are_metrics(
-            &SERVICE_METRICS,
-            &SERVICE_YES_OR_NO,
-        );
     }
 
     #[test]

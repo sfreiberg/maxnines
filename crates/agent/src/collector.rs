@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
-use maxnines_collectors::entries::{Entries, metrics_of, names};
+use maxnines_collectors::descriptions;
+use maxnines_collectors::entries::{Entries, metrics_of};
+use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::{AgentConfig, COLLECTORS, CollectorSettings};
 use serde_json::{Value, json};
@@ -370,8 +372,8 @@ impl Collector for SensorCollector {
         Ok(Value::Array(sensors))
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&SENSOR_METRICS)
+    fn descriptions(&self) -> &'static [Description] {
+        &descriptions::SENSOR
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
@@ -381,7 +383,6 @@ impl Collector for SensorCollector {
 
 /// A sensor's metric, and what it's read from.
 const SENSOR_FIELDS: [(&str, &str); 1] = [("sensor.temperature", "celsius")];
-const SENSOR_METRICS: [&str; 1] = metrics_of(&[], &SENSOR_FIELDS);
 
 /// The process list, read once a sample however many collectors use it. CPU usage
 /// is measured between two reads, like the CPU collector's, so it's read once now.
@@ -546,8 +547,8 @@ impl Collector for ProcessCollector {
         Ok(Value::Array(tally(&self.names, &running)))
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&PROCESS_METRICS)
+    fn descriptions(&self) -> &'static [Description] {
+        &descriptions::PROCESS
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
@@ -561,7 +562,6 @@ const PROCESS_FIELDS: [(&str, &str); 3] = [
     ("process.cpu", "cpu_percent"),
     ("process.memory", "memory_bytes"),
 ];
-const PROCESS_METRICS: [&str; 3] = metrics_of(&[], &PROCESS_FIELDS);
 
 /// How many programs each of the top lists keeps.
 const TOP: usize = 5;
@@ -593,8 +593,8 @@ impl Collector for TopProcessCollector {
         Ok(Value::Array(top(running)))
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&TOP_METRICS)
+    fn descriptions(&self) -> &'static [Description] {
+        &descriptions::TOP
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
@@ -608,7 +608,6 @@ const TOP_FIELDS: [(&str, &str); 3] = [
     ("top.memory", "memory_bytes"),
     ("top.count", "count"),
 ];
-const TOP_METRICS: [&str; 3] = metrics_of(&[], &TOP_FIELDS);
 
 /// The top programs by CPU and by memory, together, each once, busiest first.
 fn top(processes: Vec<RunningProcess>) -> Vec<Value> {

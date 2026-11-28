@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use maxnines_collectors::entries::{Entries, template_metric as metric};
+use maxnines_protocol::descriptions::{Description, Unit, names_of};
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::templates::work::{QueryWork, TemplateWork};
 use serde_json::{Value, json};
@@ -27,13 +28,48 @@ pub const UP: &str = "up";
 
 /// What the account a database is read with may do beyond reading, each a yes or a
 /// no for the database.
-pub const ACCOUNT_METRICS: [&str; 5] = [
-    "database_account.overprivileged",
-    "database_account.superuser",
-    "database_account.writes",
-    "database_account.manages",
-    "database_account.server_files",
+pub const ACCOUNT_DESCRIPTIONS: [Description; 5] = [
+    Description::new(
+        "database_account.overprivileged",
+        "Database account can do more than read",
+        Unit::YesOrNo,
+    )
+    .labels(&["database"])
+    .described("Whether it may do any of what the others say"),
+    Description::new(
+        "database_account.superuser",
+        "Database account is a superuser",
+        Unit::YesOrNo,
+    )
+    .labels(&["database"])
+    .described("Whether it may do anything"),
+    Description::new(
+        "database_account.writes",
+        "Database account can change data",
+        Unit::YesOrNo,
+    )
+    .labels(&["database"])
+    .described("Whether it may change data or tables anywhere"),
+    Description::new(
+        "database_account.manages",
+        "Database account can manage accounts",
+        Unit::YesOrNo,
+    )
+    .labels(&["database"])
+    .described("Whether it may manage accounts or the server"),
+    Description::new(
+        "database_account.server_files",
+        "Database account can reach server files",
+        Unit::YesOrNo,
+    )
+    .labels(&["database"])
+    .described(
+        "Whether it may read or write the database server's own files, or run programs \
+         there",
+    ),
 ];
+
+pub const ACCOUNT_METRICS: [&str; 5] = names_of(&ACCOUNT_DESCRIPTIONS);
 
 /// The columns of a row that a query reads as metrics, for knowing them the next
 /// time it gives no rows or fails. Nothing for a run with no rows, which doesn't
@@ -457,6 +493,11 @@ mod tests {
                 entry.reading,
                 Reading::Error("permission denied".to_string())
             );
+        }
+        // Which is what each is described as.
+        for description in ACCOUNT_DESCRIPTIONS {
+            assert_eq!(description.unit, Unit::YesOrNo, "{}", description.name);
+            assert_eq!(description.labels, ["database"], "{}", description.name);
         }
     }
 

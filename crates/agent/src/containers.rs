@@ -22,7 +22,9 @@ use bollard::{API_DEFAULT_VERSION, Docker};
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use futures_util::future::join_all;
-use maxnines_collectors::entries::{Entries, at, failed, metrics_of, named, names, percent};
+use maxnines_collectors::descriptions::CONTAINER;
+use maxnines_collectors::entries::{Entries, at, failed, named, percent};
+use maxnines_protocol::descriptions::{Description, names_of};
 use maxnines_protocol::entries::Entry;
 use serde_json::{Map, Value, json};
 use tracing::warn;
@@ -123,8 +125,8 @@ impl Collector for ContainerCollector {
         })
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&CONTAINER_METRICS)
+    fn descriptions(&self) -> &'static [Description] {
+        &CONTAINER
     }
 
     fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
@@ -158,7 +160,7 @@ fn container_entries(output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
     let Some(containers) = output.as_array() else {
         return Vec::new();
     };
-    let mut entries = Entries::at(time).yes_or_no(&CONTAINER_YES_OR_NO);
+    let mut entries = Entries::at(time).described(&CONTAINER);
     for (name, container) in named(containers, "name") {
         let series = [name];
         let of_limit = percent(
@@ -174,10 +176,6 @@ fn container_entries(output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
     entries.fill(&CONTAINER_METRICS);
     entries.done()
 }
-
-/// Which of a container's metrics are a yes or a no. Today's message carries each as 1 or 0,
-/// and its entry says true or false.
-const CONTAINER_YES_OR_NO: [&str; 1] = ["container.up"];
 
 /// A container's metrics that are read as they are, and what each is read from.
 /// What it received, sent, read and wrote are Docker's own running totals since
@@ -201,7 +199,7 @@ const CONTAINER_FIELDS: [(&str, &str); 14] = [
 ];
 
 /// Every metric a container has: the one worked out, then those read as they are.
-const CONTAINER_METRICS: [&str; 15] = metrics_of(&["container.memory_usage"], &CONTAINER_FIELDS);
+const CONTAINER_METRICS: [&str; 15] = names_of(&CONTAINER);
 
 /// Logs why containers can't be read, once for each new reason, as they're read
 /// every interval.
@@ -434,6 +432,16 @@ mod tests {
     use crate::background::FAILED_UNEXPECTEDLY;
     use crate::background::testing::read_once;
 
+    /// So none is described and never read, or read under a name nothing describes.
+    #[test]
+    fn every_field_of_a_container_is_a_metric_it_describes() {
+        assert_eq!(CONTAINER_METRICS[0], "container.memory_usage");
+        assert_eq!(
+            CONTAINER_FIELDS.map(|(metric, _)| metric),
+            CONTAINER_METRICS[1..]
+        );
+    }
+
     fn summary(name: &str) -> ContainerSummary {
         ContainerSummary {
             id: Some(format!("{name}-id")),
@@ -516,14 +524,6 @@ mod tests {
             }),
             ..ContainerStatsResponse::default()
         }
-    }
-
-    #[test]
-    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
-        maxnines_collectors::entries::testing::yes_or_no_are_metrics(
-            &CONTAINER_METRICS,
-            &CONTAINER_YES_OR_NO,
-        );
     }
 
     #[test]
@@ -626,8 +626,8 @@ mod tests {
             Ok(Value::Null)
         }
 
-        fn metrics(&self) -> Vec<String> {
-            names(&CONTAINER_METRICS)
+        fn descriptions(&self) -> &'static [Description] {
+            &CONTAINER
         }
     }
 

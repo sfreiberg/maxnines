@@ -16,8 +16,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, Utc};
+use maxnines_checks::descriptions::CHECK;
 use maxnines_checks::{Credentials, failed_report, limit, run_signed_in, timed_out_report};
-use maxnines_collectors::entries::{Entries, at, filled, named, names, percent};
+use maxnines_collectors::entries::{Entries, at, filled, named, percent};
+use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::{Check, CheckKind, LocalCheck, MAX_CHECK_NAME_LEN, is_check_name};
 use serde::Deserialize;
@@ -283,8 +285,8 @@ impl Collector for CheckCollector {
         Ok(self.background.rows())
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&CHECK_METRICS)
+    fn descriptions(&self) -> &'static [Description] {
+        &CHECK
     }
 
     fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
@@ -296,7 +298,7 @@ impl Collector for CheckCollector {
     /// What one check found, or each of a list, under its own name only and with
     /// the metrics of its kind only, as each runs apart from the others.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time).yes_or_no(&CHECK_YES_OR_NO);
+        let mut entries = Entries::at(time).described(&CHECK);
         for (name, check) in named(rows_of(output), "name") {
             let series = [name];
             // One that couldn't be run doesn't say its kind, so any metric might
@@ -376,19 +378,6 @@ const MEMCACHED: Kinds = Kinds::Only(&[CheckKind::Memcached]);
 const LDAP: Kinds = Kinds::Only(&[CheckKind::Ldap]);
 const MQTT: Kinds = Kinds::Only(&[CheckKind::Mqtt]);
 
-/// Which of a check's metrics are a yes or a no. Today's message carries each as 1 or 0,
-/// and its entry says true or false.
-const CHECK_YES_OR_NO: [&str; 8] = [
-    "check.up",
-    "check.tls_offered",
-    "check.cert_valid",
-    "check.hostname_valid",
-    "check.compressed",
-    "check.regex_matched",
-    "check.signed_in",
-    "check.password_sign_in",
-];
-
 /// A check's metrics that are read as they are, what each is read from, and the
 /// kinds of check that read it. Being down is a value of `check.up`, and why is
 /// the text of `check.error`, as a check that's down has still found things out.
@@ -439,18 +428,6 @@ const CHECK_FIELDS: [(&str, &str, Kinds); 40] = [
 /// looked up as their error.
 const DOMAIN_METRICS: [&str; 2] = ["check.domain_days", "check.domain_expires_at"];
 
-/// Every metric a check has: those read as they are, then the share of its memory
-/// Memcached uses, which is worked out.
-const CHECK_METRICS: [&str; 41] = {
-    let mut metrics = ["check.memory_usage"; 41];
-    let mut at = 0;
-    while at < CHECK_FIELDS.len() {
-        metrics[at] = CHECK_FIELDS[at].0;
-        at += 1;
-    }
-    metrics
-};
-
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
@@ -461,6 +438,10 @@ mod tests {
 
     use super::*;
     use crate::background::testing::{each_is_for_a_series, read_once};
+
+    /// Every metric a check has: those read as they are, then the share of its
+    /// memory Memcached uses, which is worked out.
+    const CHECK_METRICS: [&str; 41] = maxnines_protocol::descriptions::names_of(&CHECK);
 
     /// Running nothing, so nothing is reached.
     fn checking_nothing() -> CheckCollector {
@@ -482,12 +463,15 @@ mod tests {
             .collect()
     }
 
+    /// So none is described and never read, or read under a name nothing describes.
     #[test]
-    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
-        maxnines_collectors::entries::testing::yes_or_no_are_metrics(
-            &CHECK_METRICS,
-            &CHECK_YES_OR_NO,
-        );
+    fn every_field_of_a_check_is_a_metric_it_describes() {
+        let fields: Vec<&str> = CHECK_FIELDS.iter().map(|(metric, ..)| *metric).collect();
+        assert_eq!(fields, CHECK_METRICS[..CHECK_FIELDS.len()]);
+        assert_eq!(CHECK_METRICS[CHECK_FIELDS.len()..], ["check.memory_usage"]);
+        for metric in DOMAIN_METRICS {
+            assert!(CHECK_METRICS.contains(&metric), "{metric}");
+        }
     }
 
     #[test]

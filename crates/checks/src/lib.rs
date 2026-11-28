@@ -6,6 +6,7 @@
 //! Errors only ever say what kind of failure it was, as a URL can hold a password.
 
 pub mod databases;
+pub mod descriptions;
 mod ftp;
 mod ldap;
 mod mail;
