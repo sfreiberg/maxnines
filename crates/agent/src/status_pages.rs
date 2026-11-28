@@ -16,7 +16,7 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use maxnines_checks::fetch_page;
-use maxnines_collectors::entries::{Entries, at, filled, metrics_of, names, percent};
+use maxnines_collectors::entries::{Entries, at, filled, metrics_of, named, names, percent};
 use maxnines_protocol::default_status_page;
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::totals::Change;
@@ -122,10 +122,7 @@ impl Software {
     /// so it can be tried without one, which would ask for a page.
     fn entries(self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
         let mut entries = Entries::at(time);
-        let named = rows_of(output)
-            .iter()
-            .filter_map(|page| Some((page.get("name")?.as_str()?, page)));
-        for (name, page) in named {
+        for (name, page) in named(rows_of(output), "name") {
             let series = [name];
             // A page that didn't answer is a value of whether it's up, and why is
             // the error of everything it would have said.
@@ -438,10 +435,10 @@ impl Collector for StatusPageCollector {
         names(self.software.metrics())
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
         Ok(self
             .background
-            .read(|result, time| self.entries(result, time)))
+            .read(time, |result, time| self.entries(result, time)))
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {

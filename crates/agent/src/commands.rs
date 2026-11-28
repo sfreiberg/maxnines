@@ -147,10 +147,10 @@ impl Collector for CommandCollector {
         names(&COMMAND_METRICS)
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
         Ok(self
             .background
-            .read(|result, time| self.entries(result, time)))
+            .read(time, |result, time| self.entries(result, time)))
     }
 
     /// One plugin's run, or each item of a list, under the plugin's own names
@@ -413,7 +413,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::background::testing::{each_is_for_a_series, read_once};
+    use crate::background::testing::{each_is_for_a_series, read_every_time, read_once};
 
     /// Running nothing, so no program is started.
     fn running_nothing() -> CommandCollector {
@@ -508,6 +508,32 @@ mod tests {
         assert_eq!(read.len(), 4 + 4);
         each_is_for_a_series(&read);
         every_entry_is_for_its_metrics(&collector, &read);
+    }
+
+    #[test]
+    fn a_plugin_the_config_does_not_define_says_so_every_time() {
+        let names = vec!["gone".to_string()];
+        let interval = Duration::from_secs(3600);
+        let mut collector = CommandCollector::new(names, &CheckCommands::new(), interval).unwrap();
+        let read = read_every_time(&mut collector);
+        let said: Vec<(&str, &[String])> = read
+            .iter()
+            .map(|entry| (entry.metric.as_str(), entry.series.as_slice()))
+            .collect();
+        let gone = ["gone".to_string()];
+        assert_eq!(
+            said,
+            [
+                ("command.status", &gone[..]),
+                ("command.ok", &gone[..]),
+                ("command.message", &gone[..]),
+                ("command.value", &gone[..]),
+            ]
+        );
+        assert_eq!(
+            read[3].reading,
+            maxnines_protocol::entries::Reading::Error(NOT_DEFINED.to_string())
+        );
     }
 
     #[test]

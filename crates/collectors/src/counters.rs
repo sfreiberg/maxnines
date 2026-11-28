@@ -19,7 +19,7 @@ use maxnines_protocol::entries::Entry;
 use serde_json::{Map, Value, json};
 
 use crate::Collector;
-use crate::entries::{Entries, at, filled, names};
+use crate::entries::{Entries, at, filled, named, names};
 
 /// The most instances one wildcard path reports, as `\Process(*)` has one for every
 /// program running and each is a series on the server.
@@ -185,11 +185,7 @@ impl Collector for CounterCollector {
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
         let mut entries = Entries::at(time);
         let items = output.as_array().map(Vec::as_slice).unwrap_or_default();
-        let named = || {
-            items
-                .iter()
-                .filter_map(|item| Some((item.get("name")?.as_str()?, item)))
-        };
+        let named = || named(items, "name");
         // The wildcard paths, which are what the other items can be instances of.
         let wildcards: Vec<&str> = named()
             .filter(|(name, item)| item.get("ok").is_some() && name.contains("(*)"))

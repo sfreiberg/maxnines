@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use maxnines_collectors::entries::{Entries, at, names};
+use maxnines_collectors::entries::{Entries, at, named, names};
 use maxnines_protocol::entries::Entry;
 use serde_json::{Value, json};
 
@@ -67,20 +67,17 @@ impl Collector for ServiceCollector {
         names(&SERVICE_METRICS)
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
         Ok(self
             .background
-            .read(|result, time| self.entries(result, time)))
+            .read(time, |result, time| self.entries(result, time)))
     }
 
     /// What was said of one service, or of each in a list, under its own name
     /// only, as each is asked about apart from the others.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
         let mut entries = Entries::at(time);
-        let named = rows_of(output)
-            .iter()
-            .filter_map(|service| Some((service.get("name")?.as_str()?, service)));
-        for (name, service) in named {
+        for (name, service) in named(rows_of(output), "name") {
             let (running, state) = (at(service, "running"), at(service, "state"));
             // One that couldn't be asked about has why as its state, which is the
             // error of both.

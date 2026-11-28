@@ -147,10 +147,10 @@ impl Collector for CustomCollector {
         names(&CUSTOM_METRICS)
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
         Ok(self
             .background
-            .read(|result, time| self.entries(result, time)))
+            .read(time, |result, time| self.entries(result, time)))
     }
 
     /// One command's run, or each item of a list, under the command's own names
@@ -464,7 +464,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::background::testing::{each_is_for_a_series, read_once};
+    use crate::background::testing::{each_is_for_a_series, read_every_time, read_once};
 
     /// Running nothing, so no program is started.
     fn running_nothing() -> CustomCollector {
@@ -536,6 +536,20 @@ mod tests {
         assert_eq!(read.len(), 2 + 2);
         each_is_for_a_series(&read);
         every_entry_is_for_its_metrics(&collector, &read);
+    }
+
+    #[test]
+    fn a_command_the_config_does_not_define_says_so_every_time() {
+        let names = vec!["gone".to_string()];
+        let interval = Duration::from_secs(3600);
+        let mut collector = CustomCollector::new(names, &Definitions::new(), interval).unwrap();
+        let read = read_every_time(&mut collector);
+        assert_eq!(read.len(), 2);
+        each_is_for_a_series(&read);
+        assert_eq!(
+            read[1].reading,
+            maxnines_protocol::entries::Reading::Error(NOT_DEFINED.to_string())
+        );
     }
 
     #[test]

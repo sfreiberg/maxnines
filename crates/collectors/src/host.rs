@@ -15,7 +15,7 @@ use systemstat::Platform;
 
 use crate::Collector;
 use crate::disk_activity::DiskActivity;
-use crate::entries::{Entries, at, metrics_of, names, percent};
+use crate::entries::{Entries, at, metrics_of, named, names, percent};
 use crate::file_systems;
 use crate::interface_drops::{self, Drops};
 use crate::system::{self, CpuTime};
@@ -377,10 +377,7 @@ impl Collector for DiskCollector {
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
         let mut entries = Entries::at(time);
         let disks = output.as_array().map(Vec::as_slice).unwrap_or_default();
-        let named = disks
-            .iter()
-            .filter_map(|disk| Some((disk.get("mount_point")?.as_str()?, disk)));
-        for (mount_point, disk) in named {
+        for (mount_point, disk) in named(disks, "mount_point") {
             let series = [mount_point];
             let used = percent(at(disk, "used_bytes"), at(disk, "total_bytes"));
             entries.number("disk.usage", &series, used);

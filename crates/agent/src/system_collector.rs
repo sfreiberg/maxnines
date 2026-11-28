@@ -55,9 +55,10 @@ impl Collector for SystemCollector {
         names(&SYSTEM_METRICS)
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
         // A look has no limit, so one that found nothing panicked.
         Ok(self.background.read_or(
+            time,
             |result, time| self.entries(result, time),
             |_, _, time| {
                 let why = format!("The host couldn't be looked at: {FAILED_UNEXPECTEDLY}");

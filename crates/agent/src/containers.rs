@@ -22,12 +22,12 @@ use bollard::{API_DEFAULT_VERSION, Docker};
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use futures_util::future::join_all;
-use maxnines_collectors::entries::{Entries, at, failed, metrics_of, names, percent};
+use maxnines_collectors::entries::{Entries, at, failed, metrics_of, named, names, percent};
 use maxnines_protocol::entries::Entry;
 use serde_json::{Map, Value, json};
 use tracing::warn;
 
-use crate::background::{Background, FAILED_UNEXPECTEDLY, Missed};
+use crate::background::{Background, Missed};
 use crate::collector::Collector;
 
 /// No host needs more than this many charted, and each one is its own series.
@@ -83,17 +83,14 @@ impl ContainerCollector {
             }
         };
         let settle = move |read: Result<Result<Vec<Value>, String>, Missed>| {
-            let read = match read {
-                Ok(read) => read,
-                Err(Missed::OutOfTime) => {
-                    let limit = ROUND_LIMIT.as_secs();
-                    let error = format!("reading them didn't finish within {limit} seconds");
-                    complain(&told, error.clone());
-                    Err(error)
-                }
+            let read = read.unwrap_or_else(|missed| {
+                let error = missed.why(ROUND_LIMIT);
                 // A panic is in the log already.
-                Err(Missed::Panicked) => Err(FAILED_UNEXPECTEDLY.to_string()),
-            };
+                if missed == Missed::OutOfTime {
+                    complain(&told, error.clone());
+                }
+                Err(error)
+            });
             let mut seen = HashMap::new();
             let settled = match read {
                 Ok(mut rows) => {
@@ -130,10 +127,15 @@ impl Collector for ContainerCollector {
         names(&CONTAINER_METRICS)
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(self
-            .background
-            .read(|result, time| self.entries(result, time)))
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+        // A round that ran out of time or panicked is published as why, which is
+        // also what's said of one that panicked as it was settled, when nothing
+        // was published.
+        Ok(self.background.read_or(
+            time,
+            |result, time| self.entries(result, time),
+            |_, missed, time| container_entries(&unreadable(&missed.why(ROUND_LIMIT)), time),
+        ))
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
@@ -157,10 +159,7 @@ fn container_entries(output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
         return Vec::new();
     };
     let mut entries = Entries::at(time);
-    let named = containers
-        .iter()
-        .filter_map(|container| Some((container.get("name")?.as_str()?, container)));
-    for (name, container) in named {
+    for (name, container) in named(containers, "name") {
         let series = [name];
         let of_limit = percent(
             at(container, "memory_bytes"),
@@ -428,6 +427,7 @@ mod tests {
     use maxnines_collectors::entries::testing::{every_metric_has_an_entry, said, time};
 
     use super::*;
+    use crate::background::FAILED_UNEXPECTEDLY;
     use crate::background::testing::read_once;
 
     fn summary(name: &str) -> ContainerSummary {
@@ -704,6 +704,29 @@ mod tests {
         };
         assert_eq!(collector.collect().unwrap(), Value::Null);
         assert_eq!(read_once(&mut collector).len(), CONTAINER_METRICS.len());
+    }
+
+    /// Nothing was published for it, so what's kept is the round before's, which
+    /// isn't said again as if it had been read.
+    #[test]
+    fn a_round_that_panicked_as_it_was_settled_is_the_error_of_every_metric() {
+        let before = json!([{ "name": "web", "up": 1 }]);
+        let mut collector = ContainerCollector {
+            background: Background::unpublished(before.clone()),
+        };
+        assert_eq!(collector.collect().unwrap(), before);
+        let read = read_once(&mut collector);
+        every_metric_has_an_entry(&collector, &read);
+        let why = format!("Containers couldn't be read: {FAILED_UNEXPECTEDLY}");
+        for entry in &read {
+            assert_eq!(entry.series, [""; 0], "{}", entry.metric);
+            assert_eq!(
+                entry.reading,
+                maxnines_protocol::entries::Reading::Error(why.clone()),
+                "{}",
+                entry.metric
+            );
+        }
     }
 
     #[test]

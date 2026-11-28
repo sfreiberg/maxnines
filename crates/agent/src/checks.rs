@@ -17,7 +17,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, Utc};
 use maxnines_checks::{Credentials, failed_report, limit, run_signed_in, timed_out_report};
-use maxnines_collectors::entries::{Entries, at, filled, names, percent};
+use maxnines_collectors::entries::{Entries, at, filled, named, names, percent};
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::{Check, CheckKind, LocalCheck, MAX_CHECK_NAME_LEN, is_check_name};
 use serde::Deserialize;
@@ -287,20 +287,17 @@ impl Collector for CheckCollector {
         names(&CHECK_METRICS)
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
         Ok(self
             .background
-            .read(|result, time| self.entries(result, time)))
+            .read(time, |result, time| self.entries(result, time)))
     }
 
     /// What one check found, or each of a list, under its own name only and with
     /// the metrics of its kind only, as each runs apart from the others.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
         let mut entries = Entries::at(time);
-        let named = rows_of(output)
-            .iter()
-            .filter_map(|check| Some((check.get("name")?.as_str()?, check)));
-        for (name, check) in named {
+        for (name, check) in named(rows_of(output), "name") {
             let series = [name];
             // One that couldn't be run doesn't say its kind, so any metric might
             // be its.

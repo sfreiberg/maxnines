@@ -69,10 +69,14 @@ impl Collector for RaidCollector {
         names(&RAID_METRICS)
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(self
-            .background
-            .read(|result, time| self.entries(result, time)))
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+        // A look that didn't finish is published as that problem, which is also
+        // what's said of one that panicked as it was published, when nothing was.
+        Ok(self.background.read_or(
+            time,
+            |result, time| self.entries(result, time),
+            |_, missed, time| self.entries(&Found::unfinished(missed).to_value(), time),
+        ))
     }
 
     /// One look at every array and pool: a row for each, and for each problem.
@@ -191,15 +195,10 @@ impl Found {
     /// a pool whose devices stopped answering holds zpool up, and repeating how it
     /// last was would hide that.
     fn unfinished(missed: Missed) -> Self {
-        let problem = match missed {
-            Missed::OutOfTime => format!(
-                "The last look at RAID arrays and ZFS pools didn't finish within {} seconds",
-                ROUND_LIMIT.as_secs()
-            ),
-            Missed::Panicked => "The last look at RAID arrays and ZFS pools failed \
-                unexpectedly, which the agent's log says more about"
-                .to_string(),
-        };
+        let problem = format!(
+            "RAID arrays and ZFS pools couldn't be looked at: {}",
+            missed.why(ROUND_LIMIT)
+        );
         Self {
             arrays: Vec::new(),
             problems: vec![("raid", Unread::Everything, problem)],
@@ -1378,6 +1377,25 @@ mod tests {
 
         let mut waiting = RaidCollector::new().unwrap();
         assert_eq!(waiting.read(time()).unwrap(), []);
+    }
+
+    /// Nothing was published for it, so what's kept is the look before's, which
+    /// isn't said again as if it had been read.
+    #[test]
+    fn a_look_that_panicked_as_it_was_published_is_the_error_of_every_metric() {
+        let mut collector = RaidCollector {
+            background: Background::unpublished(Found::default().to_value()),
+        };
+        let read = read_once(&mut collector);
+        every_metric_has_an_entry(&collector, &read);
+        assert_eq!(read.len(), RAID_METRICS.len());
+        for entry in &read {
+            assert_eq!(entry.series, [""; 0], "{}", entry.metric);
+            let maxnines_protocol::entries::Reading::Error(why) = &entry.reading else {
+                panic!("{}: {:?}", entry.metric, entry.reading);
+            };
+            assert!(why.contains("failed unexpectedly"), "{why}");
+        }
     }
 
     #[test]

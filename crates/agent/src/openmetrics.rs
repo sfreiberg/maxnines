@@ -196,10 +196,10 @@ impl Collector for OpenMetricsCollector {
         names(&OPENMETRICS_METRICS)
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
         Ok(self
             .background
-            .read(|result, time| self.entries(result, time)))
+            .read(time, |result, time| self.entries(result, time)))
     }
 
     /// One read of a page, or each row of a list, under the page's own names only,
@@ -292,7 +292,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::background::testing::{each_is_for_a_series, read_once};
+    use crate::background::testing::{each_is_for_a_series, read_every_time, read_once};
 
     /// A page that answers every request with the body the test has moved it on to.
     struct Served {
@@ -523,6 +523,19 @@ mod tests {
         assert_eq!(read.len(), 4 + 4);
         each_is_for_a_series(&read);
         every_entry_is_for_its_metrics(&collector, &read);
+    }
+
+    #[test]
+    fn a_page_the_config_doesnt_have_says_so_every_time() {
+        let local = ["nowhere".to_string()];
+        let interval = Duration::from_secs(3600);
+        let mut collector =
+            OpenMetricsCollector::new(Vec::new(), &local, &[], &PageDefinitions::new(), interval)
+                .unwrap();
+        let read = read_every_time(&mut collector);
+        assert_eq!(read.len(), OPENMETRICS_METRICS.len());
+        each_is_for_a_series(&read);
+        every_metric_has_an_entry(&collector, &read);
     }
 
     #[test]

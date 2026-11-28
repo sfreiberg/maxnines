@@ -222,6 +222,14 @@ pub fn at<'a>(output: &'a Value, path: &str) -> &'a Value {
         .unwrap_or(&Value::Null)
 }
 
+/// The rows of a list that say what they're called, each with its name: the text
+/// under `key`, which is what a row's series is named by. A row without one can't
+/// be told from the others, so it's left out.
+pub fn named<'a>(rows: &'a [Value], key: &'a str) -> impl Iterator<Item = (&'a str, &'a Value)> {
+    rows.iter()
+        .filter_map(move |row| Some((row.get(key)?.as_str()?, row)))
+}
+
 /// What a name adds to the one it's under, `jobs` for `app.jobs` under `app` where
 /// a dot joins them, or nothing for a name that isn't under it. The name it's under
 /// is taken off whole rather than the name split where the two join, as either part
@@ -523,6 +531,21 @@ mod tests {
         for nothing in ["load.two", "none", "load.one.more", "cores.one"] {
             assert_eq!(at(&output, nothing), &Value::Null, "{nothing}");
         }
+    }
+
+    #[test]
+    fn rows_are_named_by_the_text_under_their_key() {
+        let rows = [
+            json!({ "path": "/var/log", "size": 1 }),
+            // Without one, or with one that isn't text.
+            json!({ "size": 2 }),
+            json!({ "path": 3 }),
+            json!("/etc"),
+            json!({ "path": "/etc", "size": 4 }),
+        ];
+        let found: Vec<(&str, &Value)> = named(&rows, "path").collect();
+        assert_eq!(found, [("/var/log", &rows[0]), ("/etc", &rows[4])]);
+        assert_eq!(named(&[], "path").count(), 0);
     }
 
     #[test]

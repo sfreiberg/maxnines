@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
-use maxnines_collectors::entries::{Entries, at, filled, metrics_of, names};
+use maxnines_collectors::entries::{Entries, at, filled, metrics_of, named, names};
 use maxnines_protocol::entries::Entry;
 use serde_json::{Value, json};
 
@@ -87,20 +87,17 @@ impl Collector for FileCollector {
         names(&FILE_METRICS)
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
         Ok(self
             .background
-            .read(|result, time| self.entries(result, time)))
+            .read(time, |result, time| self.entries(result, time)))
     }
 
     /// What one look at a path found, or each of a list, under its own path only,
     /// as each is looked at apart from the others.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
         let mut entries = Entries::at(time);
-        let named = rows_of(output)
-            .iter()
-            .filter_map(|found| Some((found.get("path")?.as_str()?, found)));
-        for (path, found) in named {
+        for (path, found) in named(rows_of(output), "path") {
             // A path that couldn't be looked at says why, which is the error of
             // everything about it, as it has nothing else.
             let why = filled(at(found, "error")).as_str();
