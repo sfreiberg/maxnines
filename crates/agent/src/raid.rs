@@ -312,6 +312,9 @@ impl Array {
         row.insert("state".into(), json!(self.state));
         row.insert("not_working".into(), json!(self.not_working.join(", ")));
         row.insert("note".into(), json!(self.note));
+        // What a problem's row says it kept from being read, which an array's has
+        // none of. There even so, as every text of a row is.
+        row.insert("unread".into(), json!(""));
         let described = self.zfs.as_ref().is_none_or(|pool| pool.described);
         if described {
             row.insert("devices".into(), json!(self.devices));
@@ -1618,6 +1621,33 @@ mod tests {
             read.iter()
                 .all(|(name, _)| name.contains('[') && !name.contains("zpool")),
             "{read:?}"
+        );
+    }
+
+    /// The server keeps a row's newest text until it's replaced, so every row says
+    /// each of its texts, and the one that's only a problem's is empty on an
+    /// array's, which doesn't make the array a problem.
+    #[test]
+    fn an_arrays_row_always_has_its_texts() {
+        let collector = looking_at_nothing();
+        let found = Found {
+            arrays: vec![Array {
+                name: "/dev/md0".into(),
+                kind: "md",
+                ..Array::default()
+            }],
+            problems: Vec::new(),
+        };
+        let rows = found.to_value();
+        for text in ["level", "state", "not_working", "note", "unread"] {
+            assert_eq!(rows[0][text], "", "{text}");
+        }
+        let entries = collector.entries(&rows, time());
+        every_metric_has_an_entry(&collector, &entries);
+        assert!(
+            said(&entries)
+                .iter()
+                .all(|(_, value)| value.get("error").is_none())
         );
     }
 

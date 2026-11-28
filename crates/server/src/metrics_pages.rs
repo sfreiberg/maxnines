@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use chrono::TimeDelta;
 use maxnines_checks::Login;
-use maxnines_checks::openmetrics::{Page, Totals};
+use maxnines_checks::openmetrics::{Page, Totals, without_new_totals};
 use maxnines_protocol::{Sample, check_metrics_pages, metrics_page_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -339,17 +339,19 @@ impl PageReads {
     }
 
     /// Takes what was kept of a page and gives the rows to save, with whether the
-    /// page answered.
+    /// page answered. A running total seen for the first time has no change to
+    /// save yet, so it has no row, as in what an agent sends.
     fn settle(&self, page: &MetricsPage, kept: Vec<Value>) -> (Vec<Value>, bool) {
         let mut reads = self.reads();
         let result = kept.first().cloned().unwrap_or_default();
         let answered = result["up"] == 1;
         reads.results.insert(page.id, result);
-        let rows = reads
+        let mut rows = reads
             .totals
             .entry(page.id)
             .or_default()
             .settle_with_totals(kept);
+        without_new_totals(&mut rows);
         (rows, answered)
     }
 }
@@ -712,6 +714,42 @@ mod tests {
             })
             .collect();
         assert!(check_names(&many).is_err());
+    }
+
+    /// Saved, it would be a row with a total and no change, which nothing an agent
+    /// sends has.
+    #[test]
+    fn a_running_total_has_no_row_to_save_until_it_has_a_change() {
+        let page = MetricsPage {
+            id: 1,
+            host_id: "a".to_string(),
+            input: input(),
+        };
+        let kept = |jobs: f64| {
+            vec![
+                json!({ "name": "db", "up": 1, "dropped": 0 }),
+                json!(["db jobs_total", jobs, true]),
+                json!(["db queue", 1.0, false]),
+            ]
+        };
+        let reads = PageReads::default();
+
+        let (rows, answered) = reads.settle(&page, kept(100.0));
+        assert!(answered);
+        assert_eq!(
+            rows,
+            [
+                json!({ "name": "db", "up": 1, "dropped": 0 }),
+                json!({ "name": "db queue", "value": 1.0 }),
+            ]
+        );
+        // The total was still kept, so the next read has its change.
+        let (rows, _) = reads.settle(&page, kept(130.0));
+        assert_eq!(
+            rows[1],
+            json!({ "name": "db jobs_total", "change": 30.0, "change_total": 130.0 })
+        );
+        assert_eq!(rows.len(), 3);
     }
 
     #[test]

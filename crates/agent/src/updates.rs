@@ -249,9 +249,7 @@ impl Found {
             ("vulnerable_error", &self.vulnerable_error),
         ];
         for (name, error) in uncounted {
-            if let Some(error) = error {
-                row.insert(name.into(), json!(error));
-            }
+            row.insert(name.into(), json!(error.clone().unwrap_or_default()));
         }
         Value::Object(row)
     }
@@ -1473,8 +1471,36 @@ Software Update found the following new or updated software:
         };
         assert_eq!(
             found.to_value(),
-            json!({ "manager": "apt", "asked": 1, "pending": 3, "security": 1, "reboot_required": 0, "problem": "", "note": "" })
+            json!({
+                "manager": "apt", "asked": 1, "pending": 3, "security": 1, "reboot_required": 0,
+                "problem": "", "note": "", "security_error": "", "vulnerable_error": "",
+            })
         );
+        // Why a number alone couldn't be counted replaces the nothing that was
+        // there, and is nothing again once it's counted.
+        let mut uncounted = Found {
+            manager: "apt",
+            pending: Some(3),
+            ..Found::default()
+        };
+        uncounted.uncounted_security("Security updates", "apt-check isn't installed.");
+        let row = uncounted.to_value();
+        assert_eq!(
+            row["security_error"],
+            "Security updates couldn't be counted. apt-check isn't installed."
+        );
+        assert_eq!(row["vulnerable_error"], "");
+        let collector = asking_nothing();
+        let said = said(&collector.entries(&row, time()));
+        assert_eq!(
+            said[1],
+            (
+                "updates.security".to_string(),
+                json!({ "error": "Security updates couldn't be counted. apt-check isn't installed." })
+            )
+        );
+        // An empty text isn't a reason, so a number with none has nothing.
+        assert_eq!(said[2], ("updates.vulnerable".to_string(), Value::Null));
         let problem = Found::problem("pacman", "checkupdates isn't installed").to_value();
         assert_eq!(problem["problem"], "checkupdates isn't installed");
         assert_eq!(problem["asked"], 0);

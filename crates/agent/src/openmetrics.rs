@@ -15,7 +15,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use maxnines_checks::Login;
-use maxnines_checks::openmetrics::{MAX_SERIES, Page, TIMED_OUT, TIMEOUT, Totals};
+use maxnines_checks::openmetrics::{
+    MAX_SERIES, Page, TIMED_OUT, TIMEOUT, Totals, without_new_totals,
+};
 use maxnines_collectors::entries::{Entries, at, filled, names, under};
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::{check_metrics_pages, is_page_name};
@@ -187,7 +189,7 @@ impl Collector for OpenMetricsCollector {
         // is a row only its entries are read from.
         let mut rows = self.background.rows();
         if let Some(rows) = rows.as_array_mut() {
-            rows.retain(|row| row.get("change_total").is_none() || row.get("change").is_some());
+            without_new_totals(rows);
         }
         Ok(rows)
     }

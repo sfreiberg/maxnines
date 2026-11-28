@@ -185,8 +185,8 @@ struct Known {
 }
 
 impl Known {
-    /// Every row has a number, `asleep`, and its text, `note`, even when empty, as
-    /// the server keeps a row's newest text until it's replaced.
+    /// Every row has a number, `asleep`, and its texts, `note` and `series`, even
+    /// when empty, as the server keeps a row's newest text until it's replaced.
     fn publish(&mut self, found: Result<Round, Missed>) -> Value {
         match found {
             // Out of time, or panicked: what was known still stands.
@@ -202,26 +202,33 @@ impl Known {
                         Drive::Read { device, mut row } => {
                             row["asleep"] = json!(0);
                             row["note"] = json!("");
+                            row["series"] = json!("");
                             (device, row)
                         }
                         Drive::Asleep { device } => {
-                            let mut row = self.rows.remove(&device).unwrap_or_else(
-                                || json!({ "name": device, "device": device, "note": "" }),
-                            );
+                            let mut row = self.rows.remove(&device).unwrap_or_else(|| {
+                                json!({ "name": device, "device": device, "note": "", "series": "" })
+                            });
                             row["asleep"] = json!(1);
                             (device, row)
                         }
                         Drive::Unreadable { device, error } => {
-                            let mut row = json!({ "name": device, "device": device, "asleep": 0, "note": error });
                             // The series it was when it was last read, which is
-                            // the one that says why it has nothing now.
+                            // the one that says why it has nothing now. Empty
+                            // for one never read as anything but its device.
                             let last = self.rows.get(&device);
-                            let series = last.and_then(|last| {
-                                last.get("series").or_else(|| last.get("name"))?.as_str()
+                            let series = last
+                                .and_then(|last| {
+                                    filled(at(last, "series"))
+                                        .as_str()
+                                        .or_else(|| at(last, "name").as_str())
+                                })
+                                .filter(|series| *series != device)
+                                .unwrap_or_default();
+                            let row = json!({
+                                "name": device, "device": device, "asleep": 0,
+                                "note": error, "series": series,
                             });
-                            if let Some(series) = series.filter(|series| *series != device) {
-                                row["series"] = json!(series);
-                            }
                             (device, row)
                         }
                     };
@@ -677,7 +684,7 @@ mod tests {
               "model": "Samsung SSD 870 EVO 1TB", "serial": "S6PT", "protocol": "ATA",
               "healthy": 1, "temperature_celsius": 31.0, "power_on_secs": 3600.0,
               "power_cycles": 412.0, "reallocated": 0.0, "pending": 0.0,
-              "uncorrectable": 0.0, "crc_errors": 2.0, "asleep": 0, "note": "" },
+              "uncorrectable": 0.0, "crc_errors": 2.0, "asleep": 0, "note": "", "series": "" },
             // Asleep since the agent started, so it has never been asked.
             { "name": "/dev/sdc", "device": "/dev/sdc", "asleep": 1, "note": "" },
             // One without a name can't be told from the others.
@@ -1141,6 +1148,7 @@ mod tests {
         let mut asleep = awake;
         asleep["asleep"] = json!(1);
         asleep["note"] = json!("");
+        asleep["series"] = json!("");
         assert_eq!(published, json!([asleep]));
         // Never seen awake, it's listed with nothing to say.
         let mut fresh = Known::default();
@@ -1148,7 +1156,9 @@ mod tests {
             fresh.publish(Ok(Round::Drives(vec![Drive::Asleep {
                 device: "/dev/sdc".into()
             }]))),
-            json!([{ "name": "/dev/sdc", "device": "/dev/sdc", "asleep": 1, "note": "" }])
+            json!([{
+                "name": "/dev/sdc", "device": "/dev/sdc", "asleep": 1, "note": "", "series": "",
+            }])
         );
     }
 
@@ -1174,7 +1184,7 @@ mod tests {
             device: "/dev/sda".into(),
             row: json!({ "name": "a" }),
         };
-        let read = json!([{ "name": "a", "asleep": 0, "note": "" }]);
+        let read = json!([{ "name": "a", "asleep": 0, "note": "", "series": "" }]);
         assert_eq!(known.publish(Ok(Round::Drives(vec![drive]))), read);
         assert_eq!(known.publish(Err(Missed::OutOfTime)), read);
         let unreadable = Drive::Unreadable {
@@ -1183,7 +1193,11 @@ mod tests {
         };
         assert_eq!(
             known.publish(Ok(Round::Drives(vec![unreadable]))),
-            json!([{ "name": "/dev/sdd", "device": "/dev/sdd", "asleep": 0, "note": "Unknown USB bridge" }])
+            // Never read as anything but its device, it has no other series.
+            json!([{
+                "name": "/dev/sdd", "device": "/dev/sdd", "asleep": 0,
+                "note": "Unknown USB bridge", "series": "",
+            }])
         );
         let problem = Round::Problem("smartctl isn't installed".into());
         assert_eq!(

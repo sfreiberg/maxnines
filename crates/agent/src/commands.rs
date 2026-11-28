@@ -246,15 +246,15 @@ impl Outcome {
     /// they are. A plugin that couldn't be run has why as its `error` too, as a
     /// custom metric does.
     fn report(self, name: &str) -> Vec<Value> {
-        let mut own = json!({
+        // Its texts are always there, even when empty, as the server keeps a row's
+        // newest text until it's replaced.
+        let own = json!({
             "name": name,
             "status": self.status,
             "ok": u8::from(self.status == OK),
             "message": self.message,
+            "error": if self.failed { self.message.as_str() } else { "" },
         });
-        if self.failed {
-            own["error"] = json!(self.message);
-        }
         std::iter::once(own)
             .chain(
                 self.values.into_iter().map(
@@ -654,7 +654,7 @@ mod tests {
         assert_eq!(
             outcome.report("load"),
             [
-                json!({ "name": "load", "status": 1, "ok": 0, "message": "LOAD WARNING" }),
+                json!({ "name": "load", "status": 1, "ok": 0, "message": "LOAD WARNING", "error": "" }),
                 json!({ "name": "load.load1", "value": 4.5 }),
             ]
         );

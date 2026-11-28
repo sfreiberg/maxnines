@@ -68,9 +68,10 @@ impl Reading {
             "problem".into(),
             json!(self.problem.clone().unwrap_or_default()),
         );
-        if let Some(problem) = self.problem.as_ref().filter(|_| self.failed) {
-            row.insert("error".into(), json!(problem));
-        }
+        // Always there, even when empty, as the server keeps a row's newest text
+        // until it's replaced.
+        let error = self.problem.as_deref().filter(|_| self.failed);
+        row.insert("error".into(), json!(error.unwrap_or_default()));
         Value::Object(row)
     }
 }
@@ -628,11 +629,16 @@ mod tests {
         let kernel = from_kernel(0x2001, 48_677).to_value();
         assert_eq!(
             kernel,
-            json!({ "known": 1, "synced": 1, "max_error_secs": 0.048677, "problem": "" })
+            json!({
+                "known": 1, "synced": 1, "max_error_secs": 0.048677, "problem": "", "error": "",
+            })
         );
+        // A service that's idle is a reading, so its problem isn't an error, and
+        // its texts are there all the same.
         let idle = from_windows(Service::Idle, None, None).to_value();
         assert_eq!(idle["known"], 0);
-        assert_eq!(idle.as_object().unwrap().len(), 2, "{idle}");
+        assert_eq!(idle["error"], "");
+        assert_eq!(idle.as_object().unwrap().len(), 3, "{idle}");
         let missing = from_windows(Service::Missing, None, None).to_value();
         assert_eq!(missing["error"], MISSING);
         let off = from_windows(Service::Off, None, None).to_value();
