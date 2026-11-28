@@ -14,12 +14,12 @@
 //! Asking a sleeping disk wakes it, so a disk in standby isn't asked, and keeps what
 //! it last said until it wakes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use maxnines_collectors::entries::{Entries, at, failed, filled, metrics_of, names};
+use maxnines_collectors::entries::{Entries, at, failed, filled, metrics_of, named, names};
 use maxnines_protocol::entries::Entry;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -106,10 +106,17 @@ impl Collector for SmartCollector {
         }
         let mut entries = Entries::at(time);
         // A drive that can't be read is named by its device, and keeps the series
-        // it was last read as, which is the one that has nothing now.
-        let named = rows.iter().filter_map(|drive| {
-            let name = drive.get("series").or_else(|| drive.get("name"))?;
-            Some((name.as_str()?, drive))
+        // it was last read as, which is the one that has nothing now. Unless this
+        // look read that series: the same drive under another device, which is
+        // what's said of it, and what couldn't be read is only its old device.
+        let last = |drive| filled(at(drive, "series")).as_str();
+        let read: HashSet<&str> = named(rows, "name")
+            .filter(|(_, drive)| last(drive).is_none())
+            .map(|(name, _)| name)
+            .collect();
+        let named = named(rows, "name").map(|(name, drive)| {
+            let series = last(drive).filter(|series| !read.contains(series));
+            (series.unwrap_or(name), drive)
         });
         for (name, drive) in named {
             // Why a drive couldn't be read is its note, which is the error of
@@ -768,6 +775,62 @@ mod tests {
                 json!({ "error": "it stopped answering" })
             )));
         }
+    }
+
+    /// The system gave the drive a new device and the old one no longer answers.
+    /// The old device's row comes first and was last read as the same series, so
+    /// it would be what's said of the drive, and it has nothing.
+    #[test]
+    fn a_drive_read_under_a_new_device_is_not_hidden_by_its_old_one() {
+        let collector = asking_nothing();
+        let mut known = Known::default();
+        let nvme = "Samsung SSD 980 PRO 1TB S5GXNF0R654321B";
+        known.publish(Ok(Round::Drives(vec![parse_drive(
+            "/dev/nvme0",
+            NVME.as_bytes(),
+        )])));
+        let moved = || {
+            Ok(Round::Drives(vec![
+                Drive::Unreadable {
+                    device: "/dev/nvme0".into(),
+                    error: "it stopped answering".into(),
+                },
+                parse_drive("/dev/nvme1", NVME.as_bytes()),
+            ]))
+        };
+        // And for as long as the old device is still listed.
+        for _ in 0..2 {
+            let output = known.publish(moved());
+            assert_eq!(output[0]["name"], "/dev/nvme0");
+            assert_eq!(output[0]["series"], nvme);
+            assert_eq!(output[1]["name"], nvme);
+            let entries = collector.entries(&output, time());
+            every_metric_has_an_entry(&collector, &entries);
+            let said = said(&entries);
+            assert_eq!(said.len(), SMART_METRICS.len() * 2);
+            let why = json!({ "error": "it stopped answering" });
+            for (name, value) in [
+                (format!("smart.healthy[{nvme}]"), json!(true)),
+                (format!("smart.device[{nvme}]"), json!("/dev/nvme1")),
+                ("smart.healthy[/dev/nvme0]".to_string(), why),
+                ("smart.device[/dev/nvme0]".to_string(), json!("/dev/nvme0")),
+            ] {
+                assert!(said.contains(&(name.clone(), value)), "{name}: {said:?}");
+            }
+        }
+
+        // Once the drive itself stops answering, the series it was read as is the
+        // one that has nothing, as before.
+        let output = known.publish(Ok(Round::Drives(vec![Drive::Unreadable {
+            device: "/dev/nvme1".into(),
+            error: "it stopped answering".into(),
+        }])));
+        let said = said(&collector.entries(&output, time()));
+        assert_eq!(said.len(), SMART_METRICS.len());
+        assert!(said.contains(&(
+            format!("smart.healthy[{nvme}]"),
+            json!({ "error": "it stopped answering" })
+        )));
     }
 
     /// What was known stays for the host's page, but it isn't a reading of the

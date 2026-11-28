@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use maxnines_collectors::entries::{Entries, at, filled, metrics_of, names};
+use maxnines_collectors::entries::{Entries, at, filled, metrics_of, named, names};
 use maxnines_protocol::entries::Entry;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -80,37 +80,57 @@ impl Collector for RaidCollector {
     }
 
     /// One look at every array and pool: a row for each, and for each problem.
+    ///
+    /// What couldn't be asked says why, as the error of the metrics it would have
+    /// read. Whichever arrays or pools those are of isn't known, so it's every
+    /// series', unless some were read all the same: an error never speaks for a
+    /// series the same look read. Then it's the error of what's known to be
+    /// missing, which is the rest of each pool `zpool list` named when `zpool
+    /// status` couldn't be asked, and otherwise of a series named by what was
+    /// asked, as the problem's row is, which is never an array's name.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
         let Some(rows) = output.as_array() else {
             return Vec::new();
         };
         let mut entries = Entries::at(time);
-        for row in rows {
-            // What couldn't be asked says why, as the error of the metrics it
-            // would have read, whichever arrays or pools those are of.
-            if let Some(problem) = filled(at(row, "problem")).as_str() {
-                let unread = at(row, "unread").as_str();
-                if unread != Some(Unread::Pools.as_str()) {
-                    for metric in ARRAY_METRICS {
-                        entries.error(metric, &[], problem);
-                    }
-                }
-                if unread != Some(Unread::Arrays.as_str()) {
-                    for metric in ZFS_METRICS {
-                        entries.error(metric, &[], problem);
-                    }
-                }
-                continue;
+        let problem_of = |row| filled(at(row, "problem")).as_str();
+        let unread_of = |row| at(row, "unread").as_str();
+        let is_pool = |row: &Value| at(row, "kind") == "zfs";
+        let read = || named(rows, "name").filter(|(_, row)| problem_of(row).is_none());
+        let (any_read, any_pool) = (read().next().is_some(), read().any(|(_, row)| is_pool(row)));
+        // Why zpool said no more of the pools it listed.
+        let undescribed = rows
+            .iter()
+            .filter(|row| any_pool && unread_of(row) == Some(Unread::Pools.as_str()))
+            .find_map(problem_of);
+        for (name, row) in read() {
+            let why = undescribed.filter(|_| is_pool(row));
+            for (metric, field) in RAID_FIELDS {
+                entries.read_or(metric, &[name], at(row, field), why);
             }
-            let Some(name) = at(row, "name").as_str() else {
+            if is_pool(row) {
+                for (metric, field) in ZFS_FIELDS {
+                    entries.read_or(metric, &[name], at(row, field), why);
+                }
+            }
+        }
+        for row in rows {
+            let Some(problem) = problem_of(row) else {
                 continue;
             };
-            for (metric, field) in RAID_FIELDS {
-                entries.read(metric, &[name], at(row, field));
+            let unread = unread_of(row);
+            let asked = [at(row, "name").as_str().unwrap_or_default()];
+            let series = |some_read: bool| if some_read { &asked[..] } else { &[] };
+            if unread != Some(Unread::Pools.as_str()) {
+                for metric in ARRAY_METRICS {
+                    entries.error(metric, series(any_read), problem);
+                }
             }
-            if at(row, "kind") == "zfs" {
-                for (metric, field) in ZFS_FIELDS {
-                    entries.read(metric, &[name], at(row, field));
+            // Said of each pool above, when it's why they have no more.
+            let said = any_pool && unread == Some(Unread::Pools.as_str());
+            if unread != Some(Unread::Arrays.as_str()) && !said {
+                for metric in ZFS_METRICS {
+                    entries.error(metric, series(any_pool), problem);
                 }
             }
         }
@@ -1490,6 +1510,115 @@ mod tests {
             assert!(!name.contains('['), "{name}");
             assert!(value["error"].is_string(), "{name}: {value}");
         }
+    }
+
+    /// No error speaks for a series the same look has a value for: an error's
+    /// series starts none of its metric's series that were read.
+    fn no_error_covers_what_was_read(entries: &[Entry]) {
+        use maxnines_protocol::entries::Reading;
+        for error in entries {
+            if !matches!(error.reading, Reading::Error(_)) {
+                continue;
+            }
+            for read in entries {
+                let covered = read.metric == error.metric && read.series.starts_with(&error.series);
+                assert!(
+                    !covered || !matches!(read.reading, Reading::Value(_)),
+                    "{}{:?} covers {:?}",
+                    error.metric,
+                    error.series,
+                    read.series
+                );
+            }
+        }
+    }
+
+    /// The pool was read, so what `/proc/mdstat` would have said can't be every
+    /// series' error. It's on a series named by what was asked instead.
+    #[test]
+    fn what_could_not_be_asked_never_speaks_for_what_was_read_beside_it() {
+        let collector = looking_at_nothing();
+        let pools = parse_zpool("tank\tONLINE\t1000\t5\t40\n", "", after_capture());
+        let found = Found {
+            arrays: pools,
+            problems: vec![(
+                "/proc/mdstat",
+                Unread::Arrays,
+                "/proc/mdstat couldn't be read".into(),
+            )],
+        };
+        let entries = collector.entries(&found.to_value(), time());
+        every_metric_has_an_entry(&collector, &entries);
+        no_error_covers_what_was_read(&entries);
+        let read = said(&entries);
+        let why = json!({ "error": "/proc/mdstat couldn't be read" });
+        assert!(read.contains(&("raid.degraded[tank]".to_string(), json!(false))));
+        assert!(read.contains(&("zfs.size[tank]".to_string(), json!(1000.0))));
+        for metric in ARRAY_METRICS {
+            assert!(
+                read.contains(&(format!("{metric}[/proc/mdstat]"), why.clone())),
+                "{metric}: {read:?}"
+            );
+        }
+        // Nothing of ZFS's went unread, and nothing is said of every series.
+        assert!(
+            read.iter().all(|(name, value)| name.contains('[')
+                && (name.starts_with("raid.") || value["error"].is_null())),
+            "{read:?}"
+        );
+    }
+
+    /// `zpool list` named the pool and said how full it is, so why `zpool status`
+    /// couldn't be asked is the error of the rest of that pool, and of nothing
+    /// that was read.
+    #[test]
+    fn why_status_could_not_be_asked_is_the_error_of_what_each_listed_pool_lacks() {
+        let collector = looking_at_nothing();
+        let mut arrays = parse_zpool("tank\tDEGRADED\t1000\t5\t40\n", "", after_capture());
+        arrays.push(Array {
+            name: "/dev/md0".into(),
+            kind: "md",
+            devices: 2,
+            working_devices: 2,
+            ..Array::default()
+        });
+        let found = Found {
+            arrays,
+            problems: vec![(
+                "/usr/sbin/zpool",
+                Unread::Pools,
+                "zpool status couldn't be run".into(),
+            )],
+        };
+        let entries = collector.entries(&found.to_value(), time());
+        every_metric_has_an_entry(&collector, &entries);
+        no_error_covers_what_was_read(&entries);
+        let read = said(&entries);
+        let why = json!({ "error": "zpool status couldn't be run" });
+        for (name, value) in [
+            ("raid.degraded[tank]", json!(true)),
+            ("zfs.size[tank]", json!(1000.0)),
+            ("zfs.used[tank]", json!(40.0)),
+            ("raid.devices[tank]", why.clone()),
+            ("raid.rebuild_progress[tank]", why.clone()),
+            ("zfs.read_errors[tank]", why.clone()),
+            ("zfs.scrub_age[tank]", why.clone()),
+            // The md array beside it was read whole, so what it has none of is
+            // nothing rather than unread.
+            ("raid.devices[/dev/md0]", json!(2)),
+            ("raid.rebuild_progress[/dev/md0]", Value::Null),
+        ] {
+            assert!(
+                read.contains(&(name.to_string(), value)),
+                "{name}: {read:?}"
+            );
+        }
+        // Nothing is said of every series, or of one named for zpool.
+        assert!(
+            read.iter()
+                .all(|(name, _)| name.contains('[') && !name.contains("zpool")),
+            "{read:?}"
+        );
     }
 
     /// `zpool list` still says how full a pool is when `zpool status` can't

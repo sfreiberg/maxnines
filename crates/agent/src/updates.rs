@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use maxnines_collectors::entries::{Entries, at, filled, metrics_of, names};
+use maxnines_collectors::entries::{Entries, at, filled, names};
 use maxnines_protocol::entries::Entry;
 use serde_json::{Map, Value, json};
 
@@ -105,36 +105,50 @@ fn look_entries(output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
     // known, and each system says its own numbers, so the others have nothing.
     let problem = filled(at(output, "problem")).as_str();
     let says = numbers_of(at(output, "manager").as_str().unwrap_or_default());
-    for ((metric, field), uncounted) in UPDATES_FIELDS.into_iter().zip(UPDATES_UNCOUNTED) {
+    for (metric, field, uncounted) in UPDATES_FIELDS {
         // Or why this number alone couldn't be counted.
-        let why = problem
-            .filter(|_| says.contains(&metric))
-            .or_else(|| filled(at(output, uncounted)).as_str());
+        let alone = uncounted.and_then(|uncounted| filled(at(output, uncounted)).as_str());
+        let why = problem.filter(|_| says.contains(&metric)).or(alone);
         entries.read_or(metric, &[], at(output, field), why);
     }
     entries.done()
 }
 
 /// The metrics, and what each is read from: the numbers, then what was asked and
-/// what went wrong with part of asking.
-const UPDATES_FIELDS: [(&str, &str); 7] = [
-    ("updates.pending", "pending"),
-    ("updates.security", "security"),
-    ("updates.vulnerable", "vulnerable"),
-    ("updates.reboot_required", "reboot_required"),
-    ("updates.lists_age", "lists_age_secs"),
-    ("updates.manager", "manager"),
-    ("updates.note", "note"),
+/// what went wrong with part of asking. A number that's asked for apart from the
+/// rest also has where a row says why it alone couldn't be counted.
+const UPDATES_FIELDS: [(&str, &str, Option<&str>); 7] = [
+    ("updates.pending", "pending", None),
+    ("updates.security", "security", Some("security_error")),
+    ("updates.vulnerable", "vulnerable", Some("vulnerable_error")),
+    ("updates.reboot_required", "reboot_required", None),
+    ("updates.lists_age", "lists_age_secs", None),
+    ("updates.manager", "manager", None),
+    ("updates.note", "note", None),
 ];
 
-/// Where a row says why a number alone couldn't be counted, in the same order, for
-/// the numbers that are asked for apart from the rest.
-const UPDATES_UNCOUNTED: [&str; 7] = ["", "security_error", "vulnerable_error", "", "", "", ""];
+const UPDATES_METRICS: [&str; 7] = {
+    let mut metrics = [""; 7];
+    let mut at = 0;
+    while at < metrics.len() {
+        metrics[at] = UPDATES_FIELDS[at].0;
+        at += 1;
+    }
+    metrics
+};
 
-const UPDATES_METRICS: [&str; 7] = metrics_of(&[], &UPDATES_FIELDS);
+/// Every number there is to ask a package manager for.
+const UPDATES_NUMBERS: [&str; 5] = [
+    "updates.pending",
+    "updates.security",
+    "updates.vulnerable",
+    "updates.reboot_required",
+    "updates.lists_age",
+];
 
 /// The numbers a package manager is asked for, by what its row calls it. One
-/// that isn't known is only known to have updates to count.
+/// that isn't known, as when the first look never finished, could say any of
+/// them, so what went wrong is the error of them all.
 fn numbers_of(manager: &str) -> &'static [&'static str] {
     match manager {
         "apt" | "dnf" | "yum" | "zypper" | "windows_update" => &[
@@ -155,7 +169,7 @@ fn numbers_of(manager: &str) -> &'static [&'static str] {
             "updates.lists_age",
         ],
         "softwareupdate" => &["updates.pending", "updates.lists_age"],
-        _ => &["updates.pending"],
+        _ => &UPDATES_NUMBERS,
     }
 }
 
@@ -1062,8 +1076,43 @@ mod tests {
         }
         assert_eq!(errors("pkg"), [pending, vulnerable, reboot, lists]);
         assert_eq!(errors("softwareupdate"), [pending, lists]);
-        // A distribution whose package manager isn't known.
-        assert_eq!(errors(""), [pending]);
+        // A distribution whose package manager isn't known could say any of them.
+        assert_eq!(errors(""), [pending, security, vulnerable, reboot, lists]);
+    }
+
+    /// Nothing is known yet, not even what would be asked, so no number can be
+    /// said not to be this system's.
+    #[test]
+    fn a_first_look_that_did_not_finish_is_an_error_on_every_number() {
+        let mut collector = UpdatesCollector {
+            background: Background::missing(Value::Null, Missed::OutOfTime),
+        };
+        assert_eq!(collector.collect().unwrap(), Value::Null);
+        let read = read_once(&mut collector);
+        every_metric_has_an_entry(&collector, &read);
+        let why = format!(
+            "Updates couldn't be counted: it didn't finish within {} seconds",
+            ROUND_LIMIT.as_secs()
+        );
+        for entry in &read {
+            let expected = match UPDATES_NUMBERS.contains(&entry.metric.as_str()) {
+                true => Reading::Error(why.clone()),
+                false => Reading::Nothing,
+            };
+            assert_eq!(entry.reading, expected, "{}", entry.metric);
+        }
+    }
+
+    #[test]
+    fn every_number_is_a_metric_and_the_rest_are_text() {
+        for number in UPDATES_NUMBERS {
+            assert!(UPDATES_METRICS.contains(&number), "{number}");
+        }
+        let text: Vec<&str> = UPDATES_METRICS
+            .into_iter()
+            .filter(|metric| !UPDATES_NUMBERS.contains(metric))
+            .collect();
+        assert_eq!(text, ["updates.manager", "updates.note"]);
     }
 
     #[test]
