@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::templates::is_key;
+use crate::templates::{is_helper, is_key};
 
 /// The longest a metric's whole name can be.
 pub const MAX_METRIC_LEN: usize = 255;
@@ -25,8 +25,15 @@ pub const MAX_METRIC_LEN: usize = 255;
 /// lowercase letters, digits and underscores, starting with a letter, as a key
 /// is, and up to [`MAX_METRIC_LEN`] characters in all. The first part is its
 /// prefix, which is a template's key or what a collector's metrics start with.
+/// The last may start with an underscore, as a template's column that's only for
+/// working other metrics out does: `mongodb._leader`.
 pub fn is_metric_name(name: &str) -> bool {
-    name.len() <= MAX_METRIC_LEN && name.contains('.') && name.split('.').all(is_key)
+    let Some((before, last)) = name.rsplit_once('.') else {
+        return false;
+    };
+    name.len() <= MAX_METRIC_LEN
+        && before.split('.').all(is_key)
+        && (is_key(last) || is_helper(last))
 }
 
 /// A metric's prefix and its name under it, `postgres` and `lag` for `postgres.lag`,
@@ -427,6 +434,9 @@ mod tests {
             "a.b.c.d.e.f",
             "php_fpm.listen_queue",
             "disk_2.io9",
+            // A column only for working other metrics out.
+            "mongodb._leader",
+            "a.b._c",
             long.as_str(),
             parts.as_str(),
         ] {
@@ -447,6 +457,12 @@ mod tests {
             "cpu usage.x",
             "cpu.9lives",
             "_cpu.usage",
+            "a._b.c",
+            "cpu._",
+            "cpu.__usage",
+            "cpu._9lives",
+            // What says which query a row is from, which is never a metric.
+            "cpu._query",
             "cpu.usage ",
             too_long_a_part.as_str(),
             too_long.as_str(),
