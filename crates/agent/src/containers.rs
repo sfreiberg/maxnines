@@ -166,7 +166,7 @@ fn container_entries(output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
             at(container, "memory_bytes"),
             at(container, "memory_limit_bytes"),
         );
-        entries.number("container.memory_limit", &series, of_limit);
+        entries.number("container.memory_usage", &series, of_limit);
         for (metric, field) in CONTAINER_FIELDS {
             entries.read(metric, &series, at(container, field));
         }
@@ -184,7 +184,7 @@ const CONTAINER_FIELDS: [(&str, &str); 14] = [
     ("container.up", "up"),
     ("container.cpu", "cpu_percent"),
     ("container.memory", "memory_bytes"),
-    ("container.memory_limit_bytes", "memory_limit_bytes"),
+    ("container.memory_limit", "memory_limit_bytes"),
     ("container.received", "received_bytes"),
     ("container.sent", "sent_bytes"),
     ("container.read", "read_bytes"),
@@ -198,7 +198,7 @@ const CONTAINER_FIELDS: [(&str, &str); 14] = [
 ];
 
 /// Every metric a container has: the one worked out, then those read as they are.
-const CONTAINER_METRICS: [&str; 15] = metrics_of(&["container.memory_limit"], &CONTAINER_FIELDS);
+const CONTAINER_METRICS: [&str; 15] = metrics_of(&["container.memory_usage"], &CONTAINER_FIELDS);
 
 /// Logs why containers can't be read, once for each new reason, as they're read
 /// every interval.
@@ -637,11 +637,11 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                (of("container.memory_limit[web]"), json!(20.0)),
+                (of("container.memory_usage[web]"), json!(20.0)),
                 (of("container.up[web]"), json!(true)),
                 (of("container.cpu[web]"), json!(12.5)),
                 (of("container.memory[web]"), json!(200)),
-                (of("container.memory_limit_bytes[web]"), json!(1000)),
+                (of("container.memory_limit[web]"), json!(1000)),
                 // The running totals, as Docker counts them.
                 (of("container.received[web]"), json!(11000)),
                 (of("container.sent[web]"), json!(22000)),
@@ -654,11 +654,11 @@ mod tests {
                 (of("container.health[web]"), json!("healthy")),
                 (of("container.exit_code[web]"), Value::Null),
                 // One that isn't running uses nothing.
-                (of("container.memory_limit[worker]"), Value::Null),
+                (of("container.memory_usage[worker]"), Value::Null),
                 (of("container.up[worker]"), json!(false)),
                 (of("container.cpu[worker]"), Value::Null),
                 (of("container.memory[worker]"), Value::Null),
-                (of("container.memory_limit_bytes[worker]"), Value::Null),
+                (of("container.memory_limit[worker]"), Value::Null),
                 (of("container.received[worker]"), Value::Null),
                 (of("container.sent[worker]"), Value::Null),
                 (of("container.read[worker]"), Value::Null),
@@ -742,8 +742,8 @@ mod tests {
             ("container.up[web]", json!(true)),
             ("container.cpu[web]", Value::Null),
             ("container.memory[web]", json!(200)),
-            ("container.memory_limit[web]", json!(20.0)),
-            ("container.memory_limit_bytes[web]", json!(1000)),
+            ("container.memory_usage[web]", json!(20.0)),
+            ("container.memory_limit[web]", json!(1000)),
             ("container.received[web]", json!(11)),
             ("container.sent[web]", json!(22)),
             ("container.read[web]", json!(5)),
