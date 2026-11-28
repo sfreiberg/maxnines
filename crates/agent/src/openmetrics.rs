@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use maxnines_checks::Login;
 use maxnines_checks::openmetrics::{MAX_SERIES, Page, TIMED_OUT, TIMEOUT, Totals};
-use maxnines_collectors::entries::{Entries, at, filled, names};
+use maxnines_collectors::entries::{Entries, at, filled, names, under};
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::{check_metrics_pages, is_page_name};
 use serde::Deserialize;
@@ -203,34 +203,68 @@ impl Collector for OpenMetricsCollector {
     }
 
     /// One read of a page, or each row of a list, under the page's own names only,
-    /// as each is read apart from the others.
+    /// as each is read apart from the others. A page's own row says whether it's
+    /// up, and each of its lines is a row after it, which is a series under the
+    /// page's: the page, then the line, labels and all.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
         let mut entries = Entries::at(time);
-        let named = rows_of(output)
-            .iter()
-            .filter_map(|row| Some((row.get("name")?.as_str()?, row)));
-        // Each series is named as its row is: a page by its name, and a line by its
-        // page's name and the line, labels and all.
-        for (name, row) in named {
-            if row.get("up").is_some() {
-                // A page that didn't answer is a value of whether it's up, and why
-                // is the error of everything it would have said. The page's own
-                // row says something of its lines every time, so the error ends
-                // when it answers again.
-                entries.read("openmetrics.up", &[name], at(row, "up"));
-                let why = filled(at(row, "error")).as_str();
-                entries.read_or("openmetrics.dropped", &[name], at(row, "dropped"), why);
-                entries.read_or("openmetrics.value", &[name], &Value::Null, why);
-                entries.read_or("openmetrics.rate", &[name], &Value::Null, why);
-            } else if row.get("change").is_some() || row.get("change_total").is_some() {
-                // The running total as the page gave it, not its change.
-                entries.read("openmetrics.rate", &[name], at(row, "change_total"));
-            } else {
-                entries.read("openmetrics.value", &[name], at(row, "value"));
+        let rows = rows_of(output);
+        // The page whose lines the rows that follow are.
+        let mut page = None;
+        for (index, row) in rows.iter().enumerate() {
+            let name = row.get("name").and_then(Value::as_str);
+            if row.get("up").is_none() {
+                match line_of(page, row) {
+                    // The running total as the page gave it, not its change.
+                    Some((page, line)) if is_total(row) => {
+                        entries.read("openmetrics.rate", &[page, line], at(row, "change_total"));
+                    }
+                    Some((page, line)) => {
+                        entries.read("openmetrics.value", &[page, line], at(row, "value"));
+                    }
+                    None => {}
+                }
+                continue;
+            }
+            // One without a name can't be told from the others, and nor can its
+            // lines.
+            page = name;
+            let Some(name) = name else { continue };
+            // A page that didn't answer is a value of whether it's up, and why is
+            // the error of everything it would have said, which the page's own
+            // series speaks for. One that answered says each of its lines, or that
+            // it has none of a kind, so the error ends either way.
+            entries.read("openmetrics.up", &[name], at(row, "up"));
+            let why = filled(at(row, "error")).as_str();
+            entries.read_or("openmetrics.dropped", &[name], at(row, "dropped"), why);
+            let lines = || {
+                let rest = rows[index + 1..].iter();
+                rest.take_while(|row| row.get("up").is_none())
+                    .filter(|row| line_of(page, row).is_some())
+            };
+            for (metric, total) in [("openmetrics.value", false), ("openmetrics.rate", true)] {
+                match why {
+                    Some(why) => entries.error(metric, &[name], why),
+                    None if lines().any(|row| is_total(row) == total) => {}
+                    None => entries.nothing(metric, &[name]),
+                }
             }
         }
         entries.done()
     }
+}
+
+/// The page a line's row belongs to and the line, from the row's name, which is the
+/// two joined by a space: the page is the one whose own row came before it. Nothing
+/// for a row that isn't under that page's name.
+fn line_of<'a>(page: Option<&'a str>, row: &'a Value) -> Option<(&'a str, &'a str)> {
+    let page = page?;
+    Some((page, under(row.get("name")?.as_str()?, page, ' ')?))
+}
+
+/// Whether a line's row is a running total's rather than a level's.
+fn is_total(row: &Value) -> bool {
+    row.get("change").is_some() || row.get("change_total").is_some()
 }
 
 /// A page's metrics: whether it answered and how many series were over the limit,
@@ -375,11 +409,11 @@ mod tests {
     #[test]
     fn page_entries_have_a_series_for_each_page_and_each_of_its_lines() {
         let collector = reading_nothing();
-        let requests = r#"app:9100 http_requests_total{method="GET",code="200"}"#;
+        let requests = r#"http_requests_total{method="GET",code="200"}"#;
         let output = json!([
             { "name": "app:9100", "up": 1, "dropped": 5 },
             { "name": "app:9100 queue", "value": 1.5 },
-            { "name": requests, "change": 30.0, "change_total": 1057.0 },
+            { "name": format!("app:9100 {requests}"), "change": 30.0, "change_total": 1057.0 },
             // A change with no total beside it has nothing to give.
             { "name": "app:9100 jobs_total", "change": 2.0 },
             // A line whose number isn't one.
@@ -388,7 +422,15 @@ mod tests {
             { "name": "app:9100 new_total", "change_total": 7.0 },
             // A page that didn't answer says why.
             { "name": "node", "up": 0, "error": "timed out" },
-            // One without a name can't be told from the others.
+            // One with no running totals, and a line that isn't under it.
+            { "name": "db", "up": 1, "dropped": 0 },
+            { "name": "db queue", "value": 2.0 },
+            { "name": "other queue", "value": 3.0 },
+            // One that answered with nothing kept of it.
+            { "name": "idle", "up": 1, "dropped": 0 },
+            // One without a name can't be told from the others, nor can its lines.
+            { "up": 1, "dropped": 0 },
+            { "name": "idle late", "value": 2.0 },
             { "value": 2.0 },
         ]);
         let entries = collector.entries(&output, time());
@@ -396,17 +438,19 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                // A page that answered has nothing wrong with its lines.
+                // A page that answered says its lines, each under it, and nothing
+                // of them itself.
                 (of("openmetrics.up[app:9100]"), json!(true)),
                 (of("openmetrics.dropped[app:9100]"), json!(5)),
-                (of("openmetrics.value[app:9100]"), Value::Null),
-                (of("openmetrics.rate[app:9100]"), Value::Null),
-                (of("openmetrics.value[app:9100 queue]"), json!(1.5)),
-                // The running total, under the line's own name with its labels.
-                (format!("openmetrics.rate[{requests}]"), json!(1057.0)),
-                (of("openmetrics.rate[app:9100 jobs_total]"), Value::Null),
-                (of("openmetrics.value[app:9100 odd]"), Value::Null),
-                (of("openmetrics.rate[app:9100 new_total]"), json!(7.0)),
+                (of("openmetrics.value[app:9100, queue]"), json!(1.5)),
+                // The running total, under the line as written, labels and all.
+                (
+                    format!("openmetrics.rate[app:9100, {requests}]"),
+                    json!(1057.0)
+                ),
+                (of("openmetrics.rate[app:9100, jobs_total]"), Value::Null),
+                (of("openmetrics.value[app:9100, odd]"), Value::Null),
+                (of("openmetrics.rate[app:9100, new_total]"), json!(7.0)),
                 // Not answering is what was found, and why is the error of
                 // everything the page would have said.
                 (of("openmetrics.up[node]"), json!(false)),
@@ -422,6 +466,15 @@ mod tests {
                     of("openmetrics.rate[node]"),
                     json!({ "error": "timed out" })
                 ),
+                // With no lines of a kind, the page has nothing of that kind.
+                (of("openmetrics.up[db]"), json!(true)),
+                (of("openmetrics.dropped[db]"), json!(0)),
+                (of("openmetrics.rate[db]"), Value::Null),
+                (of("openmetrics.value[db, queue]"), json!(2.0)),
+                (of("openmetrics.up[idle]"), json!(true)),
+                (of("openmetrics.dropped[idle]"), json!(0)),
+                (of("openmetrics.value[idle]"), Value::Null),
+                (of("openmetrics.rate[idle]"), Value::Null),
             ]
         );
         every_metric_has_an_entry(&collector, &entries);
@@ -445,7 +498,7 @@ mod tests {
             let entries = collector.entries(&rows, time());
             assert!(
                 said(&entries).contains(&(
-                    "openmetrics.rate[app:9100 jobs_total]".to_string(),
+                    "openmetrics.rate[app:9100, jobs_total]".to_string(),
                     json!(jobs)
                 )),
                 "{entries:?}"
@@ -467,7 +520,7 @@ mod tests {
             ]),
         };
         let read = read_once(&mut collector);
-        assert_eq!(read.len(), 5 + 4);
+        assert_eq!(read.len(), 4 + 4);
         each_is_for_a_series(&read);
         every_entry_is_for_its_metrics(&collector, &read);
     }

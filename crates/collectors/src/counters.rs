@@ -49,6 +49,18 @@ pub fn instance_path(path: &str, instance: &str) -> String {
     path.replacen("(*)", &format!("({instance})"), 1)
 }
 
+/// The instance of a wildcard path that a path is, `0 C:` for
+/// `\PhysicalDisk(0 C:)\Disk Reads/sec` of `\PhysicalDisk(*)\Disk Reads/sec`, or
+/// nothing for a path that isn't one of its instances.
+pub fn instance_of<'a>(wildcard: &str, path: &'a str) -> Option<&'a str> {
+    let (before, after) = wildcard.split_once("(*)")?;
+    path.strip_prefix(before)?
+        .strip_prefix('(')?
+        .strip_suffix(after)?
+        .strip_suffix(')')
+        .filter(|instance| !instance.is_empty() && *instance != "*")
+}
+
 /// Windows gives every instance of a program the same name, so the second `svchost`
 /// becomes `svchost#1`, as Windows' own tools number them.
 pub fn numbered(instances: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -166,29 +178,55 @@ impl Collector for CounterCollector {
         names(&COUNTER_METRICS)
     }
 
+    /// A configured path's own item says whether it works. One with no wildcard
+    /// has its value there too, and a wildcard path's instances are each an item
+    /// of their own, which is a series under the path's: the path, then the
+    /// instance.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
         let mut entries = Entries::at(time);
         let items = output.as_array().map(Vec::as_slice).unwrap_or_default();
-        let named = items
-            .iter()
-            .filter_map(|item| Some((item.get("name")?.as_str()?, item)));
-        for (name, item) in named {
+        let named = || {
+            items
+                .iter()
+                .filter_map(|item| Some((item.get("name")?.as_str()?, item)))
+        };
+        // The wildcard paths, which are what the other items can be instances of.
+        let wildcards: Vec<&str> = named()
+            .filter(|(name, item)| item.get("ok").is_some() && name.contains("(*)"))
+            .map(|(name, _)| name)
+            .collect();
+        for (name, item) in named() {
             let value = at(item, "value");
-            // One instance of a wildcard path, which says nothing of whether the
-            // path works.
+            // An instance of a wildcard path, which says nothing of whether the
+            // path works. A path configured on its own can be one too, when a
+            // wildcard path covers it.
+            let of = wildcards
+                .iter()
+                .filter_map(|path| Some((*path, instance_of(path, name)?)));
+            for (path, instance) in of.filter(|_| !value.is_null()) {
+                entries.read("counter.value", &[path, instance], value);
+            }
             if item.get("ok").is_none() {
-                entries.read("counter.value", &[name], value);
                 continue;
             }
             // A path that fails is a value of whether it works, and why is the
-            // error of what it didn't give. Its own item says something of its
-            // value every time, so the error ends when it works again, even when
-            // its values are its instances'.
+            // error of what it didn't give, which the path's own series speaks
+            // for. One that works says its value, or each of its instances', or
+            // that it has none, so the error ends either way.
             entries.read("counter.ok", &[name], at(item, "ok"));
             let why = filled(at(item, "error")).as_str();
-            entries.read_or("counter.value", &[name], value, why);
+            let wildcard = name.contains("(*)");
+            let has_instances = wildcard
+                && named().any(|(other, item)| {
+                    instance_of(name, other).is_some() && !at(item, "value").is_null()
+                });
+            match why {
+                Some(why) if value.is_null() => entries.error("counter.value", &[name], why),
+                _ if value.is_null() && has_instances => {}
+                _ => entries.read("counter.value", &[name], value),
+            }
             // Only a wildcard path has instances to leave out.
-            if name.contains("(*)") {
+            if wildcard {
                 entries.read_or("counter.dropped", &[name], at(item, "dropped"), why);
             }
         }
@@ -432,6 +470,13 @@ mod tests {
             // Paths that fail say why.
             { "name": r"\Nothing\Here", "ok": 0, "error": NOT_FOUND },
             { "name": r"\Nothing(*)\Here", "ok": 0, "error": NOT_READ },
+            // A wildcard path that works and has no instances.
+            { "name": r"\Idle(*)\Jobs", "ok": 1, "dropped": 0 },
+            // A path configured on its own that a wildcard path covers too.
+            { "name": r"\Process(*)\Threads", "ok": 1, "dropped": 0 },
+            { "name": r"\Process(a.b (1))\Threads", "ok": 1, "value": 4.0 },
+            // A value that's no configured path's instance is nobody's.
+            { "name": r"\Other(x)\Jobs", "value": 5.0 },
             // One without a name can't be told from the others.
             { "ok": 1, "value": 1.0 },
         ]);
@@ -449,16 +494,13 @@ mod tests {
                     of(r"counter.ok[\PhysicalDisk(*)\Disk Reads/sec]"),
                     json!(true)
                 ),
-                (
-                    of(r"counter.value[\PhysicalDisk(*)\Disk Reads/sec]"),
-                    Value::Null
-                ),
+                // Its instances are under it, and it says nothing of them itself.
                 (
                     of(r"counter.dropped[\PhysicalDisk(*)\Disk Reads/sec]"),
                     json!(2)
                 ),
                 (
-                    of(r"counter.value[\PhysicalDisk(0 C:)\Disk Reads/sec]"),
+                    of(r"counter.value[\PhysicalDisk(*)\Disk Reads/sec, 0 C:]"),
                     json!(3.0)
                 ),
                 (
@@ -485,6 +527,18 @@ mod tests {
                     of(r"counter.dropped[\Nothing(*)\Here]"),
                     json!({ "error": NOT_READ })
                 ),
+                (of(r"counter.ok[\Idle(*)\Jobs]"), json!(true)),
+                (of(r"counter.value[\Idle(*)\Jobs]"), Value::Null),
+                (of(r"counter.dropped[\Idle(*)\Jobs]"), json!(0)),
+                (of(r"counter.ok[\Process(*)\Threads]"), json!(true)),
+                (of(r"counter.dropped[\Process(*)\Threads]"), json!(0)),
+                // As the wildcard path's instance, and as the path it is.
+                (
+                    of(r"counter.value[\Process(*)\Threads, a.b (1)]"),
+                    json!(4.0)
+                ),
+                (of(r"counter.ok[\Process(a.b (1))\Threads]"), json!(true)),
+                (of(r"counter.value[\Process(a.b (1))\Threads]"), json!(4.0)),
             ]
         );
         every_metric_has_an_entry(&collector, &entries);
@@ -501,6 +555,25 @@ mod tests {
                 ]
             );
             every_metric_has_an_entry(&collector, &none);
+        }
+    }
+
+    #[test]
+    fn an_instance_is_what_stands_where_the_wildcard_was() {
+        let path = r"\PhysicalDisk(*)\Disk Reads/sec";
+        for instance in ["0 C:", "_Total", "a(b)", "svchost#1"] {
+            let of = instance_path(path, instance);
+            assert_eq!(instance_of(path, &of), Some(instance), "{of}");
+        }
+        for (wildcard, other) in [
+            (path, path),
+            (path, r"\PhysicalDisk(0 C:)\Disk Writes/sec"),
+            (path, r"\LogicalDisk(0 C:)\Disk Reads/sec"),
+            (path, r"\PhysicalDisk()\Disk Reads/sec"),
+            // Not a wildcard path, so nothing is its instance.
+            (r"\Memory\Available MBytes", r"\Memory\Available MBytes"),
+        ] {
+            assert_eq!(instance_of(wildcard, other), None, "{other}");
         }
     }
 

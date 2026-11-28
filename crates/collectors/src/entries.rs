@@ -222,6 +222,16 @@ pub fn at<'a>(output: &'a Value, path: &str) -> &'a Value {
         .unwrap_or(&Value::Null)
 }
 
+/// What a name adds to the one it's under, `jobs` for `app.jobs` under `app` where
+/// a dot joins them, or nothing for a name that isn't under it. The name it's under
+/// is taken off whole rather than the name split where the two join, as either part
+/// can hold what joins them.
+pub fn under<'a>(name: &'a str, owner: &str, joint: char) -> Option<&'a str> {
+    name.strip_prefix(owner)?
+        .strip_prefix(joint)
+        .filter(|added| !added.is_empty())
+}
+
 /// What's there, or null for text that's empty, which is how output whose texts are
 /// always there says it has none.
 pub fn filled(value: &Value) -> &Value {
@@ -512,6 +522,28 @@ mod tests {
         assert_eq!(at(&output, "load"), &json!({ "one": 1.5 }));
         for nothing in ["load.two", "none", "load.one.more", "cores.one"] {
             assert_eq!(at(&output, nothing), &Value::Null, "{nothing}");
+        }
+    }
+
+    #[test]
+    fn a_name_under_another_gives_what_it_adds() {
+        assert_eq!(under("app.jobs", "app", '.'), Some("jobs"));
+        // Either part can hold a dot, so the name isn't split at one.
+        assert_eq!(
+            under("app.v2.jobs.waiting", "app.v2", '.'),
+            Some("jobs.waiting")
+        );
+        assert_eq!(
+            under("node queue{a=\"b c\"}", "node", ' '),
+            Some("queue{a=\"b c\"}")
+        );
+        for (name, owner) in [
+            ("app", "app"),
+            ("app.", "app"),
+            ("apple.jobs", "app"),
+            ("jobs", "app"),
+        ] {
+            assert_eq!(under(name, owner, '.'), None, "{name}");
         }
     }
 

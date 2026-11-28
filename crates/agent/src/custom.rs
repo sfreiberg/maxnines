@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
-use maxnines_collectors::entries::{Entries, at, filled, names};
+use maxnines_collectors::entries::{Entries, at, filled, names, under};
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::is_custom_metric_name;
 use serde::Deserialize;
@@ -154,30 +154,54 @@ impl Collector for CustomCollector {
     }
 
     /// One command's run, or each item of a list, under the command's own names
-    /// only, as each runs apart from the others.
+    /// only, as each runs apart from the others. A command's own item says whether
+    /// it worked. One value is on that item, and several are each an item after it,
+    /// which is a series under the command's: the command, then the value's name.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
         let mut entries = Entries::at(time);
-        let named = rows_of(output)
-            .iter()
-            .filter_map(|item| Some((item.get("name")?.as_str()?, item)));
-        for (name, item) in named {
+        let items = rows_of(output);
+        // The command whose values the items that follow are.
+        let mut command = None;
+        for (index, item) in items.iter().enumerate() {
+            let name = item.get("name").and_then(Value::as_str);
             let value = at(item, "value");
             // One of a command's several values, which says nothing of whether the
             // command worked.
             if item.get("ok").is_none() {
-                entries.read("custom.value", &[name], value);
+                if let Some((command, label)) = value_of(command, name) {
+                    entries.read("custom.value", &[command, label], value);
+                }
                 continue;
             }
+            // One without a name can't be told from the others, and nor can its
+            // values.
+            command = name;
+            let Some(name) = name else { continue };
             // A command that failed is a value of whether it worked, and why is the
-            // error of the value it didn't give. Its own item says something of
-            // its value every time, so the error ends when it works again, even
-            // when its values are items of their own.
+            // error of the values it didn't give, which the command's own series
+            // speaks for. One that worked says its value, or each of several, or
+            // that it has none, so the error ends either way.
             entries.read("custom.ok", &[name], at(item, "ok"));
-            let why = filled(at(item, "error")).as_str();
-            entries.read_or("custom.value", &[name], value, why);
+            let next = items.get(index + 1).filter(|next| next.get("ok").is_none());
+            let has_values = next.is_some_and(|next| {
+                value_of(command, next.get("name").and_then(Value::as_str)).is_some()
+            });
+            match filled(at(item, "error")).as_str() {
+                Some(why) if value.is_null() => entries.error("custom.value", &[name], why),
+                _ if value.is_null() && has_values => {}
+                _ => entries.read("custom.value", &[name], value),
+            }
         }
         entries.done()
     }
+}
+
+/// The command a value's item belongs to and the value's name under it, from the
+/// item's name, which is the two joined by a dot: the command is the one whose own
+/// item came before it. Nothing for an item that isn't under that command's name.
+fn value_of<'a>(command: Option<&'a str>, name: Option<&'a str>) -> Option<(&'a str, &'a str)> {
+    let command = command?;
+    Some((command, under(name?, command, '.')?))
 }
 
 /// A custom metric's metrics: whether its command worked, and each value it gave.
@@ -193,7 +217,8 @@ enum Reading {
 
 /// One item per series. Whether the command worked goes on an item of its own
 /// when there are several values, as a failure can't say which ones it would have
-/// given, and it's what an alert watches.
+/// given, and it's what an alert watches. The values come straight after it, which
+/// is how its entries know whose they are.
 fn report(name: &str, result: Result<Reading, String>) -> Vec<Value> {
     match result {
         Ok(Reading::One(value)) => vec![json!({ "name": name, "ok": 1, "value": value })],
@@ -455,10 +480,18 @@ mod tests {
             { "name": "app", "ok": 1 },
             { "name": "app.jobs", "value": 3.0 },
             { "name": "app.workers" },
+            // A name can hold dots, and so can a value's.
+            { "name": "db.main", "ok": 1 },
+            { "name": "db.main.lag.secs", "value": 0.5 },
+            // A value that isn't under the command before it is nobody's.
+            { "name": "other.size", "value": 1.0 },
             // One that failed says why.
             { "name": "backup", "ok": 0, "error": "timed out" },
-            // One without a name can't be told from the others.
+            // One that worked and gave nothing.
+            { "name": "idle", "ok": 1 },
+            // One without a name can't be told from the others, nor can its values.
             { "ok": 1, "value": 1.0 },
+            { "name": "idle.late", "value": 2.0 },
         ]);
         let entries = collector.entries(&output, time());
         let of = |name: &str| name.to_string();
@@ -467,13 +500,17 @@ mod tests {
             [
                 (of("custom.ok[queue]"), json!(true)),
                 (of("custom.value[queue]"), json!(12.0)),
+                // Its values are under it, and it says nothing of them itself.
                 (of("custom.ok[app]"), json!(true)),
-                (of("custom.value[app]"), Value::Null),
-                (of("custom.value[app.jobs]"), json!(3.0)),
-                (of("custom.value[app.workers]"), Value::Null),
-                // Failing is what it found, and why is the error of its value.
+                (of("custom.value[app, jobs]"), json!(3.0)),
+                (of("custom.value[app, workers]"), Value::Null),
+                (of("custom.ok[db.main]"), json!(true)),
+                (of("custom.value[db.main, lag.secs]"), json!(0.5)),
+                // Failing is what it found, and why is the error of its values.
                 (of("custom.ok[backup]"), json!(false)),
                 (of("custom.value[backup]"), json!({ "error": "timed out" })),
+                (of("custom.ok[idle]"), json!(true)),
+                (of("custom.value[idle]"), Value::Null),
             ]
         );
         every_metric_has_an_entry(&collector, &entries);
@@ -496,7 +533,7 @@ mod tests {
             ]),
         };
         let read = read_once(&mut collector);
-        assert_eq!(read.len(), 3 + 2);
+        assert_eq!(read.len(), 2 + 2);
         each_is_for_a_series(&read);
         every_entry_is_for_its_metrics(&collector, &read);
     }
@@ -516,8 +553,7 @@ mod tests {
                 (of("custom.ok[queue]"), json!(true)),
                 (of("custom.value[queue]"), json!(12.0)),
                 (of("custom.ok[app]"), json!(true)),
-                (of("custom.value[app]"), Value::Null),
-                (of("custom.value[app.jobs]"), json!(3.0)),
+                (of("custom.value[app, jobs]"), json!(3.0)),
                 (of("custom.ok[gone]"), json!(false)),
                 (of("custom.value[gone]"), json!({ "error": NOT_DEFINED })),
             ]

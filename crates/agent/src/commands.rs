@@ -20,7 +20,7 @@ use crate::collector::Collector;
 use crate::custom::{Failure, run_command};
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
-use maxnines_collectors::entries::{Entries, at, filled, names};
+use maxnines_collectors::entries::{Entries, at, filled, names, under};
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::is_custom_metric_name;
 use serde::Deserialize;
@@ -154,32 +154,56 @@ impl Collector for CommandCollector {
     }
 
     /// One plugin's run, or each item of a list, under the plugin's own names
-    /// only, as each runs apart from the others.
+    /// only, as each runs apart from the others. A plugin's own item has its
+    /// status, and each of its values is an item after it without one, which is a
+    /// series under the plugin's: the plugin, then the value's label.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
         let mut entries = Entries::at(time);
-        let named = rows_of(output)
-            .iter()
-            .filter_map(|item| Some((item.get("name")?.as_str()?, item)));
-        for (name, item) in named {
-            // A plugin's own item has its status, and each of its values is an item
-            // of its own without one.
+        let items = rows_of(output);
+        // The plugin whose values the items that follow are.
+        let mut plugin = None;
+        for (index, item) in items.iter().enumerate() {
+            let name = item.get("name").and_then(Value::as_str);
             if item.get("status").is_none() {
-                entries.read("command.value", &[name], at(item, "value"));
+                if let Some((plugin, label)) = value_of(plugin, name) {
+                    entries.read("command.value", &[plugin, label], at(item, "value"));
+                }
                 continue;
             }
+            // One without a name can't be told from the others, and nor can its
+            // values.
+            plugin = name;
+            let Some(name) = name else { continue };
             // One that couldn't be run is unknown, which is a status like any
             // other, and its message says why.
             entries.read("command.status", &[name], at(item, "status"));
             entries.read("command.ok", &[name], at(item, "ok"));
             entries.read("command.message", &[name], at(item, "message"));
-            // Why it couldn't be run is also the error of the values it didn't
-            // give. Its own item says something of them every time, so the error
-            // ends when it runs again.
-            let why = filled(at(item, "error")).as_str();
-            entries.read_or("command.value", &[name], &Value::Null, why);
+            // Why it couldn't be run is the error of the values it didn't give,
+            // which the plugin's own series speaks for. One that ran says each of
+            // its values, or that it has none, so the error ends either way.
+            let next = items
+                .get(index + 1)
+                .filter(|next| next.get("status").is_none());
+            let has_values = next.is_some_and(|next| {
+                value_of(plugin, next.get("name").and_then(Value::as_str)).is_some()
+            });
+            match filled(at(item, "error")).as_str() {
+                Some(why) => entries.error("command.value", &[name], why),
+                None if has_values => {}
+                None => entries.nothing("command.value", &[name]),
+            }
         }
         entries.done()
     }
+}
+
+/// The plugin a value's item belongs to and the value's label, from the item's
+/// name, which is the two joined by a dot: the plugin is the one whose own item
+/// came before it. Nothing for an item that isn't under that plugin's name.
+fn value_of<'a>(plugin: Option<&'a str>, name: Option<&'a str>) -> Option<(&'a str, &'a str)> {
+    let plugin = plugin?;
+    Some((plugin, under(name?, plugin, '.')?))
 }
 
 /// A plugin's metrics: how it exited, whether that was OK, the first line it
@@ -217,8 +241,10 @@ impl Outcome {
     }
 
     /// One item for the plugin, then one per value, named by the plugin and label
-    /// joined by a dot, as a custom metric's several values are. A plugin that
-    /// couldn't be run has why as its `error` too, as a custom metric does.
+    /// joined by a dot, as a custom metric's several values are. The values come
+    /// straight after the plugin's own item, which is how its entries know whose
+    /// they are. A plugin that couldn't be run has why as its `error` too, as a
+    /// custom metric does.
     fn report(self, name: &str) -> Vec<Value> {
         let mut own = json!({
             "name": name,
@@ -411,8 +437,14 @@ mod tests {
             { "name": "odd", "status": 2 },
             // A value that isn't a number.
             { "name": "odd.size" },
-            // One without a name can't be told from the others.
+            // A name can hold dots, and so can a label.
+            { "name": "app.v2", "status": 0, "ok": 1, "message": "OK" },
+            { "name": "app.v2.jobs.waiting", "value": 3.0 },
+            // A value that isn't under the plugin before it is nobody's.
+            { "name": "other.size", "value": 1.0 },
+            // One without a name can't be told from the others, nor can its values.
             { "status": 0, "ok": 1 },
+            { "name": "app.v2.late", "value": 2.0 },
         ]);
         let entries = collector.entries(&output, time());
         let of = |name: &str| name.to_string();
@@ -422,8 +454,9 @@ mod tests {
                 (of("command.status[load]"), json!(1)),
                 (of("command.ok[load]"), json!(false)),
                 (of("command.message[load]"), json!("LOAD WARNING")),
-                (of("command.value[load]"), Value::Null),
-                (of("command.value[load.load1]"), json!(4.5)),
+                // Its values are under it, and it says nothing of them itself.
+                (of("command.value[load, load1]"), json!(4.5)),
+                // One that ran and gave no values has none.
                 (of("command.status[raid]"), json!(0)),
                 (of("command.ok[raid]"), json!(true)),
                 (of("command.message[raid]"), Value::Null),
@@ -440,8 +473,11 @@ mod tests {
                 (of("command.status[odd]"), json!(2)),
                 (of("command.ok[odd]"), Value::Null),
                 (of("command.message[odd]"), Value::Null),
-                (of("command.value[odd]"), Value::Null),
-                (of("command.value[odd.size]"), Value::Null),
+                (of("command.value[odd, size]"), Value::Null),
+                (of("command.status[app.v2]"), json!(0)),
+                (of("command.ok[app.v2]"), json!(true)),
+                (of("command.message[app.v2]"), json!("OK")),
+                (of("command.value[app.v2, jobs.waiting]"), json!(3.0)),
             ]
         );
         every_metric_has_an_entry(&collector, &entries);
@@ -469,7 +505,7 @@ mod tests {
             ]),
         };
         let read = read_once(&mut collector);
-        assert_eq!(read.len(), 5 + 4);
+        assert_eq!(read.len(), 4 + 4);
         each_is_for_a_series(&read);
         every_entry_is_for_its_metrics(&collector, &read);
     }
@@ -493,8 +529,7 @@ mod tests {
                 (of("command.status[disk]"), json!(0)),
                 (of("command.ok[disk]"), json!(true)),
                 (of("command.message[disk]"), json!("DISK OK")),
-                (of("command.value[disk]"), Value::Null),
-                (of("command.value[disk./]"), json!(2048.0)),
+                (of("command.value[disk, /]"), json!(2048.0)),
                 (of("command.status[gone]"), json!(3)),
                 (of("command.ok[gone]"), json!(false)),
                 (of("command.message[gone]"), json!(NOT_DEFINED)),
