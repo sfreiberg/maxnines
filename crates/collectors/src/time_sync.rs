@@ -237,30 +237,27 @@ impl Collector for TimeSyncCollector {
 fn clock_entries(output: &Value, time: DateTime<Utc>, fields: &[Field]) -> Vec<Entry> {
     let mut entries = Entries::at(time);
     let error = filled(at(output, "error")).as_str();
-    for (metric, series, field) in fields {
-        entries.read_or(metric, &[series], at(output, field), error);
+    for (metric, field) in fields {
+        entries.read_or(metric, &[], at(output, field), error);
     }
     entries.done()
 }
 
-/// A metric of the clock, what its series is called, and what it's read from.
-type Field = (&'static str, &'static str, &'static str);
+/// A metric of the clock and what it's read from.
+type Field = (&'static str, &'static str);
 
-const SYNCED: Field = ("time_sync.synced", "Synced", "synced");
+const SYNCED: Field = ("time_sync.synced", "synced");
 
 /// What a kernel says of its clock.
 #[cfg_attr(windows, allow(dead_code))]
-const KERNEL_FIELDS: [Field; 2] = [
-    SYNCED,
-    ("time_sync.max_error", "Largest error", "max_error_secs"),
-];
+const KERNEL_FIELDS: [Field; 2] = [SYNCED, ("time_sync.max_error", "max_error_secs")];
 
 /// What the Windows Time service says of its.
 #[cfg_attr(not(windows), allow(dead_code))]
 const WINDOWS_FIELDS: [Field; 3] = [
     SYNCED,
-    ("time_sync.offset", "Offset", "offset_secs"),
-    ("time_sync.sources", "Time sources", "sources"),
+    ("time_sync.offset", "offset_secs"),
+    ("time_sync.sources", "sources"),
 ];
 
 /// The metrics read on this system, which never has the others'.
@@ -359,19 +356,19 @@ mod tests {
     use crate::entries::testing::{every_metric_has_an_entry, said, time};
 
     fn synced(value: Value) -> (String, Value) {
-        ("time_sync.synced[Synced]".to_string(), value)
+        ("time_sync.synced".to_string(), value)
     }
 
     fn largest_error(value: Value) -> (String, Value) {
-        ("time_sync.max_error[Largest error]".to_string(), value)
+        ("time_sync.max_error".to_string(), value)
     }
 
     fn offset(value: Value) -> (String, Value) {
-        ("time_sync.offset[Offset]".to_string(), value)
+        ("time_sync.offset".to_string(), value)
     }
 
     fn sources(value: Value) -> (String, Value) {
-        ("time_sync.sources[Time sources]".to_string(), value)
+        ("time_sync.sources".to_string(), value)
     }
 
     #[test]

@@ -43,7 +43,7 @@ impl Collector for HostCollector {
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
         let mut entries = Entries::at(time);
-        entries.read("host.uptime", &["Uptime"], at(output, "uptime_secs"));
+        entries.read("host.uptime", &[], at(output, "uptime_secs"));
         entries.read("host.booted_at", &[], at(output, "booted_at"));
         entries.done()
     }
@@ -127,7 +127,7 @@ impl Collector for CpuCollector {
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
         let mut entries = Entries::at(time);
-        entries.read("cpu.usage", &["CPU"], at(output, "usage_percent"));
+        entries.read("cpu.usage", &[], at(output, "usage_percent"));
         match at(output, "per_core_percent").as_array() {
             Some(cores) if !cores.is_empty() => {
                 for (index, core) in cores.iter().enumerate() {
@@ -150,14 +150,10 @@ impl Collector for CpuCollector {
         // Running totals since the host started.
         entries.read(
             "cpu.context_switches",
-            &["Switches"],
+            &[],
             at(output, "context_switches_total"),
         );
-        entries.read(
-            "cpu.interrupts",
-            &["Interrupts"],
-            at(output, "interrupts_total"),
-        );
+        entries.read("cpu.interrupts", &[], at(output, "interrupts_total"));
         entries.done()
     }
 }
@@ -653,7 +649,7 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                ("cpu.usage[CPU]".to_string(), json!(12.5)),
+                ("cpu.usage".to_string(), json!(12.5)),
                 ("cpu.cores[0]".to_string(), json!(10.0)),
                 ("cpu.cores[1]".to_string(), json!(15.0)),
                 ("cpu.load[1 minute]".to_string(), json!(1.5)),
@@ -668,8 +664,8 @@ mod tests {
                 ("cpu.time[Steal]".to_string(), Value::Null),
                 ("cpu.time[Idle]".to_string(), json!(87.5)),
                 // The running totals, not the change since the last sample.
-                ("cpu.context_switches[Switches]".to_string(), json!(9000)),
-                ("cpu.interrupts[Interrupts]".to_string(), json!(800)),
+                ("cpu.context_switches".to_string(), json!(9000)),
+                ("cpu.interrupts".to_string(), json!(800)),
             ]
         );
         every_metric_has_an_entry(&collector, &entries);
@@ -679,7 +675,7 @@ mod tests {
         let bare = said(&bare);
         assert!(bare.contains(&("cpu.cores".to_string(), Value::Null)));
         assert!(bare.contains(&("cpu.load[1 minute]".to_string(), Value::Null)));
-        assert!(bare.contains(&("cpu.interrupts[Interrupts]".to_string(), Value::Null)));
+        assert!(bare.contains(&("cpu.interrupts".to_string(), Value::Null)));
     }
 
     #[test]
@@ -837,7 +833,7 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                ("host.uptime[Uptime]".to_string(), json!(3600)),
+                ("host.uptime".to_string(), json!(3600)),
                 ("host.booted_at".to_string(), json!("2026-11-28T08:00:00Z")),
             ]
         );
@@ -854,7 +850,7 @@ mod tests {
         assert!(
             said(&entries)
                 .iter()
-                .any(|(name, value)| name == "cpu.usage[CPU]" && value.is_number())
+                .any(|(name, value)| name == "cpu.usage" && value.is_number())
         );
 
         let mut memory = MemoryCollector::new().unwrap();

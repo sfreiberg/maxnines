@@ -104,13 +104,12 @@ fn look_entries(output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
     // known, and each system says its own numbers, so the others have nothing.
     let problem = filled(at(output, "problem")).as_str();
     let says = numbers_of(at(output, "manager").as_str().unwrap_or_default());
-    let fields = UPDATES_FIELDS.into_iter().zip(UPDATES_SERIES);
-    for (((metric, field), series), uncounted) in fields.zip(UPDATES_UNCOUNTED) {
+    for ((metric, field), uncounted) in UPDATES_FIELDS.into_iter().zip(UPDATES_UNCOUNTED) {
         // Or why this number alone couldn't be counted.
         let why = problem
             .filter(|_| says.contains(&metric))
             .or_else(|| filled(at(output, uncounted)).as_str());
-        entries.read_or(metric, series, at(output, field), why);
+        entries.read_or(metric, &[], at(output, field), why);
     }
     entries.done()
 }
@@ -125,17 +124,6 @@ const UPDATES_FIELDS: [(&str, &str); 7] = [
     ("updates.lists_age", "lists_age_secs"),
     ("updates.manager", "manager"),
     ("updates.note", "note"),
-];
-
-/// What each metric's series is called, in the same order.
-const UPDATES_SERIES: [&[&str]; 7] = [
-    &["Updates"],
-    &["Security updates"],
-    &["Vulnerable packages"],
-    &["Reboot required"],
-    &["Package lists"],
-    &[],
-    &[],
 ];
 
 /// Where a row says why a number alone couldn't be counted, in the same order, for
@@ -998,18 +986,12 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                ("updates.pending[Updates]".to_string(), json!(3)),
-                ("updates.security[Security updates]".to_string(), json!(1)),
+                ("updates.pending".to_string(), json!(3)),
+                ("updates.security".to_string(), json!(1)),
                 // Only FreeBSD says this.
-                (
-                    "updates.vulnerable[Vulnerable packages]".to_string(),
-                    Value::Null
-                ),
-                (
-                    "updates.reboot_required[Reboot required]".to_string(),
-                    json!(false)
-                ),
-                ("updates.lists_age[Package lists]".to_string(), json!(7200)),
+                ("updates.vulnerable".to_string(), Value::Null),
+                ("updates.reboot_required".to_string(), json!(false)),
+                ("updates.lists_age".to_string(), json!(7200)),
                 ("updates.manager".to_string(), json!("apt")),
                 (
                     "updates.note".to_string(),
@@ -1036,21 +1018,12 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                ("updates.pending[Updates]".to_string(), error.clone()),
+                ("updates.pending".to_string(), error.clone()),
                 // pacman says neither of these, so they aren't missing.
-                (
-                    "updates.security[Security updates]".to_string(),
-                    Value::Null
-                ),
-                (
-                    "updates.vulnerable[Vulnerable packages]".to_string(),
-                    Value::Null
-                ),
-                (
-                    "updates.reboot_required[Reboot required]".to_string(),
-                    json!(false)
-                ),
-                ("updates.lists_age[Package lists]".to_string(), error),
+                ("updates.security".to_string(), Value::Null),
+                ("updates.vulnerable".to_string(), Value::Null),
+                ("updates.reboot_required".to_string(), json!(false)),
+                ("updates.lists_age".to_string(), error),
                 // What was asked is still known, and nothing went wrong with part
                 // of asking.
                 ("updates.manager".to_string(), json!("pacman")),
@@ -1146,11 +1119,8 @@ mod tests {
         let why = "Security updates couldn't be counted. dnf took longer than 300 seconds";
         assert_eq!(row["note"], why);
         let entries = said(&collector.entries(&row, time()));
-        assert!(entries.contains(&("updates.pending[Updates]".to_string(), json!(2))));
-        assert!(entries.contains(&(
-            "updates.security[Security updates]".to_string(),
-            json!({ "error": why })
-        )));
+        assert!(entries.contains(&("updates.pending".to_string(), json!(2))));
+        assert!(entries.contains(&("updates.security".to_string(), json!({ "error": why }))));
 
         let mut found = Found {
             manager: "pkg",
@@ -1160,10 +1130,10 @@ mod tests {
         found.uncounted_vulnerable("Vulnerable packages", "pkg audit failed");
         let entries = said(&collector.entries(&found.to_value(), time()));
         assert!(entries.contains(&(
-            "updates.vulnerable[Vulnerable packages]".to_string(),
+            "updates.vulnerable".to_string(),
             json!({ "error": "Vulnerable packages couldn't be counted. pkg audit failed" })
         )));
-        assert!(entries.contains(&("updates.pending[Updates]".to_string(), json!(0))));
+        assert!(entries.contains(&("updates.pending".to_string(), json!(0))));
     }
 
     #[test]
@@ -1181,20 +1151,11 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                ("updates.pending[Updates]".to_string(), json!(0)),
-                (
-                    "updates.security[Security updates]".to_string(),
-                    Value::Null
-                ),
-                (
-                    "updates.vulnerable[Vulnerable packages]".to_string(),
-                    json!(2)
-                ),
-                (
-                    "updates.reboot_required[Reboot required]".to_string(),
-                    json!(true)
-                ),
-                ("updates.lists_age[Package lists]".to_string(), Value::Null),
+                ("updates.pending".to_string(), json!(0)),
+                ("updates.security".to_string(), Value::Null),
+                ("updates.vulnerable".to_string(), json!(2)),
+                ("updates.reboot_required".to_string(), json!(true)),
+                ("updates.lists_age".to_string(), Value::Null),
                 ("updates.manager".to_string(), json!("pkg")),
                 (
                     "updates.note".to_string(),

@@ -141,9 +141,9 @@ impl Collector for OwnUsageCollector {
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
         let mut entries = Entries::at(time);
-        entries.read("agent.memory", &["Memory"], at(output, "memory_bytes"));
-        entries.read("agent.cpu", &["CPU"], at(output, "cpu_percent"));
-        entries.read("agent.uptime", &["Uptime"], at(output, "uptime_secs"));
+        entries.read("agent.memory", &[], at(output, "memory_bytes"));
+        entries.read("agent.cpu", &[], at(output, "cpu_percent"));
+        entries.read("agent.uptime", &[], at(output, "uptime_secs"));
         entries.done()
     }
 }
@@ -164,9 +164,9 @@ mod tests {
         assert_eq!(
             said(&entries),
             [
-                ("agent.memory[Memory]".to_string(), json!(9_000_000)),
-                ("agent.cpu[CPU]".to_string(), json!(0.5)),
-                ("agent.uptime[Uptime]".to_string(), json!(120)),
+                ("agent.memory".to_string(), json!(9_000_000)),
+                ("agent.cpu".to_string(), json!(0.5)),
+                ("agent.uptime".to_string(), json!(120)),
             ]
         );
         every_metric_has_an_entry(&collector, &entries);
@@ -176,9 +176,9 @@ mod tests {
         assert_eq!(
             said(&bare),
             [
-                ("agent.memory[Memory]".to_string(), Value::Null),
-                ("agent.cpu[CPU]".to_string(), Value::Null),
-                ("agent.uptime[Uptime]".to_string(), json!(5)),
+                ("agent.memory".to_string(), Value::Null),
+                ("agent.cpu".to_string(), Value::Null),
+                ("agent.uptime".to_string(), json!(5)),
             ]
         );
         every_metric_has_an_entry(&collector, &bare);

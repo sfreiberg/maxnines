@@ -77,27 +77,15 @@ impl Collector for SystemCollector {
             let (used, most) = (at(output, field), at(output, limit));
             entries.read(metric, &[series], used);
             entries.read(metric, &["Limit"], most);
-            entries.number(share, &["Used"], percent(used, most));
+            entries.number(share, &[], percent(used, most));
         }
-        entries.read(
-            "system.sessions",
-            &["Sessions"],
-            at(output, "login_sessions"),
-        );
+        entries.read("system.sessions", &[], at(output, "login_sessions"));
         for (series, field) in TCP_STATES {
             entries.read("system.tcp", &[series], at(output, field));
         }
-        entries.read(
-            "system.tcp_total",
-            &["Connections"],
-            at(output, "tcp_connections"),
-        );
+        entries.read("system.tcp_total", &[], at(output, "tcp_connections"));
         // Only Linux and Windows say which services failed.
-        entries.read(
-            "system.failed_services",
-            &["Failed"],
-            at(output, "failed_services"),
-        );
+        entries.read("system.failed_services", &[], at(output, "failed_services"));
         entries.read(
             "system.failed_service_names",
             &[],
@@ -202,25 +190,25 @@ mod tests {
             [
                 ("system.open_files[Open]".to_string(), json!(250)),
                 ("system.open_files[Limit]".to_string(), json!(1000)),
-                ("system.open_files_used[Used]".to_string(), json!(25.0)),
+                ("system.open_files_used".to_string(), json!(25.0)),
                 ("system.processes[Running]".to_string(), json!(100)),
                 ("system.processes[Limit]".to_string(), json!(400)),
-                ("system.processes_used[Used]".to_string(), json!(25.0)),
+                ("system.processes_used".to_string(), json!(25.0)),
                 // Only Linux has a limit on threads.
                 ("system.threads[Running]".to_string(), Value::Null),
                 ("system.threads[Limit]".to_string(), Value::Null),
-                ("system.threads_used[Used]".to_string(), Value::Null),
+                ("system.threads_used".to_string(), Value::Null),
                 // A limit of none has no share of it used.
                 ("system.conntrack[Tracked]".to_string(), json!(0)),
                 ("system.conntrack[Limit]".to_string(), json!(0)),
-                ("system.conntrack_used[Used]".to_string(), Value::Null),
-                ("system.sessions[Sessions]".to_string(), json!(2)),
+                ("system.conntrack_used".to_string(), Value::Null),
+                ("system.sessions".to_string(), json!(2)),
                 ("system.tcp[Established]".to_string(), json!(12)),
                 ("system.tcp[Listening]".to_string(), json!(5)),
                 ("system.tcp[Time wait]".to_string(), json!(1)),
                 ("system.tcp[Close wait]".to_string(), json!(0)),
-                ("system.tcp_total[Connections]".to_string(), json!(20)),
-                ("system.failed_services[Failed]".to_string(), json!(2)),
+                ("system.tcp_total".to_string(), json!(20)),
+                ("system.failed_services".to_string(), json!(2)),
                 (
                     "system.failed_service_names".to_string(),
                     json!("cron.service, nginx.service")
