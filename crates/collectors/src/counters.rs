@@ -15,11 +15,12 @@ use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use maxnines_protocol::descriptions::{Description, Unit, names_of};
 use maxnines_protocol::entries::Entry;
 use serde_json::{Map, Value, json};
 
 use crate::Collector;
-use crate::entries::{Entries, at, filled, named, names};
+use crate::entries::{Entries, at, filled, named};
 
 /// The most instances one wildcard path reports, as `\Process(*)` has one for every
 /// program running and each is a series on the server.
@@ -174,8 +175,8 @@ impl Collector for CounterCollector {
         Ok(output(&self.counters.read()))
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&COUNTER_METRICS)
+    fn descriptions(&self) -> &'static [Description] {
+        &COUNTER_DESCRIPTIONS
     }
 
     /// A configured path's own item says whether it works. One with no wildcard
@@ -183,7 +184,7 @@ impl Collector for CounterCollector {
     /// of their own, which is a series under the path's: the path, then the
     /// instance.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time).yes_or_no(&COUNTER_YES_OR_NO);
+        let mut entries = Entries::at(time).described(&COUNTER_DESCRIPTIONS);
         let items = output.as_array().map(Vec::as_slice).unwrap_or_default();
         let named = || named(items, "name");
         // The wildcard paths, which are what the other items can be instances of.
@@ -232,13 +233,25 @@ impl Collector for CounterCollector {
     }
 }
 
-/// Which of a counter's metrics are a yes or a no. Today's message carries each as 1 or 0,
-/// and its entry says true or false.
-const COUNTER_YES_OR_NO: [&str; 1] = ["counter.ok"];
+/// A counter's metrics: whether its path works, each value, and how many instances
+/// of a wildcard path were beyond the most reported. A value's series is its path,
+/// then its instance for a path with a wildcard.
+pub const COUNTER_DESCRIPTIONS: [Description; 3] = [
+    Description::new("counter.ok", "Performance counter working", Unit::YesOrNo)
+        .labels(&["path"])
+        .described("Whether it could be read"),
+    Description::new("counter.value", "Performance counters", Unit::Number)
+        .labels(&["path", "instance"]),
+    Description::new(
+        "counter.dropped",
+        "Performance counter instances over the limit",
+        Unit::Number,
+    )
+    .labels(&["path"])
+    .described("Instances past the 64 reported"),
+];
 
-/// A counter's metrics: whether its path works, each value, and how many
-/// instances of a wildcard path were beyond the most reported.
-const COUNTER_METRICS: [&str; 3] = ["counter.ok", "counter.value", "counter.dropped"];
+const COUNTER_METRICS: [&str; 3] = names_of(&COUNTER_DESCRIPTIONS);
 
 #[cfg(windows)]
 pub(crate) mod pdh {
@@ -457,11 +470,6 @@ pub(crate) mod pdh {
 mod tests {
     use super::*;
     use crate::entries::testing::{every_metric_has_an_entry, said, time};
-
-    #[test]
-    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
-        crate::entries::testing::yes_or_no_are_metrics(&COUNTER_METRICS, &COUNTER_YES_OR_NO);
-    }
 
     #[test]
     fn counter_entries_have_a_series_for_each_path_and_each_instance() {

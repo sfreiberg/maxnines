@@ -22,6 +22,7 @@
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use maxnines_protocol::descriptions::{Description, Unit};
 use maxnines_protocol::entries::Entry;
 use serde_json::{Map, Value, json};
 
@@ -220,6 +221,11 @@ impl Collector for TimeSyncCollector {
         Ok(self.read().to_value())
     }
 
+    fn descriptions(&self) -> &'static [Description] {
+        &TIME_SYNC_DESCRIPTIONS
+    }
+
+    /// Only what this system's clock says, as it never has the others'.
     fn metrics(&self) -> Vec<String> {
         FIELDS
             .iter()
@@ -236,7 +242,7 @@ impl Collector for TimeSyncCollector {
 /// the error of whatever it has no value for. A time service that's stopped is a
 /// reading, not a failure: it says what it knows, and has nothing for the rest.
 fn clock_entries(output: &Value, time: DateTime<Utc>, fields: &[Field]) -> Vec<Entry> {
-    let mut entries = Entries::at(time).yes_or_no(&CLOCK_YES_OR_NO);
+    let mut entries = Entries::at(time).described(&TIME_SYNC_DESCRIPTIONS);
     let error = filled(at(output, "error")).as_str();
     for (metric, field) in fields {
         entries.read_or(metric, &[], at(output, field), error);
@@ -244,9 +250,28 @@ fn clock_entries(output: &Value, time: DateTime<Utc>, fields: &[Field]) -> Vec<E
     entries.done()
 }
 
-/// Which of the clock's metrics are a yes or a no. Today's message carries each as 1 or 0,
-/// and its entry says true or false.
-const CLOCK_YES_OR_NO: [&str; 1] = ["time_sync.synced"];
+/// The clock's metrics on every system, though each system reads only its own.
+pub const TIME_SYNC_DESCRIPTIONS: [Description; 4] = [
+    Description::new("time_sync.synced", "Time synced", Unit::YesOrNo)
+        .described("Whether a time service has the clock in sync"),
+    Description::new(
+        "time_sync.max_error",
+        "Clock's largest possible error",
+        Unit::Seconds,
+    )
+    .described(
+        "The most the clock could be out, by the kernel's reckoning, on Linux, FreeBSD and \
+             macOS",
+    ),
+    Description::new(
+        "time_sync.offset",
+        "Clock offset from its time source",
+        Unit::Seconds,
+    )
+    .described("How far the clock is from its time source, on Windows, while it has one"),
+    Description::new("time_sync.sources", "Time sources", Unit::Number)
+        .described("How many time sources the Windows Time service is using"),
+];
 
 /// A metric of the clock and what it's read from.
 type Field = (&'static str, &'static str);
@@ -376,12 +401,19 @@ mod tests {
         ("time_sync.sources".to_string(), value)
     }
 
+    /// Every system's metrics are described, and nothing else is.
     #[test]
-    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
-        crate::entries::testing::yes_or_no_are_metrics(
-            &FIELDS.map(|(metric, _)| metric),
-            &CLOCK_YES_OR_NO,
-        );
+    fn what_each_system_reads_is_what_is_described() {
+        let mut read: Vec<&str> = KERNEL_FIELDS
+            .iter()
+            .chain(&WINDOWS_FIELDS)
+            .map(|(metric, _)| *metric)
+            .collect();
+        read.sort_unstable();
+        read.dedup();
+        let mut described = maxnines_protocol::descriptions::names_of(&TIME_SYNC_DESCRIPTIONS);
+        described.sort_unstable();
+        assert_eq!(read, described);
     }
 
     #[test]

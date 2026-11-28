@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
+use maxnines_protocol::descriptions::{Description, Unit, find};
 use maxnines_protocol::entries::{Entry, EntryValue, Reading};
 use serde_json::{Number, Value};
 
@@ -22,6 +23,8 @@ pub struct Entries {
     /// The metrics that are a yes or a no, as the collector whose reading this is
     /// says.
     yes_or_no: &'static [&'static str],
+    /// What the collector whose reading this is says of its metrics.
+    described: &'static [Description],
 }
 
 impl Entries {
@@ -31,7 +34,16 @@ impl Entries {
             entries: Vec::new(),
             said: HashMap::new(),
             yes_or_no: &[],
+            described: &[],
         }
+    }
+
+    /// Says what the collector whose reading this is says of its metrics, which is
+    /// how a yes or a no is known from a number. Today's message carries most of
+    /// them as 1 or 0, and an entry for one says true or false.
+    pub fn described(mut self, descriptions: &'static [Description]) -> Self {
+        self.described = descriptions;
+        self
     }
 
     /// Says which of a collector's metrics are a yes or a no, which it knows as it
@@ -48,7 +60,7 @@ impl Entries {
     /// as that or as 1 or 0.
     pub fn read(&mut self, metric: &str, series: &[&str], value: &Value) {
         let reading = match value {
-            Value::Number(number) if self.yes_or_no.contains(&metric) => {
+            Value::Number(number) if self.is_yes_or_no(metric) => {
                 Reading::Value(EntryValue::Bool(number.as_f64() != Some(0.0)))
             }
             Value::Number(number) => Reading::Value(EntryValue::Number(number.clone())),
@@ -59,6 +71,13 @@ impl Entries {
             Value::String(_) | Value::Null | Value::Array(_) | Value::Object(_) => Reading::Nothing,
         };
         self.put(metric, series, reading);
+    }
+
+    /// Whether a metric is a yes or a no, as its collector says.
+    fn is_yes_or_no(&self, metric: &str) -> bool {
+        self.yes_or_no.contains(&metric)
+            || find(self.described, metric)
+                .is_some_and(|description| description.unit == Unit::YesOrNo)
     }
 
     /// A number worked out from what was read, or nothing for one that can't be,
@@ -305,11 +324,72 @@ pub mod testing {
     }
 
     /// Every metric a collector says it reads has an entry, and it has entries for
-    /// no others, so a failed collection's errors are on the same metrics.
+    /// no others, so a failed collection's errors are on the same metrics. Each is
+    /// one the collector describes, with no more to its series than that says.
     pub fn every_metric_has_an_entry(collector: &dyn crate::Collector, entries: &[Entry]) {
         let mut metrics = collector.metrics();
         metrics.sort_unstable();
         assert_eq!(read(entries), metrics, "{}", collector.name());
+        every_entry_is_as_described(collector, entries);
+    }
+
+    /// A collector that describes its metrics describes every one it reads here,
+    /// and no entry's series has more parts than its metric's description names.
+    /// It can have fewer, as an error or a nothing that speaks for every series
+    /// under its own does.
+    pub fn every_entry_is_as_described(collector: &dyn crate::Collector, entries: &[Entry]) {
+        let described = collector.descriptions();
+        if described.is_empty() {
+            return;
+        }
+        for metric in collector.metrics() {
+            assert!(
+                find(described, &metric).is_some(),
+                "{}: {metric} isn't described",
+                collector.name()
+            );
+        }
+        for entry in entries {
+            // One for a metric that isn't the collector's is for its own test to find.
+            let Some(description) = find(described, &entry.metric) else {
+                continue;
+            };
+            assert!(
+                entry.series.len() <= description.labels.len(),
+                "{}{:?} has more to its series than {:?}",
+                entry.metric,
+                entry.series,
+                description.labels
+            );
+        }
+    }
+
+    /// Descriptions a server can show: every name is a metric's, none is there
+    /// twice, each has a title, no label is empty or named twice, and only a number
+    /// is a running total.
+    pub fn well_described<'a>(descriptions: impl IntoIterator<Item = &'a Description>) {
+        let mut names = HashSet::new();
+        for description in descriptions {
+            let name = description.name;
+            assert!(
+                maxnines_protocol::entries::is_metric_name(name),
+                "{name} isn't a metric's name"
+            );
+            assert!(names.insert(name), "{name} is described twice");
+            assert!(!description.title.trim().is_empty(), "{name} has no title");
+            let said = description.description;
+            assert!(said.is_none_or(|said| !said.trim().is_empty()), "{name}");
+            for (at, label) in description.labels.iter().enumerate() {
+                assert!(
+                    maxnines_protocol::templates::is_key(label),
+                    "{name}: {label}"
+                );
+                assert!(!description.labels[..at].contains(label), "{name}: {label}");
+            }
+            let counted = matches!(description.unit, Unit::Number | Unit::Bytes | Unit::Seconds);
+            assert!(counted || !description.total, "{name}");
+        }
+        assert!(!names.is_empty());
     }
 
     /// Each metric a collector says is a yes or a no is one of its `metrics`, named
@@ -329,6 +409,7 @@ pub mod testing {
         for metric in read(entries) {
             assert!(metrics.contains(&metric), "{}: {metric}", collector.name());
         }
+        every_entry_is_as_described(collector, entries);
     }
 }
 

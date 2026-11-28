@@ -3,11 +3,13 @@
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use maxnines_protocol::descriptions::{Description, names_of};
 use maxnines_protocol::entries::Entry;
 use serde_json::{Value, json};
 
 use crate::Collector;
-use crate::entries::{Entries, metrics_of, names};
+use crate::descriptions::GPU;
+use crate::entries::Entries;
 
 /// Where macOS keeps how busy a GPU is: Apple's own GPUs and AMD's say the first,
 /// and some older drivers the second.
@@ -85,8 +87,8 @@ impl Collector for GpuCollector {
         Ok(Value::Array(gpus))
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&GPU_METRICS)
+    fn descriptions(&self) -> &'static [Description] {
+        &GPU
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
@@ -104,7 +106,7 @@ const GPU_FIELDS: [(&str, &str); 2] = [
     ("gpu.memory", "memory_used_bytes"),
 ];
 
-const GPU_METRICS: [&str; 2] = metrics_of(&[], &GPU_FIELDS);
+const GPU_METRICS: [&str; 2] = names_of(&GPU);
 
 mod platform {
     use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType};

@@ -1,6 +1,7 @@
 //! Reading what a host is doing, for anything that runs on one.
 
 pub mod counters;
+pub mod descriptions;
 pub mod disk_activity;
 pub mod entries;
 pub mod failed_services;
@@ -20,6 +21,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 use serde_json::Value;
 
@@ -33,11 +35,23 @@ pub trait Collector {
     fn name(&self) -> &'static str;
     fn collect(&mut self) -> Result<Value>;
 
+    /// What it says of each metric it can read, on any system: its own table, kept
+    /// beside what it reads them from. None for templates, whose metrics their
+    /// templates describe.
+    fn descriptions(&self) -> &'static [Description] {
+        &[]
+    }
+
     /// The metrics it reads here. Each has the error when collecting failed, and
-    /// what [`Collector::entries`] says of it otherwise. A collector's own, as
-    /// templates' are named by the config, so they aren't known until it's built.
+    /// what [`Collector::entries`] says of it otherwise. Every one it describes,
+    /// unless it says otherwise: a collector that reads less on this system than
+    /// on others names only those, and templates' are named by the config, so
+    /// they aren't known until it's built.
     fn metrics(&self) -> Vec<String> {
-        Vec::new()
+        self.descriptions()
+            .iter()
+            .map(|description| description.name.to_string())
+            .collect()
     }
 
     /// What one reading said, as entries under its metrics' names, all read at

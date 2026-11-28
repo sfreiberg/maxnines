@@ -7,6 +7,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use maxnines_protocol::descriptions::{Description, Unit, names_of};
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::totals::{Change, change};
 use serde_json::{Value, json};
@@ -15,7 +16,7 @@ use systemstat::Platform;
 
 use crate::Collector;
 use crate::disk_activity::DiskActivity;
-use crate::entries::{Entries, at, metrics_of, named, names, percent};
+use crate::entries::{Entries, at, named, percent};
 use crate::file_systems;
 use crate::interface_drops::{self, Drops};
 use crate::system::{self, CpuTime};
@@ -37,8 +38,8 @@ impl Collector for HostCollector {
         }))
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&["host.uptime", "host.booted_at"])
+    fn descriptions(&self) -> &'static [Description] {
+        &HOST_DESCRIPTIONS
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
@@ -48,6 +49,13 @@ impl Collector for HostCollector {
         entries.done()
     }
 }
+
+/// The host's metrics.
+pub const HOST_DESCRIPTIONS: [Description; 2] = [
+    Description::new("host.uptime", "Uptime", Unit::Seconds)
+        .described("How long since the host started"),
+    Description::new("host.booted_at", "Booted at", Unit::Time).described("When the host started"),
+];
 
 pub struct CpuCollector {
     system: System,
@@ -114,15 +122,8 @@ impl Collector for CpuCollector {
         }))
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&[
-            "cpu.usage",
-            "cpu.cores",
-            "cpu.load",
-            "cpu.time",
-            "cpu.context_switches",
-            "cpu.interrupts",
-        ])
+    fn descriptions(&self) -> &'static [Description] {
+        &CPU_DESCRIPTIONS
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
@@ -157,6 +158,33 @@ impl Collector for CpuCollector {
         entries.done()
     }
 }
+
+/// The processors' metrics.
+pub const CPU_DESCRIPTIONS: [Description; 6] = [
+    Description::new("cpu.usage", "CPU usage", Unit::Percent)
+        .described("How busy the processors are, all cores together"),
+    Description::new("cpu.cores", "CPU usage by core", Unit::Percent)
+        .labels(&["core"])
+        .described("How busy each core is, each named by its number, from 0"),
+    Description::new("cpu.load", "Load average", Unit::Number)
+        .labels(&["period"])
+        .described(
+            "The load average: how many programs were running or waiting to. Not on Windows, \
+             which has none",
+        ),
+    Description::new("cpu.time", "CPU time", Unit::Percent)
+        .labels(&["kind"])
+        .described("What the processors' time went on"),
+    Description::new("cpu.context_switches", "Context switches", Unit::Number)
+        .total()
+        .described(
+            "How often the processors switched between programs, counted since the host \
+             started. Linux and FreeBSD",
+        ),
+    Description::new("cpu.interrupts", "Interrupts", Unit::Number)
+        .total()
+        .described("Hardware interrupts, counted since the host started. Linux and FreeBSD"),
+];
 
 /// The kinds of processor time, as a series is called and as it's read.
 const CPU_TIMES: [(&str, &str); 7] = [
@@ -221,17 +249,8 @@ impl Collector for MemoryCollector {
         }))
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&[
-            "memory.usage",
-            "memory.total",
-            "memory.used",
-            "memory.available",
-            "memory.swap_total",
-            "memory.swap_used",
-            "memory.detail",
-            "memory.swap_activity",
-        ])
+    fn descriptions(&self) -> &'static [Description] {
+        &MEMORY_DESCRIPTIONS
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
@@ -271,6 +290,35 @@ impl Collector for MemoryCollector {
         entries.done()
     }
 }
+
+/// Memory's metrics.
+pub const MEMORY_DESCRIPTIONS: [Description; 8] = [
+    Description::new("memory.usage", "Memory usage", Unit::Percent)
+        .labels(&["kind"])
+        .described(
+            "How much is in use. Memory the system can give back at once, such as its file \
+             cache, doesn't count",
+        ),
+    Description::new("memory.total", "Memory installed", Unit::Bytes)
+        .described("All the memory the host has"),
+    Description::new("memory.used", "Memory used", Unit::Bytes)
+        .described("Memory in use, without what the system can give back at once"),
+    Description::new("memory.available", "Memory available", Unit::Bytes)
+        .described("Memory a program could have now, with what the system can give back at once"),
+    Description::new("memory.swap_total", "Swap size", Unit::Bytes)
+        .described("All the swap the host has"),
+    Description::new("memory.swap_used", "Swap used", Unit::Bytes).described("Swap in use"),
+    Description::new("memory.detail", "Memory breakdown", Unit::Bytes)
+        .labels(&["kind"])
+        .described("Where the memory went"),
+    Description::new("memory.swap_activity", "Swap activity", Unit::Number)
+        .labels(&["direction"])
+        .total()
+        .described(
+            "Pages moved between memory and swap, counted since the host started. Linux and \
+             FreeBSD",
+        ),
+];
 
 /// The kinds of memory use, as a series is called and as it's read.
 const MEMORY_KINDS: [(&str, &str); 13] = [
@@ -370,12 +418,12 @@ impl Collector for DiskCollector {
         Ok(Value::Array(disks))
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&DISK_METRICS)
+    fn descriptions(&self) -> &'static [Description] {
+        &DISK_DESCRIPTIONS
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time).yes_or_no(&DISK_YES_OR_NO);
+        let mut entries = Entries::at(time).described(&DISK_DESCRIPTIONS);
         let disks = output.as_array().map(Vec::as_slice).unwrap_or_default();
         for (mount_point, disk) in named(disks, "mount_point") {
             let series = [mount_point];
@@ -392,9 +440,61 @@ impl Collector for DiskCollector {
     }
 }
 
-/// Which of a disk's metrics are a yes or a no. Today's message carries each as 1 or 0,
-/// and its entry says true or false.
-const DISK_YES_OR_NO: [&str; 2] = ["disk.removable", "disk.read_only"];
+/// A disk's metrics, each with a series for every mount point.
+pub const DISK_DESCRIPTIONS: [Description; 18] = [
+    Description::new("disk.usage", "Disk usage", Unit::Percent)
+        .labels(&["mount"])
+        .described("How full it is"),
+    Description::new("disk.inodes", "Inode usage", Unit::Percent)
+        .labels(&["mount"])
+        .described("How many of its inodes are used. Not on Windows, whose file systems have none"),
+    Description::new("disk.total", "Disk size", Unit::Bytes)
+        .labels(&["mount"])
+        .described("How much it holds"),
+    Description::new("disk.used", "Disk space used", Unit::Bytes)
+        .labels(&["mount"])
+        .described("How much of it is used"),
+    Description::new("disk.available", "Disk space available", Unit::Bytes)
+        .labels(&["mount"])
+        .described("How much of it is left to use"),
+    Description::new("disk.read", "Disk reads", Unit::Bytes)
+        .labels(&["mount"])
+        .total()
+        .described("Read from it, counted since the disk appeared"),
+    Description::new("disk.written", "Disk writes", Unit::Bytes)
+        .labels(&["mount"])
+        .total()
+        .described("Written to it, counted since the disk appeared"),
+    Description::new("disk.busy", "Disk busy", Unit::Percent)
+        .labels(&["mount"])
+        .described("The share of the time it was doing something. Linux and Windows"),
+    Description::new("disk.read_ops", "Disk read operations", Unit::PerSecond).labels(&["mount"]),
+    Description::new("disk.write_ops", "Disk write operations", Unit::PerSecond).labels(&["mount"]),
+    Description::new("disk.read_latency", "Disk read latency", Unit::Seconds)
+        .labels(&["mount"])
+        .described("How long each read took, on average"),
+    Description::new("disk.write_latency", "Disk write latency", Unit::Seconds)
+        .labels(&["mount"])
+        .described("How long each write took, on average"),
+    Description::new("disk.queue", "Disk queue length", Unit::Number)
+        .labels(&["mount"])
+        .described("How many operations were waiting or under way, on average. Linux and Windows"),
+    Description::new("disk.device", "Disk device", Unit::Text)
+        .labels(&["mount"])
+        .described("The device it's on, as the system names it"),
+    Description::new("disk.file_system", "File system", Unit::Text)
+        .labels(&["mount"])
+        .described("The kind of file system on it"),
+    Description::new("disk.kind", "Disk kind", Unit::Text)
+        .labels(&["mount"])
+        .described("Whether it's an SSD or a hard disk, where the system says"),
+    Description::new("disk.removable", "Disk removable", Unit::YesOrNo)
+        .labels(&["mount"])
+        .described("Whether it can be taken out"),
+    Description::new("disk.read_only", "Disk read-only", Unit::YesOrNo)
+        .labels(&["mount"])
+        .described("Whether it's mounted so nothing can be written"),
+];
 
 /// A disk's metrics that are read as they are, and what each is read from. What's
 /// read and written are running totals since the disk appeared.
@@ -417,8 +517,8 @@ const DISK_FIELDS: [(&str, &str); 16] = [
     ("disk.read_only", "read_only"),
 ];
 
-/// Every metric a disk has: those worked out, then those read as they are.
-const DISK_METRICS: [&str; 18] = metrics_of(&["disk.usage", "disk.inodes"], &DISK_FIELDS);
+/// Every metric a disk has.
+const DISK_METRICS: [&str; 18] = names_of(&DISK_DESCRIPTIONS);
 
 /// Total and free inodes. A disk can run out of these with plenty of space left.
 /// Windows file systems don't have them, and some Unix ones report none.
@@ -538,12 +638,12 @@ impl Collector for NetworkCollector {
         Ok(Value::Object(interfaces))
     }
 
-    fn metrics(&self) -> Vec<String> {
-        names(&NETWORK_METRICS)
+    fn descriptions(&self) -> &'static [Description] {
+        &NETWORK_DESCRIPTIONS
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time).yes_or_no(&NETWORK_YES_OR_NO);
+        let mut entries = Entries::at(time).described(&NETWORK_DESCRIPTIONS);
         for (name, interface) in output.as_object().into_iter().flatten() {
             for (metric, field) in NETWORK_FIELDS {
                 entries.read(metric, &[name], at(interface, field));
@@ -554,9 +654,50 @@ impl Collector for NetworkCollector {
     }
 }
 
-/// Which of an interface's metrics are a yes or a no. Today's message carries each as 1 or 0,
-/// and its entry says true or false.
-const NETWORK_YES_OR_NO: [&str; 1] = ["network.link"];
+/// An interface's metrics, each with a series for every interface.
+pub const NETWORK_DESCRIPTIONS: [Description; 9] = [
+    Description::new("network.received", "Network received", Unit::Bytes)
+        .labels(&["interface"])
+        .total()
+        .described("Received, counted since the interface appeared"),
+    Description::new("network.transmitted", "Network sent", Unit::Bytes)
+        .labels(&["interface"])
+        .total()
+        .described("Sent, counted since the interface appeared"),
+    Description::new("network.packets.received", "Packets received", Unit::Number)
+        .labels(&["interface"])
+        .total(),
+    Description::new("network.packets.transmitted", "Packets sent", Unit::Number)
+        .labels(&["interface"])
+        .total(),
+    Description::new("network.errors.received", "Receive errors", Unit::Number)
+        .labels(&["interface"])
+        .total()
+        .described("Damaged packets received"),
+    Description::new("network.errors.transmitted", "Send errors", Unit::Number)
+        .labels(&["interface"])
+        .total()
+        .described("Packets that failed to send"),
+    Description::new(
+        "network.drops.received",
+        "Received packets dropped",
+        Unit::Number,
+    )
+    .labels(&["interface"])
+    .total()
+    .described("Packets that arrived with nowhere to wait, because the host wasn't keeping up"),
+    Description::new(
+        "network.drops.transmitted",
+        "Sent packets dropped",
+        Unit::Number,
+    )
+    .labels(&["interface"])
+    .total()
+    .described("Packets ready to go with nowhere to wait"),
+    Description::new("network.link", "Network link up", Unit::YesOrNo)
+        .labels(&["interface"])
+        .described("Whether its link is up, where the system says"),
+];
 
 /// An interface's metrics, and what each is read from: running totals since the
 /// interface appeared, and whether its link is up, where the system says.
@@ -572,7 +713,7 @@ const NETWORK_FIELDS: [(&str, &str); 9] = [
     ("network.link", "link_up"),
 ];
 
-const NETWORK_METRICS: [&str; 9] = metrics_of(&[], &NETWORK_FIELDS);
+const NETWORK_METRICS: [&str; 9] = names_of(&NETWORK_DESCRIPTIONS);
 
 /// 1 or 0 where the system says, and nothing where it doesn't, so that an
 /// interface with no known state can't set off an alert.
@@ -602,10 +743,13 @@ mod tests {
     use super::*;
     use crate::entries::testing::{every_metric_has_an_entry, said, time};
 
+    /// So none is described and never read, or read under a name nothing describes.
     #[test]
-    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
-        crate::entries::testing::yes_or_no_are_metrics(&DISK_METRICS, &DISK_YES_OR_NO);
-        crate::entries::testing::yes_or_no_are_metrics(&NETWORK_METRICS, &NETWORK_YES_OR_NO);
+    fn every_field_of_a_disk_and_an_interface_is_a_metric_it_describes() {
+        for (metric, _) in DISK_FIELDS {
+            assert!(DISK_METRICS.contains(&metric), "{metric}");
+        }
+        assert_eq!(NETWORK_FIELDS.map(|(metric, _)| metric), NETWORK_METRICS);
     }
 
     #[test]
