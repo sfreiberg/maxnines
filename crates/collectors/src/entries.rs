@@ -19,6 +19,9 @@ pub struct Entries {
     entries: Vec<Entry>,
     /// The series each metric has an entry for, by the metric's name.
     said: HashMap<String, HashSet<Vec<String>>>,
+    /// The metrics that are a yes or a no, as the collector whose reading this is
+    /// says.
+    yes_or_no: &'static [&'static str],
 }
 
 impl Entries {
@@ -27,7 +30,16 @@ impl Entries {
             time,
             entries: Vec::new(),
             said: HashMap::new(),
+            yes_or_no: &[],
         }
+    }
+
+    /// Says which of a collector's metrics are a yes or a no, which it knows as it
+    /// knows what each is read from. Today's message carries most of them as 1 or
+    /// 0, and an entry for one says true or false.
+    pub fn yes_or_no(mut self, metrics: &'static [&'static str]) -> Self {
+        self.yes_or_no = metrics;
+        self
     }
 
     /// What was read for a metric and series: a number, a yes or no, or text. Nothing
@@ -36,7 +48,7 @@ impl Entries {
     /// as that or as 1 or 0.
     pub fn read(&mut self, metric: &str, series: &[&str], value: &Value) {
         let reading = match value {
-            Value::Number(number) if YES_NO.contains(&metric) => {
+            Value::Number(number) if self.yes_or_no.contains(&metric) => {
                 Reading::Value(EntryValue::Bool(number.as_f64() != Some(0.0)))
             }
             Value::Number(number) => Reading::Value(EntryValue::Number(number.clone())),
@@ -199,40 +211,6 @@ pub fn names(metrics: &[&str]) -> Vec<String> {
     metrics.iter().map(|metric| metric.to_string()).collect()
 }
 
-/// The metrics that are a yes or a no. Today's message carries most of them as 1 or
-/// 0, and an entry for one says true or false.
-pub const YES_NO: [&str; 29] = [
-    "apache.up",
-    "check.cert_valid",
-    "check.compressed",
-    "check.hostname_valid",
-    "check.password_sign_in",
-    "check.regex_matched",
-    "check.signed_in",
-    "check.tls_offered",
-    "check.up",
-    "command.ok",
-    "container.up",
-    "counter.ok",
-    "custom.ok",
-    "disk.read_only",
-    "disk.removable",
-    "file.exists",
-    "file.folder",
-    "network.link",
-    "nginx.up",
-    "openmetrics.up",
-    "php_fpm.up",
-    "raid.degraded",
-    "raid.failed",
-    "raid.rebuilding",
-    "service.running",
-    "smart.asleep",
-    "smart.healthy",
-    "time_sync.synced",
-    "updates.reboot_required",
-];
-
 /// What's at a path of names joined by dots in a collector's output, or null where
 /// there's nothing.
 pub fn at<'a>(output: &'a Value, path: &str) -> &'a Value {
@@ -334,6 +312,16 @@ pub mod testing {
         assert_eq!(read(entries), metrics, "{}", collector.name());
     }
 
+    /// Each metric a collector says is a yes or a no is one of its `metrics`, named
+    /// once, so none is missed for being misnamed.
+    pub fn yes_or_no_are_metrics(metrics: &[&str], yes_or_no: &[&str]) {
+        assert!(!yes_or_no.is_empty());
+        for (at, metric) in yes_or_no.iter().enumerate() {
+            assert!(metrics.contains(metric), "{metric}");
+            assert!(!yes_or_no[..at].contains(metric), "{metric} twice");
+        }
+    }
+
     /// Every entry is for a metric the collector says it reads: what holds of one
     /// item's reading, which has only the metrics its kind of item is read for.
     pub fn every_entry_is_for_its_metrics(collector: &dyn crate::Collector, entries: &[Entry]) {
@@ -353,11 +341,15 @@ mod tests {
 
     #[test]
     fn a_yes_or_no_says_true_or_false_however_it_was_read() {
-        let mut entries = Entries::at(time());
+        let mut entries = Entries::at(time()).yes_or_no(&["service.running"]);
         entries.read("service.running", &["a"], &json!(1));
         entries.read("service.running", &["b"], &json!(0));
         entries.read("service.running", &["c"], &json!(true));
         entries.read("service.running", &["d"], &Value::Null);
+        // Why it couldn't be read is still an error, and what was read still a yes
+        // or a no.
+        entries.read_or("service.running", &["e"], &json!(0), Some("refused"));
+        entries.read_or("service.running", &["f"], &Value::Null, Some("refused"));
         // A count that happens to be 1 or 0 stays a number.
         entries.read("raid.devices", &["a"], &json!(1));
 
@@ -368,14 +360,30 @@ mod tests {
                 ("service.running[b]".to_string(), json!(false)),
                 ("service.running[c]".to_string(), json!(true)),
                 ("service.running[d]".to_string(), Value::Null),
+                ("service.running[e]".to_string(), json!(false)),
+                (
+                    "service.running[f]".to_string(),
+                    json!({ "error": "refused" })
+                ),
                 ("raid.devices[a]".to_string(), json!(1)),
             ]
         );
     }
 
+    /// Only the collector whose reading it is says which metrics are a yes or a
+    /// no, so a number is a number unless it's said to be one.
     #[test]
-    fn the_yes_or_no_metrics_are_named_once_and_in_order() {
-        assert!(YES_NO.is_sorted_by(|one, next| one < next));
+    fn a_number_is_a_yes_or_no_only_where_its_collector_says() {
+        let mut entries = Entries::at(time());
+        entries.read("service.running", &["a"], &json!(1));
+        entries.read("service.up", &["a"], &json!(true));
+        assert_eq!(
+            said(&entries.done()),
+            [
+                ("service.running[a]".to_string(), json!(1)),
+                ("service.up[a]".to_string(), json!(true)),
+            ]
+        );
     }
 
     #[test]

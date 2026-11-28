@@ -158,7 +158,7 @@ impl Collector for CustomCollector {
     /// it worked. One value is on that item, and several are each an item after it,
     /// which is a series under the command's: the command, then the value's name.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time);
+        let mut entries = Entries::at(time).yes_or_no(&CUSTOM_YES_OR_NO);
         let items = rows_of(output);
         // The command whose values the items that follow are.
         let mut command = None;
@@ -203,6 +203,10 @@ fn value_of<'a>(command: Option<&'a str>, name: Option<&'a str>) -> Option<(&'a 
     let command = command?;
     Some((command, under(name?, command, '.')?))
 }
+
+/// Which of a custom metric's metrics are a yes or a no. Today's message carries each as 1 or 0,
+/// and its entry says true or false.
+const CUSTOM_YES_OR_NO: [&str; 1] = ["custom.ok"];
 
 /// A custom metric's metrics: whether its command worked, and each value it gave.
 const CUSTOM_METRICS: [&str; 2] = ["custom.ok", "custom.value"];
@@ -469,6 +473,14 @@ mod tests {
     /// Running nothing, so no program is started.
     fn running_nothing() -> CustomCollector {
         CustomCollector::new(Vec::new(), &Definitions::new(), Duration::from_secs(3600)).unwrap()
+    }
+
+    #[test]
+    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
+        maxnines_collectors::entries::testing::yes_or_no_are_metrics(
+            &CUSTOM_METRICS,
+            &CUSTOM_YES_OR_NO,
+        );
     }
 
     #[test]

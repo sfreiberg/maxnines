@@ -121,7 +121,7 @@ impl Software {
     /// only, as each is read apart from the others. It's apart from the collector
     /// so it can be tried without one, which would ask for a page.
     fn entries(self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time);
+        let mut entries = Entries::at(time).yes_or_no(&UP_YES_OR_NO);
         for (name, page) in named(rows_of(output), "name") {
             let series = [name];
             // A page that didn't answer is a value of whether it's up, and why is
@@ -144,6 +144,10 @@ impl Software {
         entries.done()
     }
 }
+
+/// Which of the pages' metrics are a yes or a no. Today's message carries each as 1 or 0,
+/// and its entry says true or false.
+const UP_YES_OR_NO: [&str; 3] = ["apache.up", "nginx.up", "php_fpm.up"];
 
 const APACHE_FIELDS: [(&str, &str); 8] = [
     ("apache.requests", "requests_total"),
@@ -468,6 +472,18 @@ mod tests {
             software,
             background: Background::new(),
         }
+    }
+
+    #[test]
+    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
+        maxnines_collectors::entries::testing::yes_or_no_are_metrics(
+            &[
+                Software::Apache.up(),
+                Software::Nginx.up(),
+                Software::PhpFpm.up(),
+            ],
+            &UP_YES_OR_NO,
+        );
     }
 
     #[test]

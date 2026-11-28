@@ -236,13 +236,17 @@ impl Collector for TimeSyncCollector {
 /// the error of whatever it has no value for. A time service that's stopped is a
 /// reading, not a failure: it says what it knows, and has nothing for the rest.
 fn clock_entries(output: &Value, time: DateTime<Utc>, fields: &[Field]) -> Vec<Entry> {
-    let mut entries = Entries::at(time);
+    let mut entries = Entries::at(time).yes_or_no(&CLOCK_YES_OR_NO);
     let error = filled(at(output, "error")).as_str();
     for (metric, field) in fields {
         entries.read_or(metric, &[], at(output, field), error);
     }
     entries.done()
 }
+
+/// Which of the clock's metrics are a yes or a no. Today's message carries each as 1 or 0,
+/// and its entry says true or false.
+const CLOCK_YES_OR_NO: [&str; 1] = ["time_sync.synced"];
 
 /// A metric of the clock and what it's read from.
 type Field = (&'static str, &'static str);
@@ -370,6 +374,14 @@ mod tests {
 
     fn sources(value: Value) -> (String, Value) {
         ("time_sync.sources".to_string(), value)
+    }
+
+    #[test]
+    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
+        crate::entries::testing::yes_or_no_are_metrics(
+            &FIELDS.map(|(metric, _)| metric),
+            &CLOCK_YES_OR_NO,
+        );
     }
 
     #[test]

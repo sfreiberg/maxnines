@@ -92,7 +92,7 @@ impl Collector for RaidCollector {
         let Some(rows) = output.as_array() else {
             return Vec::new();
         };
-        let mut entries = Entries::at(time);
+        let mut entries = Entries::at(time).yes_or_no(&RAID_YES_OR_NO);
         let problem_of = |row| filled(at(row, "problem")).as_str();
         let unread_of = |row| at(row, "unread").as_str();
         let is_pool = |row: &Value| at(row, "kind") == "zfs";
@@ -140,6 +140,10 @@ impl Collector for RaidCollector {
         entries.done()
     }
 }
+
+/// Which of an array's metrics are a yes or a no. Today's message carries each as 1 or 0,
+/// and its entry says true or false.
+const RAID_YES_OR_NO: [&str; 3] = ["raid.degraded", "raid.failed", "raid.rebuilding"];
 
 /// The metrics every array has, and what each is read from: how it is, then what it
 /// is and what its system says of it. The devices that aren't working are one text,
@@ -1312,6 +1316,14 @@ mod tests {
         RaidCollector {
             background: Background::new(),
         }
+    }
+
+    #[test]
+    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
+        maxnines_collectors::entries::testing::yes_or_no_are_metrics(
+            &RAID_METRICS,
+            &RAID_YES_OR_NO,
+        );
     }
 
     #[test]

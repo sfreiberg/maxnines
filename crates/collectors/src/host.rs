@@ -375,7 +375,7 @@ impl Collector for DiskCollector {
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time);
+        let mut entries = Entries::at(time).yes_or_no(&DISK_YES_OR_NO);
         let disks = output.as_array().map(Vec::as_slice).unwrap_or_default();
         for (mount_point, disk) in named(disks, "mount_point") {
             let series = [mount_point];
@@ -391,6 +391,10 @@ impl Collector for DiskCollector {
         entries.done()
     }
 }
+
+/// Which of a disk's metrics are a yes or a no. Today's message carries each as 1 or 0,
+/// and its entry says true or false.
+const DISK_YES_OR_NO: [&str; 2] = ["disk.removable", "disk.read_only"];
 
 /// A disk's metrics that are read as they are, and what each is read from. What's
 /// read and written are running totals since the disk appeared.
@@ -539,7 +543,7 @@ impl Collector for NetworkCollector {
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time);
+        let mut entries = Entries::at(time).yes_or_no(&NETWORK_YES_OR_NO);
         for (name, interface) in output.as_object().into_iter().flatten() {
             for (metric, field) in NETWORK_FIELDS {
                 entries.read(metric, &[name], at(interface, field));
@@ -549,6 +553,10 @@ impl Collector for NetworkCollector {
         entries.done()
     }
 }
+
+/// Which of an interface's metrics are a yes or a no. Today's message carries each as 1 or 0,
+/// and its entry says true or false.
+const NETWORK_YES_OR_NO: [&str; 1] = ["network.link"];
 
 /// An interface's metrics, and what each is read from: running totals since the
 /// interface appeared, and whether its link is up, where the system says.
@@ -593,6 +601,12 @@ mod tests {
 
     use super::*;
     use crate::entries::testing::{every_metric_has_an_entry, said, time};
+
+    #[test]
+    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
+        crate::entries::testing::yes_or_no_are_metrics(&DISK_METRICS, &DISK_YES_OR_NO);
+        crate::entries::testing::yes_or_no_are_metrics(&NETWORK_METRICS, &NETWORK_YES_OR_NO);
+    }
 
     #[test]
     fn cpu_time_adds_up_to_the_whole_of_the_time_measured() {

@@ -99,7 +99,7 @@ impl Collector for UpdatesCollector {
 
 /// What a look's row says of each metric.
 fn look_entries(output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-    let mut entries = Entries::at(time);
+    let mut entries = Entries::at(time).yes_or_no(&UPDATES_YES_OR_NO);
     // Why nothing could be asked is the error of the numbers this system's
     // package manager would have said and didn't. What was asked is still
     // known, and each system says its own numbers, so the others have nothing.
@@ -113,6 +113,10 @@ fn look_entries(output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
     }
     entries.done()
 }
+
+/// Which of the metrics are a yes or a no. Today's message carries each as 1 or 0,
+/// and its entry says true or false.
+const UPDATES_YES_OR_NO: [&str; 1] = ["updates.reboot_required"];
 
 /// The metrics, and what each is read from: the numbers, then what was asked and
 /// what went wrong with part of asking. A number that's asked for apart from the
@@ -985,6 +989,14 @@ mod tests {
         UpdatesCollector {
             background: Background::new(),
         }
+    }
+
+    #[test]
+    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
+        maxnines_collectors::entries::testing::yes_or_no_are_metrics(
+            &UPDATES_METRICS,
+            &UPDATES_YES_OR_NO,
+        );
     }
 
     #[test]

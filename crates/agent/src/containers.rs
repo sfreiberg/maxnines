@@ -158,7 +158,7 @@ fn container_entries(output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
     let Some(containers) = output.as_array() else {
         return Vec::new();
     };
-    let mut entries = Entries::at(time);
+    let mut entries = Entries::at(time).yes_or_no(&CONTAINER_YES_OR_NO);
     for (name, container) in named(containers, "name") {
         let series = [name];
         let of_limit = percent(
@@ -174,6 +174,10 @@ fn container_entries(output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
     entries.fill(&CONTAINER_METRICS);
     entries.done()
 }
+
+/// Which of a container's metrics are a yes or a no. Today's message carries each as 1 or 0,
+/// and its entry says true or false.
+const CONTAINER_YES_OR_NO: [&str; 1] = ["container.up"];
 
 /// A container's metrics that are read as they are, and what each is read from.
 /// What it received, sent, read and wrote are Docker's own running totals since
@@ -512,6 +516,14 @@ mod tests {
             }),
             ..ContainerStatsResponse::default()
         }
+    }
+
+    #[test]
+    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
+        maxnines_collectors::entries::testing::yes_or_no_are_metrics(
+            &CONTAINER_METRICS,
+            &CONTAINER_YES_OR_NO,
+        );
     }
 
     #[test]

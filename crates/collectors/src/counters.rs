@@ -183,7 +183,7 @@ impl Collector for CounterCollector {
     /// of their own, which is a series under the path's: the path, then the
     /// instance.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time);
+        let mut entries = Entries::at(time).yes_or_no(&COUNTER_YES_OR_NO);
         let items = output.as_array().map(Vec::as_slice).unwrap_or_default();
         let named = || named(items, "name");
         // The wildcard paths, which are what the other items can be instances of.
@@ -231,6 +231,10 @@ impl Collector for CounterCollector {
         entries.done()
     }
 }
+
+/// Which of a counter's metrics are a yes or a no. Today's message carries each as 1 or 0,
+/// and its entry says true or false.
+const COUNTER_YES_OR_NO: [&str; 1] = ["counter.ok"];
 
 /// A counter's metrics: whether its path works, each value, and how many
 /// instances of a wildcard path were beyond the most reported.
@@ -453,6 +457,11 @@ pub(crate) mod pdh {
 mod tests {
     use super::*;
     use crate::entries::testing::{every_metric_has_an_entry, said, time};
+
+    #[test]
+    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
+        crate::entries::testing::yes_or_no_are_metrics(&COUNTER_METRICS, &COUNTER_YES_OR_NO);
+    }
 
     #[test]
     fn counter_entries_have_a_series_for_each_path_and_each_instance() {

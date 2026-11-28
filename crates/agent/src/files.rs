@@ -96,7 +96,7 @@ impl Collector for FileCollector {
     /// What one look at a path found, or each of a list, under its own path only,
     /// as each is looked at apart from the others.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time);
+        let mut entries = Entries::at(time).yes_or_no(&FILE_YES_OR_NO);
         for (path, found) in named(rows_of(output), "path") {
             // A path that couldn't be looked at says why, which is the error of
             // everything about it, as it has nothing else.
@@ -108,6 +108,10 @@ impl Collector for FileCollector {
         entries.done()
     }
 }
+
+/// Which of a path's metrics are a yes or a no. Today's message carries each as 1 or 0,
+/// and its entry says true or false.
+const FILE_YES_OR_NO: [&str; 2] = ["file.exists", "file.folder"];
 
 /// A path's metrics, and what each is read from. Only a folder has entries, and a
 /// path that's missing only says so.
@@ -199,6 +203,14 @@ mod tests {
     /// Watching nothing, so nothing is looked at.
     fn watching_nothing() -> FileCollector {
         FileCollector::new(Vec::new(), Duration::from_secs(3600)).unwrap()
+    }
+
+    #[test]
+    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
+        maxnines_collectors::entries::testing::yes_or_no_are_metrics(
+            &FILE_METRICS,
+            &FILE_YES_OR_NO,
+        );
     }
 
     #[test]

@@ -104,7 +104,7 @@ impl Collector for SmartCollector {
         if let Some(problem) = problem {
             return failed(&SMART_METRICS, time, problem);
         }
-        let mut entries = Entries::at(time);
+        let mut entries = Entries::at(time).yes_or_no(&SMART_YES_OR_NO);
         // A drive that can't be read is named by its device, and keeps the series
         // it was last read as, which is the one that has nothing now. Unless this
         // look read that series: the same drive under another device, which is
@@ -132,6 +132,10 @@ impl Collector for SmartCollector {
         entries.done()
     }
 }
+
+/// Which of a drive's metrics are a yes or a no. Today's message carries each as 1 or 0,
+/// and its entry says true or false.
+const SMART_YES_OR_NO: [&str; 2] = ["smart.healthy", "smart.asleep"];
 
 /// A drive's metrics, and what each is read from: what the drive counts, then what
 /// it is, where it is and whether it was asleep.
@@ -674,6 +678,14 @@ mod tests {
         SmartCollector {
             background: Background::new(),
         }
+    }
+
+    #[test]
+    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
+        maxnines_collectors::entries::testing::yes_or_no_are_metrics(
+            &SMART_METRICS,
+            &SMART_YES_OR_NO,
+        );
     }
 
     #[test]

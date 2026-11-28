@@ -296,7 +296,7 @@ impl Collector for CheckCollector {
     /// What one check found, or each of a list, under its own name only and with
     /// the metrics of its kind only, as each runs apart from the others.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time);
+        let mut entries = Entries::at(time).yes_or_no(&CHECK_YES_OR_NO);
         for (name, check) in named(rows_of(output), "name") {
             let series = [name];
             // One that couldn't be run doesn't say its kind, so any metric might
@@ -375,6 +375,19 @@ const SSH: Kinds = Kinds::Only(&[CheckKind::Ssh]);
 const MEMCACHED: Kinds = Kinds::Only(&[CheckKind::Memcached]);
 const LDAP: Kinds = Kinds::Only(&[CheckKind::Ldap]);
 const MQTT: Kinds = Kinds::Only(&[CheckKind::Mqtt]);
+
+/// Which of a check's metrics are a yes or a no. Today's message carries each as 1 or 0,
+/// and its entry says true or false.
+const CHECK_YES_OR_NO: [&str; 8] = [
+    "check.up",
+    "check.tls_offered",
+    "check.cert_valid",
+    "check.hostname_valid",
+    "check.compressed",
+    "check.regex_matched",
+    "check.signed_in",
+    "check.password_sign_in",
+];
 
 /// A check's metrics that are read as they are, what each is read from, and the
 /// kinds of check that read it. Being down is a value of `check.up`, and why is
@@ -467,6 +480,14 @@ mod tests {
             .into_iter()
             .filter_map(|(name, value)| Some((name.strip_suffix(&series)?.to_string(), value)))
             .collect()
+    }
+
+    #[test]
+    fn what_is_a_yes_or_a_no_is_one_of_its_metrics() {
+        maxnines_collectors::entries::testing::yes_or_no_are_metrics(
+            &CHECK_METRICS,
+            &CHECK_YES_OR_NO,
+        );
     }
 
     #[test]
