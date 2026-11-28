@@ -12,7 +12,7 @@
 //! A SELECT's columns aren't in its work, so they're known once it has given a
 //! row. Until then only its running totals are, which its work names.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use maxnines_collectors::entries::{Entries, template_metric as metric};
@@ -102,18 +102,12 @@ pub fn read(
             }
         }
     }
-    let mut entries = entries.done();
-    let said: HashSet<String> = entries.iter().map(|entry| entry.metric.clone()).collect();
-    let unsaid = columns
+    let columns: Vec<String> = columns
         .iter()
         .filter_map(|column| metric(template, column))
-        .filter(|metric| !said.contains(metric));
-    let mut nothing = Entries::at(time);
-    for metric in unsaid {
-        nothing.nothing(&metric, &[database]);
-    }
-    entries.extend(nothing.done());
-    entries
+        .collect();
+    entries.fill_under(&[database], &columns);
+    entries.done()
 }
 
 /// One run of a query that failed, or that couldn't be made as the database

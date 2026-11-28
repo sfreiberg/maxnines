@@ -1,7 +1,7 @@
 //! Putting what a collector read into entries: one for each metric and series,
 //! under the metric's own name.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use maxnines_protocol::entries::{Entry, EntryValue, Reading};
@@ -17,8 +17,8 @@ pub const NO_REASON: &str = "it failed without saying why";
 pub struct Entries {
     time: DateTime<Utc>,
     entries: Vec<Entry>,
-    metrics: HashSet<String>,
-    said: HashSet<(String, Vec<String>)>,
+    /// The series each metric has an entry for, by the metric's name.
+    said: HashMap<String, HashSet<Vec<String>>>,
 }
 
 impl Entries {
@@ -26,8 +26,7 @@ impl Entries {
         Self {
             time,
             entries: Vec::new(),
-            metrics: HashSet::new(),
-            said: HashSet::new(),
+            said: HashMap::new(),
         }
     }
 
@@ -108,11 +107,24 @@ impl Entries {
             return;
         }
         let series: Vec<String> = series.iter().map(|value| value.to_string()).collect();
-        if !self.said.insert((metric.to_string(), series.clone())) {
-            return;
-        }
-        if !self.metrics.contains(metric) {
-            self.metrics.insert(metric.to_string());
+        // Looked up by the name as it's given, which is only kept the first time
+        // the metric is said.
+        match self.said.get_mut(metric) {
+            Some(said) if said.contains(&series) => {
+                tracing::debug!(
+                    metric,
+                    ?series,
+                    "a second entry for a metric and series is left out, as the first is kept"
+                );
+                return;
+            }
+            Some(said) => {
+                said.insert(series.clone());
+            }
+            None => {
+                let said = HashSet::from([series.clone()]);
+                self.said.insert(metric.to_string(), said);
+            }
         }
         self.entries.push(Entry {
             metric: metric.to_string(),
@@ -127,9 +139,16 @@ impl Entries {
     /// a metric is read from, says of them. Not for a reading of one item among
     /// others, as an entry with no series speaks for every series.
     pub fn fill<Metric: AsRef<str>>(&mut self, metrics: &[Metric]) {
+        self.fill_under(&[], metrics);
+    }
+
+    /// As [`Self::fill`], for a reading of one item among others: says each of
+    /// these metrics has nothing under `series`, the item's own, unless the metric
+    /// has an entry already, so it speaks for none of the other items' series.
+    pub fn fill_under<Metric: AsRef<str>>(&mut self, series: &[&str], metrics: &[Metric]) {
         for metric in metrics {
-            if !self.metrics.contains(metric.as_ref()) {
-                self.nothing(metric.as_ref(), &[]);
+            if !self.said.contains_key(metric.as_ref()) {
+                self.nothing(metric.as_ref(), series);
             }
         }
     }
@@ -431,6 +450,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_metric_without_an_entry_is_filled_in_with_nothing_under_a_series() {
+        let mut entries = Entries::at(time());
+        entries.read("a.count", &["main", "x"], &json!(3));
+        entries.error("a.failed", &["other"], "no");
+        entries.fill_under(
+            &["main"],
+            &["a.count", "a.failed", "a.missing", "a.missing"],
+        );
+        // A series with an empty name isn't one, here as anywhere.
+        entries.fill_under(&[""], &["a.unnamed"]);
+        assert_eq!(
+            said(&entries.done()),
+            [
+                ("a.count[main, x]".to_string(), json!(3)),
+                ("a.failed[other]".to_string(), json!({ "error": "no" })),
+                ("a.missing[main]".to_string(), Value::Null),
+            ]
+        );
+    }
     /// An empty name would be read as no series at all, which speaks for every one.
     #[test]
     fn a_series_with_an_empty_name_has_no_entry() {
