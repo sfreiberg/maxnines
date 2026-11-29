@@ -373,6 +373,10 @@ struct HostTemplate {
     /// in a sample.
     unsent_found: Option<Map<String, Value>>,
     unsent_errors: Option<BTreeMap<String, String>>,
+    /// What discovery found, as last read and still to be handed over on its own.
+    /// Kept apart from `unsent_found`, the copy a sample of collectors' output
+    /// takes, which goes when that does, so taking either leaves the other.
+    found_to_say: Option<Map<String, Value>>,
 }
 
 impl HostTemplate {
@@ -474,6 +478,7 @@ impl HostTemplates {
                             said_errors: None,
                             unsent_found: None,
                             unsent_errors: None,
+                            found_to_say: None,
                             counters: one
                                 .counters
                                 .iter()
@@ -517,6 +522,22 @@ impl HostTemplates {
             }
         }
         read
+    }
+
+    /// What discovery has found since this was last asked, for each template it
+    /// found anything new for, and none twice. It reads nothing itself: what's
+    /// due is read when entries or a sample are asked for. It isn't entries, as
+    /// the server keeps it with the host to work out what's read next, so it's
+    /// handed over on its own, and a sample's copy is left for [`Self::collect`].
+    pub fn found(&mut self) -> Vec<Discovered> {
+        let found = self.templates.iter_mut().filter_map(|(key, running)| {
+            Some(Discovered {
+                template: key.clone(),
+                database: None,
+                values: running.found_to_say.take()?,
+            })
+        });
+        found.collect()
     }
 
     /// Reads what's due, at `time`, and gives each counters block's read since
@@ -592,6 +613,7 @@ impl HostTemplates {
                 && (discovered || found != running.said)
             {
                 running.unsent_found = Some(values.clone());
+                running.found_to_say = Some(values.clone());
                 running.said = found;
             }
             for counters in &mut running.counters {

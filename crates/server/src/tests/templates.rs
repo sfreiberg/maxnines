@@ -2204,6 +2204,80 @@ const STOCK: &str = r#"template "stock" {
 }"#;
 
 #[tokio::test]
+async fn what_discovery_finds_is_taken_from_a_message_of_its_own() {
+    use maxnines_protocol::templates::work::{Discovered, MAX_WORK};
+
+    let server = start().await;
+    let host = identity();
+    let mut client = server.connect_approved(&host, "db-1").await;
+    TestServer::next_config(&mut client).await;
+    let facts = AgentMessage::Facts {
+        facts: json!({ "agent": { "databases": { "a": "postgres", "b": "postgres" } } }),
+    };
+    send(&mut client, &facts).await;
+    server.wait_for_facts(&host.id(), 1).await;
+    let database = &server.state.database;
+    let template = crate::templates::load(STOCK, &json!({}), &database.catalog()).unwrap();
+    database
+        .create_template(&template, crate::times::now())
+        .await
+        .unwrap();
+    let (_, config) = TestServer::next_config(&mut client).await;
+    let queries = |config: &AgentConfig, database: &str| -> Vec<String> {
+        config
+            .templates
+            .iter()
+            .find(|work| work.database.as_deref() == Some(database))
+            .unwrap()
+            .queries
+            .iter()
+            .map(|query| query.key.clone())
+            .collect()
+    };
+    assert_eq!(queries(&config, "a"), ["orders"]);
+
+    let found = |role: &str, database: &str| Discovered {
+        template: "stock".to_string(),
+        database: Some(database.to_string()),
+        values: json!({ "role": role }).as_object().unwrap().clone(),
+    };
+    let time = crate::times::now() - TimeDelta::seconds(10);
+    let said = AgentMessage::Discovered {
+        time,
+        found: vec![found("replica", "a"), found("primary", "b")],
+    };
+    send(&mut client, &said).await;
+
+    // What's sent changes with it, as it does when a sample says it.
+    let (_, config) = TestServer::next_config(&mut client).await;
+    assert_eq!(queries(&config, "a"), ["replicas", "orders"]);
+    assert_eq!(queries(&config, "b"), ["orders"]);
+    assert_eq!(database.discoveries(&host.id()).await.unwrap().len(), 2);
+
+    // One sent at a time that can't be kept is let go, and so is more than an
+    // agent is ever sent to read: both say the replica is a primary now.
+    let impossible = AgentMessage::Discovered {
+        time: store::latest_sample() + TimeDelta::milliseconds(1),
+        found: vec![found("primary", "a")],
+    };
+    send(&mut client, &impossible).await;
+    let too_much = AgentMessage::Discovered {
+        time: time + TimeDelta::seconds(1),
+        found: vec![found("primary", "a"); MAX_WORK + 1],
+    };
+    send(&mut client, &too_much).await;
+    // The next is taken as ever, and the replica is still one.
+    let newer = AgentMessage::Discovered {
+        time: time + TimeDelta::seconds(2),
+        found: vec![found("replica", "b")],
+    };
+    send(&mut client, &newer).await;
+    let (_, config) = TestServer::next_config(&mut client).await;
+    assert_eq!(queries(&config, "a"), ["replicas", "orders"]);
+    assert_eq!(queries(&config, "b"), ["replicas", "orders"]);
+}
+
+#[tokio::test]
 async fn what_discovery_finds_is_kept_and_picks_queries_and_alerts() {
     let server = start_with_metrics().await;
     let host = identity();

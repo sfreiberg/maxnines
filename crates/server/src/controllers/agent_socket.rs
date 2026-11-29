@@ -353,7 +353,7 @@ enum Job {
     },
     /// When the host started, as a sample said.
     Boot(Timestamp),
-    /// What templates' discovery found, as a sample taken at this time said.
+    /// What templates' discovery found, as the agent said at this time.
     Discovered(Vec<Discovered>, Timestamp),
     /// What's going wrong reading templates, as a sample taken at this time said.
     Errors(Vec<TemplateErrors>, Timestamp),
@@ -784,6 +784,17 @@ fn receive(
             };
             return queue_sample(command, agent, state);
         }
+        Ok(AgentMessage::Discovered { time, .. }) if !can_store(time) => {
+            warn!(
+                id = agent.id,
+                "skipping what discovery found, sent at an impossible time"
+            );
+            return None;
+        }
+        Ok(AgentMessage::Discovered { time, found }) => {
+            pass_on_discovered(found, time, agent, jobs);
+            return None;
+        }
         Ok(AgentMessage::Facts { .. }) if text.len() > MAX_FACTS_LEN => {
             warn!(id = agent.id, size = text.len(), "skipping oversized facts");
             return None;
@@ -947,9 +958,8 @@ fn note_boot(
     }
 }
 
-/// Takes what templates' discovery found out of a sample, as it's kept with the
-/// host rather than as metrics, and passes it on. It's sent again with the next
-/// discovery, so one there's no room for is let go.
+/// Takes what templates' discovery found out of a sample of collectors' output,
+/// which has it among the metrics, and passes it on.
 fn note_discovered(
     sample: &mut maxnines_protocol::Sample,
     agent: &Agent,
@@ -965,6 +975,18 @@ fn note_discovered(
             return;
         }
     };
+    pass_on_discovered(found, sample.time, agent, jobs);
+}
+
+/// Passes on what templates' discovery found, as said at `time`, to be kept with
+/// the host. It's sent again with the next discovery, so one there's no room for
+/// is let go.
+fn pass_on_discovered(
+    found: Vec<Discovered>,
+    time: Timestamp,
+    agent: &Agent,
+    jobs: &mpsc::Sender<Job>,
+) {
     if found.len() > MAX_WORK {
         warn!(
             id = agent.id,
@@ -972,7 +994,7 @@ fn note_discovered(
         );
         return;
     }
-    if jobs.try_send(Job::Discovered(found, sample.time)).is_err() {
+    if jobs.try_send(Job::Discovered(found, time)).is_err() {
         warn!(
             id = agent.id,
             "too much waiting on the database, skipping what discovery found"

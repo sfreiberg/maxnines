@@ -547,11 +547,35 @@ fn waiting(templates: &mut HostTemplates) -> &mut CountersAt {
         said_errors: Some(BTreeMap::new()),
         unsent_found: None,
         unsent_errors: None,
+        found_to_say: None,
         counters: vec![CountersAt::new(&work, later)],
     };
     templates.templates.insert("iis".to_string(), running);
     let running = templates.templates.get_mut("iis").unwrap();
     &mut running.counters[0]
+}
+
+#[test]
+fn what_discovery_found_is_handed_over_once_and_apart_from_a_sample() {
+    let mut templates = HostTemplates::default();
+    waiting(&mut templates);
+    assert!(templates.found().is_empty());
+
+    let values = json!({ "version": "10.0" }).as_object().unwrap().clone();
+    let running = templates.templates.get_mut("iis").unwrap();
+    running.unsent_found = Some(values.clone());
+    running.found_to_say = Some(values.clone());
+    let found = vec![Discovered {
+        template: "iis".to_string(),
+        database: None,
+        values,
+    }];
+    assert_eq!(templates.found(), found);
+    assert!(templates.found().is_empty());
+    // A sample's own copy is still there.
+    let every = Duration::from_secs(10);
+    assert_eq!(templates.collect(every).discovered, found);
+    assert!(templates.collect(every).discovered.is_empty());
 }
 
 #[test]
@@ -603,6 +627,7 @@ fn elsewhere_nothing_is_read_for_templates_on_the_host() {
     templates.update(&[work]);
     let read = templates.collect(Duration::from_secs(10));
     assert!(read.rows.is_empty() && read.discovered.is_empty());
+    assert!(templates.found().is_empty());
     assert_eq!(templates.read(Duration::from_secs(10), time()), []);
     assert!(templates.metrics().is_empty());
 }
@@ -683,6 +708,11 @@ fn this_host_reads_counters_counter_sets_and_the_registry() {
     // Counters every sample, with no wait between them.
     let read = templates.collect(Duration::ZERO);
 
+    // What discovery found is there to hand over on its own too, once, whether
+    // or not a sample has taken its copy.
+    assert_eq!(templates.found(), read.discovered);
+    assert!(templates.found().is_empty());
+
     let found = &read.discovered[0];
     assert_eq!(found.template, "win");
     assert_eq!(found.database, None);
@@ -754,6 +784,7 @@ fn this_host_reads_counters_counter_sets_and_the_registry() {
     changed.discover[0].counter_sets.clear();
     templates.update(&[changed]);
     let after = templates.collect(Duration::ZERO);
+    assert_eq!(templates.found(), after.discovered);
     let found = &after.discovered[0];
     assert!(found.values.contains_key("build"), "{found:?}");
     assert!(!found.values.contains_key("processor"), "{found:?}");

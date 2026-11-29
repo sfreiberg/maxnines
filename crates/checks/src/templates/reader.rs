@@ -62,6 +62,9 @@ struct Read {
     /// Whether each database answered last time, by template and database.
     up: BTreeMap<(String, String), bool>,
     discovered: Vec<Discovered>,
+    /// What discovery found, until it's handed over on its own. Kept apart from
+    /// `discovered`, which a sample takes, so taking either leaves the other.
+    found: Vec<Discovered>,
     /// What each database's account may do beyond reading, by the database's name,
     /// once it's been read.
     accounts: BTreeMap<String, Privileges>,
@@ -92,6 +95,16 @@ enum Part {
 }
 
 impl Read {
+    /// Says what discovery found for a template and database now, in place of
+    /// anything found for them that hasn't been taken yet. `discovered` is the
+    /// copy a sample of collectors' output takes, and goes when that does.
+    fn say_found(&mut self, found: Discovered) {
+        for said in [&mut self.discovered, &mut self.found] {
+            said.retain(|one| (&one.template, &one.database) != (&found.template, &found.database));
+            said.push(found.clone());
+        }
+    }
+
     /// Says what's going wrong reading a template for a database now, in place of
     /// anything said of it that hasn't been taken yet.
     fn say_errors(&mut self, template: &str, database: &str, errors: BTreeMap<String, String>) {
@@ -281,6 +294,10 @@ impl Reader {
                     .is_some_and(|work| part.is_of(work))
             });
             read.account_runs.retain(|database, _| reads(database));
+            read.found.retain(|found| {
+                let database = found.database.clone().unwrap_or_default();
+                wanted.contains_key(&(found.template.clone(), database))
+            });
             read.seen.retain(|key, _| wanted.contains_key(key));
         }
         self.work = wanted
@@ -354,6 +371,15 @@ impl Reader {
         metrics.sort_unstable();
         metrics.dedup();
         metrics
+    }
+
+    /// What discovery has found since this was last asked, for each template and
+    /// database it found anything new for, and none twice. It isn't entries, as
+    /// the server keeps it with the host to work out what's read next, so it's
+    /// handed over on its own. A sample's own copy is left for
+    /// [`Results::take`], which leaves this.
+    pub fn found(&self) -> Vec<Discovered> {
+        std::mem::take(&mut self.results.lock().found)
     }
 
     /// What's been read since this was last asked, as entries, each with the time
@@ -829,9 +855,7 @@ async fn run(
                 said_errors = Some(errors.clone());
             }
             if say && let Some(found) = &found {
-                read.discovered
-                    .retain(|d| (&d.template, d.database.as_ref()) != (&key.0, Some(&key.1)));
-                read.discovered.push(Discovered {
+                read.say_found(Discovered {
                     template: key.0.clone(),
                     database: Some(database.clone()),
                     values: found.clone(),
@@ -1143,6 +1167,55 @@ mod tests {
         assert!(!has(&Value::Object(reader.results().take()), "backends"));
         assert_eq!(reader.read(time()), both);
         assert_eq!(reader.read(time()), []);
+    }
+
+    fn found_in(database: &str, version: u64) -> Discovered {
+        Discovered {
+            template: "pg".to_string(),
+            database: Some(database.to_string()),
+            values: json!({ "version": version }).as_object().unwrap().clone(),
+        }
+    }
+
+    #[test]
+    fn what_discovery_found_is_handed_over_once_and_apart_from_a_sample() {
+        let reader = Reader::new();
+        assert_eq!(reader.found(), []);
+
+        // Found again before anyone asked, only the newest is there to hand over.
+        reader.results.lock().say_found(found_in("main", 16));
+        reader.results.lock().say_found(found_in("other", 16));
+        reader.results.lock().say_found(found_in("main", 17));
+        assert_eq!(
+            reader.found(),
+            [found_in("other", 16), found_in("main", 17)]
+        );
+        assert_eq!(reader.found(), []);
+
+        // A sample's own copy is still there, and taking that first leaves this.
+        let sample = reader.results().take();
+        assert_eq!(
+            sample[DISCOVERED],
+            json!([
+                { "template": "pg", "database": "other", "values": { "version": 16 } },
+                { "template": "pg", "database": "main", "values": { "version": 17 } },
+            ])
+        );
+        reader.results.lock().say_found(found_in("main", 18));
+        assert!(reader.results().take().contains_key(DISCOVERED));
+        assert!(!reader.results().take().contains_key(DISCOVERED));
+        assert_eq!(reader.found(), [found_in("main", 18)]);
+    }
+
+    #[tokio::test]
+    async fn what_was_found_for_what_is_no_longer_read_is_not_handed_over() {
+        let mut reader = Reader::new();
+        reader.results.lock().say_found(found_in("main", 16));
+        reader.results.lock().say_found(found_in("gone", 16));
+        let nowhere = |_: &str| Err(anyhow!("no database by that name"));
+        let every = Duration::from_secs(1);
+        reader.update(&[work("main")], every, &Handle::current(), nowhere);
+        assert_eq!(reader.found(), [found_in("main", 16)]);
     }
 
     /// A database the reader can't be told of has no run to read at, so it's said

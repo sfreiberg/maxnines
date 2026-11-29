@@ -1484,6 +1484,14 @@ pub enum AgentMessage {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skipped_collectors: Vec<String>,
     },
+    /// What templates' discovery found, sent whenever it finds anything, for the
+    /// server to work out what's read next. It's sent again the next time
+    /// discovery runs, so the server doesn't answer it.
+    Discovered {
+        /// When it was sent, which tells what's newer of what's found on a host.
+        time: DateTime<Utc>,
+        found: Vec<templates::work::Discovered>,
+    },
     /// How an action the server asked for went.
     ActionResult(actions::ActionResult),
     /// The answer to [`ServerMessage::AskTime`]: what the agent's clock says, sent
@@ -2407,6 +2415,21 @@ mod tests {
             })),
             AgentMessage::Facts {
                 facts: json!({ "os": { "family": "linux" } }),
+            },
+            AgentMessage::Discovered {
+                time: DateTime::from_timestamp_millis(1_789_000_000_123).unwrap(),
+                found: vec![
+                    templates::work::Discovered {
+                        template: "postgres".to_string(),
+                        database: Some("main".to_string()),
+                        values: json!({ "version": 170004 }).as_object().unwrap().clone(),
+                    },
+                    templates::work::Discovered {
+                        template: "iis".to_string(),
+                        database: None,
+                        values: serde_json::Map::new(),
+                    },
+                ],
             },
             AgentMessage::ConfigResult {
                 version: "abc".to_string(),
