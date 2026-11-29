@@ -450,4 +450,160 @@ fn a_metric_that_is_read_as_it_is_stored_is_left_to_the_store() {
 
     assert_eq!(chart_from(&reader, "a", &cpu()), chart(&store, "a", &cpu()));
     assert_eq!(only_series(&chart_from(&reader, "a", &cpu())), [(0, 12.5, 12.5, 12.5)]);
+    let long_after = crate::store::latest_sample();
+    assert_eq!(
+        reader.newest(&cpu(), ms(0), long_after).unwrap(),
+        newest(&store, &cpu())
+    );
+    assert_eq!(
+        reader.trends(&cpu(), ms(0), ms(HOUR_MS)).unwrap(),
+        trends(&store, &cpu(), 0, HOUR_MS)
+    );
+}
+
+/// What's newest of a metric, as of long after anything a test stores.
+fn newest_from(reader: &WorkedOutReader, metric: &Metric) -> Vec<NewestReading> {
+    let long_after = crate::store::latest_sample();
+    reader.newest(metric, ms(0), long_after).unwrap()
+}
+
+/// Whether a database has more than three connected.
+fn busy() -> Metric {
+    worked_out(PG, "pg.busy", &["instance", "database"])
+}
+
+#[test]
+fn the_newest_value_is_worked_out_from_each_series_latest_readings() {
+    let mut store = in_memory();
+    say(&mut store, "a", cache(1000, "shop", "1000", "500", "3"));
+    say(&mut store, "a", cache(1000, "blog", "1000", "500", "4"));
+    say(&mut store, "a", cache(16000, "shop", "1120", "530", "3"));
+    say(&mut store, "a", cache(16000, "blog", "1010", "510", "4"));
+    say(&mut store, "b", cache(1000, "shop", "1000", "500", "5"));
+    let reader = working_out(&store, Value::Null);
+
+    // A running total's change comes from the reading kept with its latest, and
+    // a host that's only been read once has none yet.
+    assert_eq!(
+        values(&newest_from(&reader, &cache_hit())),
+        [
+            ("a", "main, blog", 16000, 50.0),
+            ("a", "main, shop", 16000, 80.0),
+        ]
+    );
+    // What needs no reading before it has a value from the first.
+    assert_eq!(
+        values(&newest_from(&reader, &busy())),
+        [
+            ("a", "main, blog", 16000, 1.0),
+            ("a", "main, shop", 16000, 0.0),
+            ("b", "main, shop", 1000, 1.0),
+        ]
+    );
+    // A latest reading dated after the time asked about is left out, as it is
+    // for a metric that's stored.
+    let earlier = reader.newest(&busy(), ms(0), ms(1000)).unwrap();
+    assert_eq!(values(&earlier), [("b", "main, shop", 1000, 1.0)]);
+    let unknown = worked_out(PG, "pg.unknown", &["instance", "database"]);
+    assert_eq!(newest_from(&reader, &unknown), []);
+}
+
+#[test]
+fn a_worked_out_series_its_inputs_newest_run_left_out_is_gone() {
+    let mut store = in_memory();
+    let connected = |time_ms: i64, instance: &str, database: &str, reading: Reading| {
+        entry("pg.backends", &[instance, database], time_ms, reading)
+    };
+    let first = vec![
+        connected(1000, "main", "shop", number("5")),
+        connected(1000, "main", "blog", number("2")),
+    ];
+    say(&mut store, "a", first);
+    // A database template is read a database at a time, each on its own schedule.
+    say(&mut store, "a", vec![connected(2000, "spare", "shop", number("9"))]);
+    say(&mut store, "a", vec![connected(16000, "main", "shop", number("1"))]);
+    let reader = working_out(&store, Value::Null);
+
+    let metric = per_item(busy());
+    assert_eq!(
+        values(&newest_from(&reader, &metric)),
+        [("a", "main, shop", 16000, 0.0), ("a", "spare, shop", 2000, 1.0)]
+    );
+    // Read all together, the newest run is the only one there is.
+    assert_eq!(
+        values(&newest_from(&reader, &busy())),
+        [("a", "main, shop", 16000, 0.0)]
+    );
+
+    // A run with nothing to say is the newest, and there's nothing to work out.
+    say(&mut store, "a", vec![connected(31000, "main", "shop", Reading::Nothing)]);
+    assert_eq!(
+        values(&newest_from(&reader, &metric)),
+        [("a", "spare, shop", 2000, 1.0)]
+    );
+}
+
+#[test]
+fn the_newest_counters_value_is_worked_out_with_the_hosts_facts() {
+    let mut store = in_memory();
+    let pool = |time_ms: i64, state: &str, cpu: &str| {
+        vec![
+            entry("iis.pool_running", &["web"], time_ms, number(state)),
+            entry("iis.pool_cpu", &["web"], time_ms, number(cpu)),
+        ]
+    };
+    say(&mut store, "a", pool(1000, "3", "50"));
+    say(&mut store, "a", pool(16000, "5", "200"));
+    let reader = working_out(&store, json!({ "cpu": { "logical_cores": 4 } }));
+
+    let running = yes_or_no(worked_out(IIS, "iis.pool_running", &["pool"]));
+    assert_eq!(values(&newest_from(&reader, &running)), [("a", "web", 16000, 0.0)]);
+    let cpu = worked_out(IIS, "iis.pool_cpu", &["pool"]);
+    assert_eq!(values(&newest_from(&reader, &cpu)), [("a", "web", 16000, 50.0)]);
+}
+
+#[test]
+fn trends_fit_a_line_through_what_is_worked_out() {
+    let mut store = in_memory();
+    // One member catching up by a second each second, and one read only once.
+    say(&mut store, "a", member(1000, "db2", "1", "940", "1000"));
+    say(&mut store, "a", member(16000, "db2", "1", "970", "1015"));
+    say(&mut store, "a", member(31000, "db2", "1", "1000", "1030"));
+    say(&mut store, "a", member(31000, "db3", "1", "1000", "1030"));
+    // After the time asked about.
+    say(&mut store, "a", member(46000, "db2", "1", "1000", "1090"));
+    let reader = working_out(&store, Value::Null);
+
+    let lag = worked_out(MONGO, "mongo.lag", &["instance", "member"]);
+    let trends = reader.trends(&lag, ms(0), ms(31000)).unwrap();
+    assert_eq!(trends.len(), 1, "{trends:?}");
+    let trend = &trends[0];
+    assert_eq!(
+        (trend.host_id.as_str(), trend.series.as_str()),
+        ("a", "main, db2")
+    );
+    assert_eq!((trend.time, trend.value), (ms(31000), 30.0));
+    assert_eq!((trend.first_time, trend.samples), (ms(1000), 3));
+    assert!((trend.slope_per_sec + 1.0).abs() < 1e-9, "{trend:?}");
+}
+
+#[test]
+fn a_trend_needs_two_worked_out_values_at_different_times() {
+    let mut store = in_memory();
+    // Three readings of totals are two rates, and two are only one.
+    say(&mut store, "a", cache(1000, "shop", "1000", "500", "3"));
+    say(&mut store, "a", cache(16000, "shop", "1120", "530", "3"));
+    say(&mut store, "a", cache(31000, "shop", "1210", "590", "3"));
+    say(&mut store, "b", cache(1000, "shop", "1000", "500", "3"));
+    say(&mut store, "b", cache(16000, "shop", "1120", "530", "3"));
+    let reader = working_out(&store, Value::Null);
+
+    let trends = reader.trends(&cache_hit(), ms(0), ms(HOUR_MS)).unwrap();
+    assert_eq!(trends.len(), 1, "{trends:?}");
+    let trend = &trends[0];
+    assert_eq!(trend.host_id, "a");
+    assert_eq!((trend.time, trend.value), (ms(31000), 60.0));
+    assert_eq!((trend.first_time, trend.samples), (ms(16000), 2));
+    // From 80 to 60 in 15 seconds.
+    assert!((trend.slope_per_sec + 20.0 / 15.0).abs() < 1e-9, "{trend:?}");
 }

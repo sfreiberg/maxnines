@@ -191,6 +191,45 @@ pub trait MetricsReader: Send + Sync {
     fn points(&self, _query: &PointsQuery) -> Result<Vec<StoredPoint>> {
         Ok(Vec::new())
     }
+
+    /// What each series of these metrics was last read as, across every host, as
+    /// it was stored, with the number read before it, from the table of latest
+    /// readings. It's what the newest value of a metric that's worked out when
+    /// it's read is worked out from, so the metrics are asked for by name alone.
+    /// A series is left out when its metric's newest run didn't have it, as
+    /// [`Self::newest`] leaves it out, and one whose run had nothing to say, or
+    /// that holds text, has no value. In order of host, series and then metric. A
+    /// store that keeps no entries has none.
+    fn latest_points(&self, _query: &LatestQuery) -> Result<Vec<LatestPoint>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Which series' latest readings to hand over as they are.
+#[derive(Debug, Clone, Copy)]
+pub struct LatestQuery<'a> {
+    /// The metrics' whole names.
+    pub metrics: &'a [&'a str],
+    /// Whether the metrics are read an item at a time, the item being the first
+    /// part of a series, so that a run covers only the series under one item.
+    pub per_item: bool,
+    /// Readings dated after this are left out.
+    pub until: Timestamp,
+}
+
+/// The latest reading of one series, as it was stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LatestPoint {
+    pub host_id: String,
+    pub metric: String,
+    /// The series' name, as [`crate::metrics::series_name`] writes it.
+    pub series: String,
+    /// When it was read.
+    pub time: Timestamp,
+    /// A running total is the total, and a yes or no is 1 or 0.
+    pub value: Option<f64>,
+    /// The last number read before `time`, and when.
+    pub previous: Option<(Timestamp, f64)>,
 }
 
 /// Which stored readings to hand over as they are.

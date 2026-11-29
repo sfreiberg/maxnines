@@ -9,7 +9,10 @@ use duckdb::{Connection, params};
 
 use super::super::entries::{Kind, is_clock};
 use super::super::rollups::{RATE_LEAD, Tier};
-use super::super::{CollectorStats, Current, CurrentValue, PointsQuery, StoredMetric, StoredPoint};
+use super::super::{
+    CollectorStats, Current, CurrentValue, LatestPoint, LatestQuery, PointsQuery, StoredMetric,
+    StoredPoint,
+};
 use super::{LARGEST_VALUE, bucket_of, interval_literal, timestamp, timestamp_literal};
 use crate::calculations::{Calculation, CalculationQuery};
 use crate::metrics::{LastSample, Metric, NewestReading, StoredKind};
@@ -421,6 +424,52 @@ fn of_hosts(hosts: Option<&[&str]>) -> String {
         false => hosts.join(", "),
     };
     format!("AND host_number IN (SELECT number FROM hosts WHERE host_id IN ({listed}))")
+}
+
+/// What each series of metrics was last read as, across every host, as it was
+/// stored, with a yes or no as 1 or 0, and the number read before it, in order of
+/// host, series and then metric. A series is left out when its metric's newest run
+/// didn't have it, a run being a host's every series of the metric or, when the
+/// metrics are read an item at a time, the ones under one first value.
+pub(super) fn latest_points(
+    connection: &Connection,
+    query: &LatestQuery,
+) -> Result<Vec<LatestPoint>> {
+    let Some(metrics) = numbers_of(connection, query.metrics)? else {
+        return Ok(Vec::new());
+    };
+    let item = match query.per_item {
+        true => ", c.item",
+        false => "",
+    };
+    let sql = format!(
+        "WITH chosen AS ({chosen})
+         SELECT h.host_id, m.name, c.series, l.time,
+                coalesce(l.number, CASE WHEN l.flag THEN 1.0 WHEN NOT l.flag THEN 0.0 END),
+                l.previous_time, l.previous_number
+         FROM chosen c
+         JOIN entry_latest l ON l.series_id = c.id
+         JOIN entry_metrics m ON m.id = c.metric_id
+         JOIN hosts h ON h.number = c.host_number
+         WHERE l.time <= $1::TIMESTAMP
+         QUALIFY l.time = max(l.time) OVER (PARTITION BY c.metric_id, c.host_number {item})
+         ORDER BY h.host_id, c.series, m.name",
+        chosen = chosen(&format!("metric_id IN ({metrics})"), "", ""),
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map([timestamp(query.until)], |row| {
+        let previous: Option<Timestamp> = row.get(5)?;
+        let before: Option<f64> = row.get(6)?;
+        Ok(LatestPoint {
+            host_id: row.get(0)?,
+            metric: row.get(1)?,
+            series: row.get(2)?,
+            time: row.get(3)?,
+            value: row.get(4)?,
+            previous: previous.zip(before),
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Each reading of metrics between two times, as it was stored, with a yes or no

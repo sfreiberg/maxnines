@@ -11,7 +11,9 @@ use serde::Deserialize;
 
 use super::super::entries::Kind;
 use super::super::rollups::{RATE_LEAD, Tier};
-use super::super::{Current, CurrentValue, PointsQuery, StoredMetric, StoredPoint};
+use super::super::{
+    Current, CurrentValue, LatestPoint, LatestQuery, PointsQuery, StoredMetric, StoredPoint,
+};
 use super::{LARGEST_VALUE, MAX_QUERY_BYTES, moment, quoted, time_between, wait};
 use crate::metrics::{Metric, NewestReading, StoredKind};
 use crate::times::Timestamp;
@@ -320,6 +322,62 @@ fn of_hosts(hosts: Option<&[&str]>) -> String {
         Some([]) => "0".to_string(),
         Some(hosts) => format!("host_id IN ({})", listed(hosts)),
     }
+}
+
+#[derive(Row, Deserialize)]
+struct LatestRow {
+    host_id: String,
+    metric: String,
+    series: String,
+    #[serde(with = "millis")]
+    time: Timestamp,
+    value: Option<f64>,
+    #[serde(with = "millis::option")]
+    previous_time: Option<Timestamp>,
+    previous_number: Option<f64>,
+}
+
+/// What each series of metrics was last read as, across every host, as it was
+/// stored, with a yes or no as 1 or 0, and the number read before it, in order of
+/// host, series and then metric. A series is left out when its metric's newest run
+/// didn't have it, a run being a host's every series of the metric or, when the
+/// metrics are read an item at a time, the ones under one first value.
+pub(super) fn latest_points(client: &Client, query: &LatestQuery) -> Result<Vec<LatestPoint>> {
+    if query.metrics.is_empty() {
+        return Ok(Vec::new());
+    }
+    // A series with no values is told from one whose first is empty.
+    let item = match query.per_item {
+        true => ", series[1], empty(series)",
+        false => "",
+    };
+    let sql = format!(
+        "SELECT host_id, metric, {NAME} AS series, time, value, previous_time, previous_number
+         FROM (
+             SELECT host_id, metric, series AS parts, time,
+                    coalesce(number, toFloat64(flag)) AS value,
+                    previous_time, previous_number,
+                    max(time) OVER (PARTITION BY metric, host_id {item}) AS run
+             FROM entry_latest FINAL
+             WHERE metric IN ({metrics}) AND time <= {until}
+         )
+         WHERE time = run
+         ORDER BY host_id, series, metric",
+        metrics = listed(query.metrics),
+        until = moment(query.until),
+    );
+    let rows: Vec<LatestRow> = wait(client.query_raw(&sql).fetch_all())?;
+    Ok(rows
+        .into_iter()
+        .map(|row| LatestPoint {
+            host_id: row.host_id,
+            metric: row.metric,
+            series: row.series,
+            time: row.time,
+            value: row.value,
+            previous: row.previous_time.zip(row.previous_number),
+        })
+        .collect())
 }
 
 /// Each reading of metrics between two times, as it was stored, with a yes or no

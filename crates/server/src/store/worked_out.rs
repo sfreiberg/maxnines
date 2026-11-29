@@ -21,13 +21,16 @@ use chrono::TimeDelta;
 use serde_json::Value;
 
 use super::rollups::RATE_LEAD;
-use super::{Current, MetricsReader, PointsQuery, StoreStats, StoredMetric, StoredPoint};
+use super::{
+    Current, LatestPoint, LatestQuery, MetricsReader, PointsQuery, StoreStats, StoredMetric,
+    StoredPoint,
+};
 use crate::calculations::CalculationQuery;
 use crate::metrics::{
-    LastSample, Metric, NewestReading, Point, Series, SeriesQuery, SeriesResult, StoredKind, Trend,
-    WorkedOut,
+    Input, LastSample, Metric, NewestReading, Point, Series, SeriesQuery, SeriesResult, StoredKind,
+    Trend, WorkedOut,
 };
-use crate::templates::values::{ReadValue, facts_of};
+use crate::templates::values::{Before, ReadValue, facts_of};
 use crate::times::Timestamp;
 
 /// Anything further from zero isn't a usable number, as the stores have it for
@@ -56,6 +59,9 @@ struct Worked<'a> {
     described: &'a WorkedOut,
     /// Whether what it works out to is a yes or no, which is never averaged.
     flag: bool,
+    /// Whether its inputs are read an item at a time, as it would be were it
+    /// stored.
+    per_item: bool,
 }
 
 /// What each input was read as at each time one series' inputs were read, the
@@ -122,6 +128,7 @@ impl<'a> Worked<'a> {
             value: ReadValue::of(described),
             described,
             flag: stored.kind == StoredKind::Flag,
+            per_item: stored.per_item,
         })
     }
 
@@ -233,6 +240,102 @@ impl WorkedOutReader {
         }
         Ok(Some(cells))
     }
+
+    /// The newest value of each series of a metric, across every host, from what
+    /// its inputs were last read as: the ones read at the series' newest time,
+    /// which are all of them when they're read together. The reading before is
+    /// the one the store kept with each latest reading, at the latest time any of
+    /// them has one for, so a total whose own was read at another time has no
+    /// change. Nothing at all if no input has a latest reading.
+    fn newest_of(&self, worked: &Worked, until: Timestamp) -> Result<Option<Vec<NewestReading>>> {
+        let latest = self.stored.latest_points(&LatestQuery {
+            metrics: &worked.stored_as(),
+            per_item: worked.per_item,
+            until,
+        })?;
+        if latest.is_empty() {
+            return Ok(None);
+        }
+        let Some(value) = &worked.value else {
+            return Ok(Some(Vec::new()));
+        };
+        let mut gathered: BTreeMap<SeriesKey, Vec<LatestPoint>> = BTreeMap::new();
+        for point in latest {
+            let series = (point.host_id.clone(), point.series.clone());
+            gathered.entry(series).or_default().push(point);
+        }
+        let facts = self.facts_for(value, &gathered)?;
+        let inputs = &worked.described.inputs;
+        let mut newest = Vec::new();
+        for ((host_id, series), points) in gathered {
+            let Some(time) = points.iter().map(|point| point.time).max() else {
+                continue;
+            };
+            let read_then = |input: &Input| {
+                let mut then = points.iter().filter(|point| point.time == time);
+                then.find(|point| point.metric == input.metric)
+            };
+            let earlier = inputs
+                .iter()
+                .filter_map(|input| Some(read_then(input)?.previous?.0))
+                .max();
+            let now: Vec<Option<f64>> =
+                inputs.iter().map(|input| read_then(input)?.value).collect();
+            let read_before: Vec<Option<f64>> = inputs
+                .iter()
+                .map(|input| {
+                    let (read_at, number) = read_then(input)?.previous?;
+                    (Some(read_at) == earlier).then_some(number)
+                })
+                .collect();
+            let before = earlier.map(|earlier| Before {
+                secs: (time - earlier).as_seconds_f64(),
+                read: &read_before,
+            });
+            let facts = facts.get(&host_id).unwrap_or(&CelValue::Null);
+            let worked_out = value.at(&now, before, facts);
+            if let Some(value) = worked_out.filter(|value| value.abs() <= LARGEST_VALUE) {
+                newest.push(NewestReading {
+                    host_id,
+                    series,
+                    time,
+                    value,
+                });
+            }
+        }
+        Ok(Some(newest))
+    }
+}
+
+/// Which way a series has been heading, from its values in order of time: its
+/// newest, and the slope of the straight line that fits them best, a second.
+/// Nothing unless it has values at two different times. Times are counted in
+/// seconds from `since`, as seconds since 1970 are big enough to cost the fit its
+/// precision.
+fn trend(host_id: String, series: String, cells: &[Cell], since: Timestamp) -> Option<Trend> {
+    let (first, last) = (cells.first()?, cells.last()?);
+    if last.time <= first.time {
+        return None;
+    }
+    let count = cells.len() as f64;
+    let at = |cell: &Cell| (cell.time - since).as_seconds_f64();
+    let mean_at = cells.iter().map(at).sum::<f64>() / count;
+    let mean_value = cells.iter().map(|cell| cell.summed).sum::<f64>() / count;
+    let together: f64 = cells
+        .iter()
+        .map(|cell| (at(cell) - mean_at) * (cell.summed - mean_value))
+        .sum();
+    let spread: f64 = cells.iter().map(|cell| (at(cell) - mean_at).powi(2)).sum();
+    let slope = together / spread;
+    slope.is_finite().then_some(Trend {
+        host_id,
+        series,
+        time: last.time,
+        value: last.summed,
+        first_time: first.time,
+        samples: cells.len() as u64,
+        slope_per_sec: slope,
+    })
 }
 
 /// The start of the span of `step` that `time` falls in, counted from 1970 as the
@@ -347,11 +450,32 @@ impl MetricsReader for WorkedOutReader {
         since: Timestamp,
         until: Timestamp,
     ) -> Result<Vec<NewestReading>> {
-        self.stored.newest(metric, since, until)
+        let Some(worked) = Worked::of(metric) else {
+            return self.stored.newest(metric, since, until);
+        };
+        match self.newest_of(&worked, until)? {
+            Some(newest) => Ok(newest),
+            // What the server worked out as collectors' output arrived is stored
+            // under the metric's own name, and read as any metric is.
+            None => self.stored.newest(metric, since, until),
+        }
     }
 
     fn trends(&self, metric: &Metric, since: Timestamp, until: Timestamp) -> Result<Vec<Trend>> {
-        self.stored.trends(metric, since, until)
+        let Some(worked) = Worked::of(metric) else {
+            return self.stored.trends(metric, since, until);
+        };
+        // Both ends count, and every time is a whole millisecond.
+        let span = (since, until + TimeDelta::milliseconds(1));
+        let Some(cells) = self.cells(&worked, None, span)? else {
+            // What the server worked out as collectors' output arrived is stored
+            // under the metric's own name, and read as any metric is.
+            return self.stored.trends(metric, since, until);
+        };
+        let trends = cells
+            .into_iter()
+            .filter_map(|((host_id, series), cells)| trend(host_id, series, &cells, since));
+        Ok(trends.collect())
     }
 
     fn stats(&self, hour_ago: Timestamp) -> Result<StoreStats> {
@@ -376,5 +500,9 @@ impl MetricsReader for WorkedOutReader {
 
     fn points(&self, query: &PointsQuery) -> Result<Vec<StoredPoint>> {
         self.stored.points(query)
+    }
+
+    fn latest_points(&self, query: &LatestQuery) -> Result<Vec<LatestPoint>> {
+        self.stored.latest_points(query)
     }
 }
