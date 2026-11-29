@@ -3,11 +3,8 @@
 //! usual address when it isn't told, and reports what they say as numbers. One
 //! request gives everything a page has, however many numbers that is.
 //!
-//! Running totals, such as requests served, are turned into the change since the
-//! page was last read here, as the server expects for a rate. A page that stops
-//! answering starts afresh when it's back, rather than counting the gap as one burst.
-//! Each total is also there as the page gave it, under its name with `_total`
-//! added, which is what its entry says.
+//! Running totals, such as requests served, are said as the page gave them, and the
+//! server works out how fast they change.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -17,14 +14,13 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use maxnines_checks::fetch_page;
 use maxnines_collectors::descriptions::{APACHE, NGINX, PHP_FPM};
-use maxnines_collectors::entries::{Entries, at, filled, named, percent};
+use maxnines_collectors::entries::{Entries, values};
 use maxnines_protocol::default_status_page;
 use maxnines_protocol::descriptions::Description;
-use maxnines_protocol::entries::Entry;
-use maxnines_protocol::totals::Change;
-use serde_json::{Map, Value, json};
+use maxnines_protocol::entries::{Entry, EntryValue};
+use serde_json::{Map, Value};
 
-use crate::background::{Background, FAILED_UNEXPECTEDLY, Missed, rows_of};
+use crate::background::{Background, FAILED_UNEXPECTEDLY, Missed};
 use crate::collector::Collector;
 
 /// A status page is a few lines served by the host itself, so anything slower
@@ -43,9 +39,8 @@ pub enum Software {
     PhpFpm,
 }
 
-/// What a page said. Levels are reported as they are, and running totals as the
-/// change since the last sample.
-#[derive(Debug, Default, PartialEq)]
+/// What a page said, by metric: levels, and running totals as the page gave them.
+#[derive(Debug, Default, Clone, PartialEq)]
 struct Reading {
     levels: BTreeMap<&'static str, f64>,
     totals: BTreeMap<&'static str, u64>,
@@ -100,16 +95,6 @@ impl Software {
         }
     }
 
-    /// A page's metrics that are read as they are, and what each is read from. A
-    /// running total is read as the page gave it, not as its change.
-    fn fields(self) -> &'static [(&'static str, &'static str)] {
-        match self {
-            Self::Apache => &APACHE_FIELDS,
-            Self::Nginx => &NGINX_FIELDS,
-            Self::PhpFpm => &PHP_FPM_FIELDS,
-        }
-    }
-
     /// What's said of every metric a page has.
     fn descriptions(self) -> &'static [Description] {
         match self {
@@ -119,65 +104,33 @@ impl Software {
         }
     }
 
-    /// One read of a page, or each of a list, as entries under the page's own name
-    /// only, as each is read apart from the others. It's apart from the collector
-    /// so it can be tried without one, which would ask for a page.
-    fn entries(self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
+    /// One read of a page, as entries under the page's own name only, as each is
+    /// read apart from the others: whether it's up, then each of its metrics, in
+    /// the order they're described. A running total is said as the page gave it.
+    fn entries(self, read: &PageRead, time: DateTime<Utc>) -> Vec<Entry> {
         let mut entries = Entries::at(time, self.descriptions());
-        for (name, page) in named(rows_of(output), "name") {
-            let series = [name];
-            // A page that didn't answer is a value of whether it's up, and why is
-            // the error of everything it would have said.
-            entries.read(self.up(), &series, at(page, "up"));
-            let why = filled(at(page, "error")).as_str();
-            if self == Self::Apache {
-                let usage = percent(at(page, "busy_workers"), at(page, "worker_slots"));
-                match why {
-                    Some(why) if usage.is_none() => {
-                        entries.error("apache.worker_usage", &series, why);
-                    }
-                    _ => entries.number("apache.worker_usage", &series, usage),
-                }
-            }
-            for (metric, field) in self.fields() {
-                entries.read_or(metric, &series, at(page, field), why);
-            }
+        let series = [read.label.as_str()];
+        // A page that didn't answer is a value of whether it's up, and why is the
+        // error of everything it would have said.
+        let (reading, why) = match &read.read {
+            Ok(reading) => (Some(reading), None),
+            Err(why) => (
+                None,
+                Some(why.as_str()).filter(|why| !why.trim().is_empty()),
+            ),
+        };
+        for description in self.descriptions() {
+            let metric = description.name;
+            let value = match metric {
+                _ if metric == self.up() => values::flag(Some(reading.is_some())),
+                "apache.worker_usage" => values::number(reading.and_then(Reading::worker_usage)),
+                _ => reading.and_then(|reading| reading.value(metric)),
+            };
+            entries.value_or(metric, &series, value, why);
         }
         entries.done()
     }
 }
-
-const APACHE_FIELDS: [(&str, &str); 8] = [
-    ("apache.requests", "requests_total"),
-    ("apache.traffic", "bytes_total"),
-    ("apache.busy_workers", "busy_workers"),
-    ("apache.idle_workers", "idle_workers"),
-    ("apache.worker_slots", "worker_slots"),
-    ("apache.connections", "connections"),
-    ("apache.cpu_load", "cpu_load"),
-    ("apache.uptime", "uptime_secs"),
-];
-
-const NGINX_FIELDS: [(&str, &str); 7] = [
-    ("nginx.connections", "connections"),
-    ("nginx.requests", "requests_total"),
-    ("nginx.accepted", "accepted_total"),
-    ("nginx.dropped", "dropped_total"),
-    ("nginx.reading", "reading"),
-    ("nginx.writing", "writing"),
-    ("nginx.waiting", "waiting"),
-];
-
-const PHP_FPM_FIELDS: [(&str, &str); 8] = [
-    ("php_fpm.requests", "requests_total"),
-    ("php_fpm.active_processes", "active_processes"),
-    ("php_fpm.idle_processes", "idle_processes"),
-    ("php_fpm.total_processes", "total_processes"),
-    ("php_fpm.listen_queue", "listen_queue"),
-    ("php_fpm.max_children_reached", "max_children_reached_total"),
-    ("php_fpm.slow_requests", "slow_requests_total"),
-    ("php_fpm.uptime", "uptime_secs"),
-];
 
 /// What a page is called on charts: its address without the query, which is
 /// only ever options such as `?auto` or `?json`.
@@ -217,6 +170,21 @@ impl Reading {
             self.totals.insert(name, value);
         }
     }
+
+    /// What it said of a metric.
+    fn value(&self, metric: &str) -> Option<EntryValue> {
+        match self.levels.get(metric) {
+            Some(level) => values::number(Some(*level)),
+            None => values::count(self.totals.get(metric).copied()),
+        }
+    }
+
+    /// How many of Apache's worker slots are busy, as a percentage.
+    fn worker_usage(&self) -> Option<f64> {
+        let busy = self.levels.get("apache.busy_workers")?;
+        let slots = self.levels.get("apache.worker_slots")?;
+        (*slots > 0.0).then(|| busy / slots * 100.0)
+    }
 }
 
 /// The page `mod_status` gives with `?auto`. Totals need `ExtendedStatus`, which
@@ -225,20 +193,20 @@ fn read_apache(text: &str) -> Result<Reading, &'static str> {
     let values = named_values(text);
     let busy = number(&values, "busyworkers").ok_or(NOT_APACHE)?;
     let mut reading = Reading::default();
-    reading.level("busy_workers", Some(busy));
-    reading.level("idle_workers", number(&values, "idleworkers"));
+    reading.level("apache.busy_workers", Some(busy));
+    reading.level("apache.idle_workers", number(&values, "idleworkers"));
     // One character per worker slot, whatever it's doing.
     let slots = values
         .get("scoreboard")
         .map(|board| board.chars().count() as f64);
-    reading.level("worker_slots", slots.filter(|slots| *slots > 0.0));
-    reading.level("connections", number(&values, "connstotal"));
-    reading.level("cpu_load", number(&values, "cpuload"));
+    reading.level("apache.worker_slots", slots.filter(|slots| *slots > 0.0));
+    reading.level("apache.connections", number(&values, "connstotal"));
+    reading.level("apache.cpu_load", number(&values, "cpuload"));
     let uptime = number(&values, "serveruptimeseconds").or_else(|| number(&values, "uptime"));
-    reading.level("uptime_secs", uptime);
-    reading.total("requests", total(&values, "total accesses"));
+    reading.level("apache.uptime", uptime);
+    reading.total("apache.requests", total(&values, "total accesses"));
     let bytes = total(&values, "total kbytes").map(|kilobytes| kilobytes.saturating_mul(1024));
-    reading.total("bytes", bytes);
+    reading.total("apache.traffic", bytes);
     Ok(reading)
 }
 
@@ -256,7 +224,7 @@ fn read_nginx(text: &str) -> Result<Reading, &'static str> {
     let mut counted = false;
     while let Some(line) = lines.next() {
         if let Some(active) = line.strip_prefix("Active connections:") {
-            reading.level("connections", active.trim().parse().ok());
+            reading.level("nginx.connections", active.trim().parse().ok());
         } else if line == "server accepts handled requests" {
             let counts: Vec<u64> = lines
                 .next()
@@ -265,10 +233,10 @@ fn read_nginx(text: &str) -> Result<Reading, &'static str> {
                 .filter_map(|count| count.parse().ok())
                 .collect();
             if let [accepted, handled, requests] = counts[..] {
-                reading.total("accepted", Some(accepted));
+                reading.total("nginx.accepted", Some(accepted));
                 // Accepted and never handled means nginx ran out of connections.
-                reading.total("dropped", Some(accepted.saturating_sub(handled)));
-                reading.total("requests", Some(requests));
+                reading.total("nginx.dropped", Some(accepted.saturating_sub(handled)));
+                reading.total("nginx.requests", Some(requests));
                 counted = true;
             }
         } else if line.starts_with("Reading:") {
@@ -276,16 +244,16 @@ fn read_nginx(text: &str) -> Result<Reading, &'static str> {
             for pair in words.chunks(2) {
                 let [name, value] = pair else { continue };
                 let name = match *name {
-                    "Reading:" => "reading",
-                    "Writing:" => "writing",
-                    "Waiting:" => "waiting",
+                    "Reading:" => "nginx.reading",
+                    "Writing:" => "nginx.writing",
+                    "Waiting:" => "nginx.waiting",
                     _ => continue,
                 };
                 reading.level(name, value.parse().ok());
             }
         }
     }
-    if !counted || !reading.levels.contains_key("connections") {
+    if !counted || !reading.levels.contains_key("nginx.connections") {
         return Err(NOT_NGINX);
     }
     Ok(reading)
@@ -315,14 +283,17 @@ fn read_php_fpm(text: &str) -> Result<Reading, &'static str> {
 
     let requests = count("accepted conn").ok_or(NOT_PHP_FPM)?;
     let mut reading = Reading::default();
-    reading.total("requests", Some(requests));
-    reading.total("max_children_reached", count("max children reached"));
-    reading.total("slow_requests", count("slow requests"));
-    reading.level("listen_queue", level("listen queue"));
-    reading.level("idle_processes", level("idle processes"));
-    reading.level("active_processes", level("active processes"));
-    reading.level("total_processes", level("total processes"));
-    reading.level("uptime_secs", level("start since"));
+    reading.total("php_fpm.requests", Some(requests));
+    reading.total(
+        "php_fpm.max_children_reached",
+        count("max children reached"),
+    );
+    reading.total("php_fpm.slow_requests", count("slow requests"));
+    reading.level("php_fpm.listen_queue", level("listen queue"));
+    reading.level("php_fpm.idle_processes", level("idle processes"));
+    reading.level("php_fpm.active_processes", level("active processes"));
+    reading.level("php_fpm.total_processes", level("total processes"));
+    reading.level("php_fpm.uptime", level("start since"));
     Ok(reading)
 }
 
@@ -339,43 +310,24 @@ async fn read_page(page: Arc<Page>) -> Result<Reading, String> {
     }
 }
 
-fn failed(label: &str, error: &str) -> Value {
-    json!({ "name": label, "up": 0, "error": error })
+/// One read of a page, by what it's called on charts: what it said, or why it
+/// said nothing.
+#[derive(Debug, Clone, PartialEq)]
+struct PageRead {
+    label: String,
+    read: Result<Reading, String>,
 }
 
-/// The last running totals read from one page, to turn the next into changes.
-#[derive(Default)]
-struct Totals(BTreeMap<&'static str, Change>);
-
-impl Totals {
-    /// A page's row, with each running total as its change since the page was last
-    /// read. The first read has nothing to compare with, so it has none, and so
-    /// does the first after a failure.
-    fn row(&mut self, label: &str, read: Result<Reading, String>) -> Value {
-        let reading = match read {
-            Ok(reading) => reading,
-            Err(error) => {
-                self.0.clear();
-                return failed(label, &error);
-            }
-        };
-        let mut row = json!({ "name": label, "up": 1 });
-        for (name, value) in reading.levels {
-            row[name] = json!(value);
-        }
-        for (name, total) in reading.totals {
-            if let Some(change) = self.0.entry(name).or_default().update(Some(total)) {
-                row[name] = json!(change);
-            }
-            row[format!("{name}_total")] = json!(total);
-        }
-        row
+fn failed(label: &str, error: &str) -> PageRead {
+    PageRead {
+        label: label.to_string(),
+        read: Err(error.to_string()),
     }
 }
 
 pub struct StatusPageCollector {
     software: Software,
-    background: Background,
+    background: Background<PageRead>,
 }
 
 impl StatusPageCollector {
@@ -396,7 +348,6 @@ impl StatusPageCollector {
                 url,
             });
             let label = page.label.clone();
-            let mut totals = Totals::default();
             let panicked = failed(&label, FAILED_UNEXPECTEDLY);
             background.repeat_one(
                 interval,
@@ -404,10 +355,10 @@ impl StatusPageCollector {
                 move || read_page(page.clone()),
                 move |read| {
                     let missed = |missed: Missed| missed.pick(&TIMED_OUT, &FAILED_UNEXPECTEDLY);
-                    totals.row(
-                        &label,
-                        read.unwrap_or_else(|why| Err(missed(why).to_string())),
-                    )
+                    PageRead {
+                        label: label.clone(),
+                        read: read.unwrap_or_else(|why| Err(missed(why).to_string())),
+                    }
                 },
                 panicked,
             )?;
@@ -424,10 +375,6 @@ impl Collector for StatusPageCollector {
         self.software.collector()
     }
 
-    fn collect(&mut self) -> Result<Value> {
-        Ok(self.background.rows())
-    }
-
     fn descriptions(&self) -> &'static [Description] {
         self.software.descriptions()
     }
@@ -437,13 +384,10 @@ impl Collector for StatusPageCollector {
     }
 
     fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
+        let software = self.software;
         Ok(self
             .background
-            .read(|result, time| self.entries(result, time)))
-    }
-
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        self.software.entries(output, time)
+            .read(|read, time| software.entries(read, time)))
     }
 }
 
@@ -458,6 +402,7 @@ mod tests {
     use maxnines_collectors::entries::testing::{
         every_entry_is_for_its_metrics, every_metric_has_an_entry, said, time,
     };
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::background::testing::{
@@ -473,42 +418,68 @@ mod tests {
         }
     }
 
-    /// So none is described and never read, or read under a name nothing describes:
-    /// whether a page answered, what's worked out apart from its fields, then each
-    /// field's.
+    /// What a page said, or why it said nothing.
+    fn page(label: &str, read: Result<Reading, &str>) -> PageRead {
+        PageRead {
+            label: label.to_string(),
+            read: read.map_err(str::to_string),
+        }
+    }
+
+    /// What each of these reads of one software's pages says.
+    fn entries_of(software: Software, reads: &[PageRead]) -> Vec<Entry> {
+        reads
+            .iter()
+            .flat_map(|read| software.entries(read, time()))
+            .collect()
+    }
+
+    /// Whatever a page says is read under a metric its software describes.
     #[test]
-    fn every_page_reads_what_it_describes() {
-        for software in [Software::Apache, Software::Nginx, Software::PhpFpm] {
-            let mut read = vec![software.up()];
-            if software == Software::Apache {
-                read.push("apache.worker_usage");
-            }
-            read.extend(software.fields().iter().map(|(metric, _)| *metric));
+    fn every_page_reads_only_what_it_describes() {
+        for (software, text) in [
+            (Software::Apache, APACHE),
+            (Software::Nginx, NGINX),
+            (Software::PhpFpm, PHP_FPM),
+        ] {
+            let reading = software.read(text).unwrap();
             let described: Vec<&str> = software
                 .descriptions()
                 .iter()
                 .map(|description| description.name)
                 .collect();
-            assert_eq!(read, described);
+            for metric in reading.levels.keys().chain(reading.totals.keys()) {
+                assert!(described.contains(metric), "{metric}");
+            }
         }
     }
 
     #[test]
     fn apache_entries_have_a_series_for_each_page() {
         let collector = reading_nothing(Software::Apache);
-        let output = json!([
-            { "name": "http://localhost/server-status", "up": 1,
-              "busy_workers": 3.0, "idle_workers": 72.0, "worker_slots": 15.0,
-              "connections": 4.0, "cpu_load": 0.0234, "uptime_secs": 86400.0,
-              "requests": 30, "requests_total": 12000,
-              "bytes": 1024, "bytes_total": 2097152 },
-            // Without ExtendedStatus, and read for the first time.
-            { "name": "http://web2/server-status", "up": 1, "busy_workers": 1.0 },
-            { "name": "http://web3/server-status", "up": 0, "error": "timed out" },
-            // One without a name can't be told from the others.
-            { "up": 1, "busy_workers": 2.0 },
-        ]);
-        let entries = collector.entries(&output, time());
+        let full = reading(
+            &[
+                ("apache.busy_workers", 3.0),
+                ("apache.idle_workers", 72.0),
+                ("apache.worker_slots", 15.0),
+                ("apache.connections", 4.0),
+                ("apache.cpu_load", 0.0234),
+                ("apache.uptime", 86400.0),
+            ],
+            &[("apache.requests", 12000), ("apache.traffic", 2097152)],
+        );
+        let entries = entries_of(
+            Software::Apache,
+            &[
+                page("http://localhost/server-status", Ok(full)),
+                // Without ExtendedStatus.
+                page(
+                    "http://web2/server-status",
+                    Ok(reading(&[("apache.busy_workers", 1.0)], &[])),
+                ),
+                page("http://web3/server-status", Err("timed out")),
+            ],
+        );
         let of = |name: &str| name.to_string();
         let timed_out = || json!({ "error": "timed out" });
         assert_eq!(
@@ -624,15 +595,10 @@ mod tests {
     #[test]
     fn nginx_entries_have_a_series_for_each_page() {
         let collector = reading_nothing(Software::Nginx);
-        let output = json!([
-            { "name": "a", "up": 1, "connections": 291.0, "reading": 6.0,
-              "writing": 179.0, "waiting": 106.0,
-              "requests": 30, "requests_total": 31070465,
-              "accepted": 5, "accepted_total": 16630948,
-              "dropped": 1, "dropped_total": 8 },
-            { "name": "b", "up": 0, "error": NOT_NGINX },
-        ]);
-        let entries = collector.entries(&output, time());
+        let entries = entries_of(
+            Software::Nginx,
+            &[page("a", read_nginx(NGINX)), page("b", Err(NOT_NGINX))],
+        );
         let of = |name: &str| name.to_string();
         let not_nginx = || json!({ "error": NOT_NGINX });
         assert_eq!(
@@ -662,15 +628,13 @@ mod tests {
     #[test]
     fn php_fpm_entries_have_a_series_for_each_pool() {
         let collector = reading_nothing(Software::PhpFpm);
-        let output = json!([
-            { "name": "a", "up": 1, "listen_queue": 2.0, "idle_processes": 4.0,
-              "active_processes": 1.0, "total_processes": 5.0, "uptime_secs": 3600.0,
-              "requests": 10, "requests_total": 5000,
-              "max_children_reached": 0, "max_children_reached_total": 1,
-              "slow_requests_total": 7 },
-            { "name": "b", "up": 0, "error": "timed out" },
-        ]);
-        let entries = collector.entries(&output, time());
+        let entries = entries_of(
+            Software::PhpFpm,
+            &[
+                page("a", read_php_fpm(PHP_FPM)),
+                page("b", Err("timed out")),
+            ],
+        );
         let of = |name: &str| name.to_string();
         let timed_out = || json!({ "error": "timed out" });
         assert_eq!(
@@ -703,20 +667,14 @@ mod tests {
     fn with_no_pages_or_none_read_yet_nothing_is_said() {
         for software in [Software::Apache, Software::Nginx, Software::PhpFpm] {
             let mut collector = reading_nothing(software);
-            assert_eq!(collector.collect().unwrap(), json!([]));
             assert_eq!(collector.read(time()).unwrap(), []);
-            // Nothing one page says is about the others.
-            for output in [json!([]), Value::Null] {
-                assert_eq!(collector.entries(&output, time()), []);
-            }
         }
     }
 
     #[test]
     fn each_pages_read_is_its_own_and_handed_over_once() {
-        let mut totals = Totals::default();
-        let up = totals.row("a", read_nginx(NGINX).map_err(str::to_string));
-        let down = Totals::default().row("b", Err(TIMED_OUT.to_string()));
+        let up = page("a", read_nginx(NGINX));
+        let down = page("b", Err(TIMED_OUT));
         let mut collector = StatusPageCollector {
             software: Software::Nginx,
             background: Background::holding([up, down]),
@@ -731,7 +689,7 @@ mod tests {
     /// which is handed over too if it hadn't been.
     #[test]
     fn a_read_that_panics_as_it_is_published_is_an_error_on_what_the_page_says() {
-        let known = Totals::default().row("a", read_nginx(NGINX).map_err(str::to_string));
+        let known = page("a", read_nginx(NGINX));
         let mut collector = StatusPageCollector {
             software: Software::Nginx,
             background: Background::unpublished_after(
@@ -739,9 +697,9 @@ mod tests {
                 failed("a", FAILED_UNEXPECTEDLY),
             ),
         };
-        assert_eq!(collector.collect().unwrap(), json!([known]));
-        let broke = read_after_breaking(&mut collector, |collector, time| {
-            collector.entries(&known, time)
+        assert_eq!(collector.background.newest(), [Some(known.clone())]);
+        let broke = read_after_breaking(&mut collector, |_, time| {
+            Software::Nginx.entries(&known, time)
         });
         every_metric_has_an_entry(&collector, &broke);
         assert_eq!(
@@ -750,7 +708,8 @@ mod tests {
                 maxnines_protocol::entries::EntryValue::Bool(false)
             )
         );
-        for (metric, _) in Software::Nginx.fields() {
+        for description in &Software::Nginx.descriptions()[1..] {
+            let metric = description.name;
             assert_eq!(
                 error_of(&broke, metric, &["a"]),
                 Some(FAILED_UNEXPECTEDLY),
@@ -762,12 +721,8 @@ mod tests {
     #[test]
     fn what_a_page_says_becomes_entries_of_its_running_totals() {
         let collector = reading_nothing(Software::Nginx);
-        let mut totals = Totals::default();
-        // The first read has no change, and still has its totals.
-        let first = totals.row("p", read_nginx(NGINX).map_err(str::to_string));
-        assert!(first.get("requests").is_none(), "{first}");
-        assert_eq!(first["requests_total"], 31070465);
-        let entries = collector.entries(&json!([first]), time());
+        // The first read has its totals, as the page gave them.
+        let entries = Software::Nginx.entries(&page("p", read_nginx(NGINX)), time());
         let of = |name: &str| name.to_string();
         assert_eq!(
             said(&entries),
@@ -783,8 +738,7 @@ mod tests {
             ]
         );
 
-        let down = totals.row("p", Err(TIMED_OUT.to_string()));
-        let entries = collector.entries(&json!([down]), time());
+        let entries = Software::Nginx.entries(&page("p", Err(TIMED_OUT)), time());
         assert_eq!(said(&entries)[0], (of("nginx.up[p]"), json!(false)));
         assert_eq!(
             said(&entries)[1],
@@ -794,8 +748,7 @@ mod tests {
 
         for (software, page) in [(Software::Apache, APACHE), (Software::PhpFpm, PHP_FPM)] {
             let collector = reading_nothing(software);
-            let row = Totals::default().row("p", software.read(page).map_err(str::to_string));
-            let entries = collector.entries(&json!([row]), time());
+            let entries = software.entries(&self::page("p", software.read(page)), time());
             every_metric_has_an_entry(&collector, &entries);
             // Everything these pages say is there, so every metric has a value.
             assert!(
@@ -861,14 +814,14 @@ slow requests:        7
             read_apache(APACHE).unwrap(),
             reading(
                 &[
-                    ("busy_workers", 3.0),
-                    ("idle_workers", 72.0),
-                    ("worker_slots", 15.0),
-                    ("connections", 4.0),
-                    ("cpu_load", 0.0234),
-                    ("uptime_secs", 86400.0),
+                    ("apache.busy_workers", 3.0),
+                    ("apache.idle_workers", 72.0),
+                    ("apache.worker_slots", 15.0),
+                    ("apache.connections", 4.0),
+                    ("apache.cpu_load", 0.0234),
+                    ("apache.uptime", 86400.0),
                 ],
-                &[("requests", 12000), ("bytes", 2048 * 1024)],
+                &[("apache.requests", 12000), ("apache.traffic", 2048 * 1024)],
             )
         );
     }
@@ -880,9 +833,9 @@ slow requests:        7
             read_apache(plain).unwrap(),
             reading(
                 &[
-                    ("busy_workers", 1.0),
-                    ("idle_workers", 9.0),
-                    ("worker_slots", 10.0)
+                    ("apache.busy_workers", 1.0),
+                    ("apache.idle_workers", 9.0),
+                    ("apache.worker_slots", 10.0)
                 ],
                 &[],
             )
@@ -931,15 +884,15 @@ slow requests:        7
             read_nginx(NGINX).unwrap(),
             reading(
                 &[
-                    ("connections", 291.0),
-                    ("reading", 6.0),
-                    ("writing", 179.0),
-                    ("waiting", 106.0),
+                    ("nginx.connections", 291.0),
+                    ("nginx.reading", 6.0),
+                    ("nginx.writing", 179.0),
+                    ("nginx.waiting", 106.0),
                 ],
                 &[
-                    ("accepted", 16630948),
-                    ("dropped", 8),
-                    ("requests", 31070465)
+                    ("nginx.accepted", 16630948),
+                    ("nginx.dropped", 8),
+                    ("nginx.requests", 31070465)
                 ],
             )
         );
@@ -949,16 +902,16 @@ slow requests:        7
     fn php_fpm_reads_the_same_from_text_and_json() {
         let expected = reading(
             &[
-                ("listen_queue", 2.0),
-                ("idle_processes", 4.0),
-                ("active_processes", 1.0),
-                ("total_processes", 5.0),
-                ("uptime_secs", 3600.0),
+                ("php_fpm.listen_queue", 2.0),
+                ("php_fpm.idle_processes", 4.0),
+                ("php_fpm.active_processes", 1.0),
+                ("php_fpm.total_processes", 5.0),
+                ("php_fpm.uptime", 3600.0),
             ],
             &[
-                ("requests", 5000),
-                ("max_children_reached", 1),
-                ("slow_requests", 7),
+                ("php_fpm.requests", 5000),
+                ("php_fpm.max_children_reached", 1),
+                ("php_fpm.slow_requests", 7),
             ],
         );
         assert_eq!(read_php_fpm(PHP_FPM).unwrap(), expected);
@@ -1030,70 +983,64 @@ slow requests:        7
         Served { address, showing }
     }
 
-    fn collect_until(collector: &mut StatusPageCollector, done: impl Fn(&Value) -> bool) -> Value {
+    /// What the collector's one page last said, once `done` says it's what's
+    /// waited for.
+    fn read_until(collector: &StatusPageCollector, done: impl Fn(&PageRead) -> bool) -> PageRead {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let output = collector.collect().unwrap();
-            if done(&output) {
-                return output;
+            let newest = collector.background.newest();
+            if let Some(read) = newest[0].as_ref().filter(|read| done(read)) {
+                return read.clone();
             }
-            assert!(Instant::now() < deadline, "gave up waiting: {output}");
+            assert!(Instant::now() < deadline, "gave up waiting: {newest:?}");
             thread::sleep(Duration::from_millis(20));
         }
     }
 
+    /// What a page's newest read said of a metric.
+    fn said_of(read: &PageRead, metric: &str) -> Option<EntryValue> {
+        read.read.as_ref().ok()?.value(metric)
+    }
+
     #[test]
-    fn totals_become_the_change_since_the_page_was_last_read() {
+    fn totals_are_read_as_the_page_gives_them() {
         let first = "Active connections: 1\nserver accepts handled requests\n 10 10 100\nReading: 0 Writing: 1 Waiting: 0\n";
         let second = "Active connections: 2\nserver accepts handled requests\n 15 14 130\nReading: 0 Writing: 1 Waiting: 1\n";
         let served = serve(vec![first, second]);
         let address = &served.address;
         let url = format!("http://{address}/nginx_status");
-        let mut collector =
+        let collector =
             StatusPageCollector::new(Software::Nginx, vec![url], Duration::from_millis(200))
                 .unwrap();
+        let connections = |count: f64| {
+            move |read: &PageRead| said_of(read, "nginx.connections") == values::number(Some(count))
+        };
 
-        let output = collect_until(&mut collector, |output| output[0]["connections"] == 1.0);
-        let page = &output[0];
-        assert_eq!(page["name"], format!("http://{address}/nginx_status"));
-        assert_eq!(page["up"], 1);
-        // Nothing to compare with yet.
-        assert!(page.get("requests").is_none(), "{page}");
-        assert!(page.get("totals").is_none(), "{page}");
+        let read = read_until(&collector, connections(1.0));
+        assert_eq!(read.label, format!("http://{address}/nginx_status"));
+        assert_eq!(
+            said_of(&read, "nginx.requests"),
+            values::count(Some(100u64))
+        );
 
         served.show(1);
-        let output = collect_until(&mut collector, |output| output[0]["connections"] == 2.0);
-        let page = &output[0];
-        assert_eq!(page["requests"], 30);
-        assert_eq!(page["accepted"], 5);
-        assert_eq!(page["dropped"], 1);
+        let read = read_until(&collector, connections(2.0));
+        assert_eq!(
+            said_of(&read, "nginx.requests"),
+            values::count(Some(130u64))
+        );
+        assert_eq!(said_of(&read, "nginx.accepted"), values::count(Some(15u64)));
+        assert_eq!(said_of(&read, "nginx.dropped"), values::count(Some(1u64)));
     }
 
     #[test]
     fn a_page_that_cannot_be_read_says_why() {
         let address = serve(vec!["<html>It works!</html>"]).address;
         let url = format!("http://{address}/server-status");
-        let mut collector =
+        let collector =
             StatusPageCollector::new(Software::Apache, vec![url], Duration::from_millis(200))
                 .unwrap();
-        let output = collect_until(&mut collector, |output| output.is_array());
-        assert_eq!(output[0]["up"], 0);
-        assert_eq!(output[0]["error"], NOT_APACHE);
-    }
-
-    #[test]
-    fn a_page_that_stops_answering_starts_its_totals_afresh() {
-        let mut totals = Totals::default();
-        let requests = |requests: u64| Ok(reading(&[], &[("requests", requests)]));
-        assert!(totals.row("p", requests(100)).get("requests").is_none());
-        assert_eq!(totals.row("p", requests(150))["requests"], 50);
-        // Read again before the page changed, it changed by nothing since then.
-        assert_eq!(totals.row("p", requests(150))["requests"], 0);
-
-        let down = totals.row("p", Err(TIMED_OUT.to_string()));
-        assert_eq!(down, failed("p", TIMED_OUT));
-        let row = totals.row("p", requests(900));
-        assert!(row.get("requests").is_none(), "{row}");
-        assert_eq!(row["up"], 1);
+        let read = read_until(&collector, |_| true);
+        assert_eq!(read.read, Err(NOT_APACHE.to_string()));
     }
 }
