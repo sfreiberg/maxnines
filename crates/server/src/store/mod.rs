@@ -128,6 +128,17 @@ pub trait MetricsReader: Send + Sync {
     /// anything the agent sends is.
     fn last_samples(&self, since: Timestamp, until: Timestamp) -> Result<Vec<LastSample>>;
 
+    /// When each host's newest entry was read, however long ago that was, leaving
+    /// out any dated after `until`. The server's readings of a host's clock don't
+    /// count, as they're saved whether or not anything the host sends is.
+    fn last_reports(&self, until: Timestamp) -> Result<Vec<LastSample>>;
+
+    /// Whether a metric is read from what was said as entries, as it is once any
+    /// host has entries for it, rather than from collectors' output. Only what's
+    /// read from entries is current however old it is, so whoever asks what's
+    /// newest has to know which it was given.
+    fn said_as_entries(&self, metric: &Metric) -> Result<bool>;
+
     /// What one of an agent's collectors last sent between two times, including
     /// text like an error. It's an object, or a list for what repeats. Nothing is
     /// `None`, and so is a collector the store doesn't know.
@@ -853,6 +864,14 @@ pub mod testing {
 
         fn stored_metrics(&self, _host_id: &str) -> Result<Vec<StoredMetric>> {
             Ok(Vec::new())
+        }
+
+        fn last_reports(&self, _until: Timestamp) -> Result<Vec<LastSample>> {
+            Ok(Vec::new())
+        }
+
+        fn said_as_entries(&self, _metric: &Metric) -> Result<bool> {
+            Ok(false)
         }
     }
 

@@ -243,18 +243,27 @@ async fn start_with_heartbeat(
     let (writer, _thread) = spawn_writer(store, status.writes.clone());
     let proxies = crate::proxies::Proxies::new(config.trusted_networks().unwrap());
     proxies.set_decisions(&database.list_proxies().await.unwrap());
+    let presence = Arc::new(Presence::refilling_slowly());
+    let registry = Arc::new(Registry::new(
+        Vec::new(),
+        Rules::compile(&config.registration).unwrap(),
+        config.registration.max_pending,
+        database.clone(),
+    ));
+    let configs = Arc::new(crate::agent_configs::AgentConfigs::new(database.clone()));
+    let reporting = crate::reporting::Reporting::new(
+        presence.clone(),
+        registry.clone(),
+        configs.clone(),
+        database.clone(),
+    );
     let state = AppState {
-        presence: Arc::new(Presence::refilling_slowly()),
-        registry: Arc::new(Registry::new(
-            Vec::new(),
-            Rules::compile(&config.registration).unwrap(),
-            config.registration.max_pending,
-            database.clone(),
-        )),
+        presence,
+        registry,
         actions: crate::actions::Actions::new(database.clone()),
-        configs: Arc::new(crate::agent_configs::AgentConfigs::new(database.clone())),
+        configs,
         metric_errors: Arc::new(crate::metric_errors::MetricErrors::new(database.clone())),
-        metrics: Metrics::new(reader, database.clone()),
+        metrics: Metrics::new(reader, database.clone(), reporting),
         database,
         writer,
         senders: Default::default(),
@@ -4393,6 +4402,14 @@ async fn the_metrics_api_refuses_what_it_can_not_answer() {
 struct BrokenReader;
 
 impl MetricsReader for BrokenReader {
+    fn last_reports(&self, _until: Timestamp) -> anyhow::Result<Vec<crate::metrics::LastSample>> {
+        Ok(Vec::new())
+    }
+
+    fn said_as_entries(&self, _metric: &crate::metrics::Metric) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     fn current(
         &self,
         _host_id: &str,

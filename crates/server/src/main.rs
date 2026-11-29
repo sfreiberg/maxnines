@@ -48,6 +48,7 @@ mod proxies;
 mod readings;
 mod registration;
 mod remote_checks;
+mod reporting;
 mod roles;
 mod rule_engine;
 mod rule_preview;
@@ -434,7 +435,7 @@ async fn serve(path: &Path) -> Result<()> {
     let hosts = database.load_hosts().await.context("loading hosts")?;
     let mut store = store::open(&config.metrics, config.retention)?;
     store.use_catalog(database.shared_catalog());
-    let metrics = Metrics::new(store.reader()?, database.clone());
+    let reader = store.reader()?;
     let status = Arc::new(ServerStatus::new(
         config.metrics.path().map(Path::to_path_buf),
     )?);
@@ -443,16 +444,26 @@ async fn serve(path: &Path) -> Result<()> {
     let require_two_factor = database.two_factor_required().await?;
     let proxies = proxies::Proxies::new(config.trusted_networks()?);
     proxies.set_decisions(&database.list_proxies().await?);
+    let presence = Arc::new(Presence::default());
+    let registry = Arc::new(Registry::new(
+        hosts,
+        rules,
+        config.registration.max_pending,
+        database.clone(),
+    ));
+    let configs = Arc::new(agent_configs::AgentConfigs::new(database.clone()));
+    let reporting = reporting::Reporting::new(
+        presence.clone(),
+        registry.clone(),
+        configs.clone(),
+        database.clone(),
+    );
+    let metrics = Metrics::new(reader, database.clone(), reporting);
     let state = AppState {
-        presence: Arc::new(Presence::default()),
-        registry: Arc::new(Registry::new(
-            hosts,
-            rules,
-            config.registration.max_pending,
-            database.clone(),
-        )),
+        presence,
+        registry,
         actions: actions::Actions::new(database.clone()),
-        configs: Arc::new(agent_configs::AgentConfigs::new(database.clone())),
+        configs,
         metric_errors: Arc::new(metric_errors::MetricErrors::new(database.clone())),
         database,
         writer: writer.clone(),

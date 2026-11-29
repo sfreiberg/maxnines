@@ -325,3 +325,56 @@ fn last_samples_leave_out_the_servers_readings_of_a_hosts_clock() {
 
     assert_eq!(last_samples(&store, 0, HOUR_MS), [("a".to_string(), 1000)]);
 }
+
+/// When a host last said anything as entries is known however long ago it was,
+/// as what it said is current until something newer is. What's read from
+/// collectors' output isn't among it, and nor is the server's reading of a clock.
+#[test]
+fn when_each_host_last_said_anything_as_entries_is_known_however_long_ago() {
+    let mut store = in_memory();
+    say(
+        &mut store,
+        "a",
+        vec![
+            entry("cpu.usage", &[], 1000, number("1")),
+            entry("cpu.usage", &[], 5000, number("2")),
+            entry("disk.usage", &["/"], 3000, number("60")),
+        ],
+    );
+    say(&mut store, "b", vec![entry("clock.difference", &[], 9000, number("0.1"))]);
+    collected(&mut store, "c", 6000, 10.0);
+    let reports = |until_ms: i64| {
+        let reader = store.reader().unwrap();
+        let mut last: Vec<LastSample> = reader.last_reports(ms(until_ms)).unwrap();
+        last.sort_by(|a, b| a.host_id.cmp(&b.host_id));
+        last.into_iter()
+            .map(|last| (last.host_id, last.time.timestamp_millis()))
+            .collect::<Vec<_>>()
+    };
+
+    let long_after = 400 * 24 * 3_600_000;
+    assert_eq!(reports(long_after), [("a".to_string(), 5000)]);
+    // A reading dated after now isn't when it last said anything.
+    assert_eq!(reports(4000), [("a".to_string(), 3000)]);
+    assert_eq!(reports(500), []);
+}
+
+/// A metric is read from entries once any host has said it as them, which is
+/// what whoever reads its newest values goes by.
+#[test]
+fn a_store_says_whether_a_metric_is_read_from_entries() {
+    let mut store = in_memory();
+    collected(&mut store, "c", 6000, 10.0);
+    let said = |store: &TestStore, metric: &Metric| {
+        store.reader().unwrap().said_as_entries(metric).unwrap()
+    };
+    assert!(!said(&store, &cpu()));
+
+    say(&mut store, "a", vec![entry("cpu.usage", &[], 1000, number("1"))]);
+    assert!(said(&store, &cpu()));
+    assert!(!said(&store, &numbers("memory.usage", &["kind"])));
+    // One nothing says how to read from entries never is.
+    let mut undescribed = cpu();
+    undescribed.stored = None;
+    assert!(!said(&store, &undescribed));
+}

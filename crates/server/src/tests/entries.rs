@@ -542,3 +542,184 @@ async fn a_templates_value_is_worked_out_as_it_is_read_with_the_hosts_facts() {
     assert!(page.body.contains("Shop sessions a core"));
     assert!(page.body.contains("Shop commits"));
 }
+
+/// Sends a host's entries, and returns once they're stored.
+async fn say(client: &mut Client, said: Vec<Entry>) {
+    // No two of a host's samples are sent at the same moment.
+    static SENT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let nth = SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let sent_at = lately(0) + TimeDelta::milliseconds(nth);
+    send(client, &entries(sent_at, said)).await;
+    wait_for_ack(client, sent_at).await;
+}
+
+/// What's newest of a built-in metric now, as each host, series and value.
+async fn newest_now(server: &TestServer, metric: &str) -> Vec<(String, String, f64)> {
+    let metrics = &server.state.metrics;
+    let metric = crate::metrics::find(metric).unwrap();
+    let newest = metrics.newest(&metric, crate::times::now()).await.unwrap();
+    newest
+        .into_iter()
+        .map(|reading| (reading.host_id, reading.series, reading.value))
+        .collect()
+}
+
+async fn current_now(server: &TestServer) -> Value {
+    let key = Some(server.api_key.as_str());
+    json_body(&server.http("GET", "/api/v1/metrics/current", key).await)
+}
+
+/// A collector that reads once an hour has said how things are until it reads
+/// again, so what it said 50 minutes ago is what's current.
+#[tokio::test]
+async fn a_reading_is_current_however_long_ago_it_was_read() {
+    let (server, _reader) = start_storing().await;
+    let host = identity();
+    let id = host.id();
+    let mut client = server.connect_approved(&host, "web-1").await;
+
+    let long_ago = lately(50 * 60);
+    say(
+        &mut client,
+        vec![
+            entry("updates.pending", &[], long_ago, number("7")),
+            entry("cpu.usage", &[], long_ago, number("12.5")),
+            // What the host read a moment ago, so it's still reporting.
+            entry("memory.usage", &["Memory"], lately(5), number("61")),
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        newest_now(&server, "updates.pending").await,
+        [(id.clone(), String::new(), 7.0)]
+    );
+    let current = current_now(&server).await;
+    assert_eq!(current[&id]["cpu_percent"], 12.5);
+    assert_eq!(current[&id]["memory_percent"], 61.0);
+    // Until something newer is read, which takes its place.
+    say(
+        &mut client,
+        vec![entry("updates.pending", &[], lately(60), number("2"))],
+    )
+    .await;
+    assert_eq!(
+        newest_now(&server, "updates.pending").await,
+        [(id, String::new(), 2.0)]
+    );
+}
+
+#[tokio::test]
+async fn a_host_that_is_not_reporting_has_nothing_current() {
+    let (server, _reader) = start_storing().await;
+    let (gone, quiet, fine) = (identity(), identity(), identity());
+    let mut gone_client = server.connect_approved(&gone, "gone").await;
+    let mut quiet_client = server.connect_approved(&quiet, "quiet").await;
+    let mut fine_client = server.connect_approved(&fine, "fine").await;
+
+    let read =
+        |secs_ago: i64, usage: &str| vec![entry("cpu.usage", &[], lately(secs_ago), number(usage))];
+    say(&mut gone_client, read(5, "10")).await;
+    // Connected, and silent for far more than a few of its intervals.
+    say(&mut quiet_client, read(20 * 60, "20")).await;
+    say(&mut fine_client, read(5, "30")).await;
+    let hosts = async || {
+        let mut hosts: Vec<String> = newest_now(&server, "cpu.usage")
+            .await
+            .into_iter()
+            .map(|(host_id, ..)| host_id)
+            .collect();
+        hosts.sort();
+        hosts
+    };
+    let mut expected = vec![gone.id(), fine.id()];
+    expected.sort();
+    assert_eq!(hosts().await, expected);
+
+    // One whose agent went away has none from then on, though what it said is
+    // moments old.
+    drop(gone_client);
+    server.wait_for_online(&gone.id(), false).await;
+    assert_eq!(hosts().await, [fine.id()]);
+    let current = current_now(&server).await;
+    let listed: Vec<&String> = current.as_object().unwrap().keys().collect();
+    assert_eq!(listed, [&fine.id()]);
+    assert_eq!(current[fine.id()]["cpu_percent"], 30.0);
+
+    // Until it's back and says something.
+    let mut back = server.connect().await;
+    handshake(&mut back, &gone, "gone", None).await;
+    server.wait_for_online(&gone.id(), true).await;
+    say(&mut back, read(1, "11")).await;
+    assert_eq!(hosts().await, expected);
+}
+
+/// A check is something a host is told to run by name. Once it isn't, nothing
+/// newer will be said of it, so what was last said of it isn't how things are.
+#[tokio::test]
+async fn a_check_its_host_is_no_longer_told_to_run_has_nothing_current() {
+    let (server, _reader) = start_storing().await;
+    let host = identity();
+    let id = host.id();
+    let mut client = server.connect_approved(&host, "web-1").await;
+    let checks = |names: &[&str]| {
+        let checks: Vec<Value> = names
+            .iter()
+            .map(|name| json!({ "name": name, "kind": "tcp", "target": "localhost:80" }))
+            .collect();
+        RuleInput {
+            name: "checks".to_string(),
+            priority: 100,
+            applies_to: Some("true".to_string()),
+            operating_systems: Vec::new(),
+            enabled: true,
+            settings: json!({ "collectors": { "checks": { "checks": checks } } }),
+        }
+    };
+    let database = &server.state.database;
+    let rule = database
+        .create_rule(&checks(&["site", "old"]))
+        .await
+        .unwrap();
+    server.state.config_changed();
+
+    say(
+        &mut client,
+        vec![
+            entry("check.response", &["site"], lately(20), number("0.25")),
+            entry("check.response", &["old"], lately(10), number("0.5")),
+            entry("cpu.usage", &[], lately(5), number("12.5")),
+        ],
+    )
+    .await;
+    let running = async || {
+        let mut newest = newest_now(&server, "check.response").await;
+        newest.sort_by(|a, b| a.1.cmp(&b.1));
+        newest
+    };
+    assert_eq!(
+        running().await,
+        [
+            (id.clone(), "old".to_string(), 0.5),
+            (id.clone(), "site".to_string(), 0.25)
+        ]
+    );
+
+    assert!(
+        database
+            .update_rule(rule, &checks(&["site"]))
+            .await
+            .unwrap()
+    );
+    server.state.config_changed();
+    assert_eq!(running().await, [(id.clone(), "site".to_string(), 0.25)]);
+    // What isn't something it's told to read by name is as it was.
+    assert_eq!(newest_now(&server, "cpu.usage").await.len(), 1);
+
+    // With the collector turned off, it runs none.
+    let mut off = checks(&["site"]);
+    off.settings["collectors"]["checks"]["enabled"] = json!(false);
+    assert!(database.update_rule(rule, &off).await.unwrap());
+    server.state.config_changed();
+    assert_eq!(running().await, []);
+}

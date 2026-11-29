@@ -1663,6 +1663,16 @@ impl MetricsReader for DuckDbReader {
         }
     }
 
+    fn last_reports(&self, until: Timestamp) -> Result<Vec<LastSample>> {
+        let connection = self.connection()?;
+        entry_reads::last_reports(&connection, DateTime::UNIX_EPOCH, until)
+    }
+
+    fn said_as_entries(&self, metric: &Metric) -> Result<bool> {
+        let connection = self.connection()?;
+        Ok(entry_reads::Read::of(&connection, metric, None)?.is_some())
+    }
+
     fn stored_metrics(&self, host_id: &str) -> Result<Vec<StoredMetric>> {
         let connection = self.connection()?;
         match host_number(&connection, host_id)? {

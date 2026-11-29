@@ -76,6 +76,14 @@ impl Script {
 }
 
 impl MetricsReader for Script {
+    fn last_reports(&self, _until: Timestamp) -> anyhow::Result<Vec<crate::metrics::LastSample>> {
+        Ok(Vec::new())
+    }
+
+    fn said_as_entries(&self, _metric: &crate::metrics::Metric) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     fn current(
         &self,
         _host_id: &str,

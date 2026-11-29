@@ -1889,6 +1889,14 @@ impl MetricsReader for ClickHouseReader {
         entry_reads::current(&self.client, host_id, metrics)
     }
 
+    fn last_reports(&self, until: Timestamp) -> Result<Vec<LastSample>> {
+        entry_reads::last_reports(&self.client, until)
+    }
+
+    fn said_as_entries(&self, metric: &Metric) -> Result<bool> {
+        Ok(entry_reads::Read::of(&self.client, metric, None)?.is_some())
+    }
+
     fn stored_metrics(&self, host_id: &str) -> Result<Vec<StoredMetric>> {
         entry_reads::stored_metrics(&self.client, host_id)
     }

@@ -6,7 +6,7 @@
 //! saved. [`crate::catalog::Catalog`] has both. Only agent IDs and times come from
 //! requests, and those are bound as parameters.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context, Result};
@@ -17,10 +17,12 @@ use maxnines_protocol::templates::work::ACCOUNTS;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::runtime::Handle;
+use tokio::sync::OnceCell;
 
 use crate::calculations::CalculationQuery;
 use crate::facts::unflatten;
 use crate::models::Database;
+use crate::reporting::{Items, Reporting};
 use crate::store::worked_out::{HostFacts, WorkedOutReader};
 use crate::store::{MetricsReader, StoreStats, StoredMetric, latest_sample};
 use crate::times::Timestamp;
@@ -2933,19 +2935,21 @@ impl HostFacts for DatabaseFacts {
 #[derive(Clone)]
 pub struct Metrics {
     reader: Arc<dyn MetricsReader>,
+    reporting: Reporting,
 }
 
 impl Metrics {
     /// Reads through a store's reader, working out the metrics that are worked
     /// out when they're read, with hosts' facts from the main database. It's
     /// made on the runtime that the main database's work runs on.
-    pub fn new(reader: Arc<dyn MetricsReader>, database: Database) -> Self {
+    pub fn new(reader: Arc<dyn MetricsReader>, database: Database, reporting: Reporting) -> Self {
         let facts = DatabaseFacts {
             database,
             runtime: Handle::current(),
         };
         Self {
             reader: Arc::new(WorkedOutReader::new(reader, Arc::new(facts))),
+            reporting,
         }
     }
 
@@ -3020,22 +3024,110 @@ impl Metrics {
         Ok(result)
     }
 
-    /// The newest value of each series, across every agent.
-    pub async fn newest(&self, metric: &Arc<Metric>, now: Timestamp) -> Result<Vec<NewestReading>> {
-        let reader = self.reader.clone();
-        let metric = metric.clone();
-        tokio::task::spawn_blocking(move || {
-            reader.newest(&metric, now - CURRENT_WINDOW, now + CLOCK_SKEW)
-        })
-        .await
-        .context("reading metrics")?
+    /// What's current as of `now`, to read metrics' newest values with.
+    pub fn as_of(&self, now: Timestamp) -> Currency {
+        Currency {
+            now,
+            reported: OnceCell::new(),
+            items: tokio::sync::Mutex::new(HashMap::new()),
+        }
     }
 
-    /// When each host last sent a sample that's still current, by the host's clock.
+    /// When each host that says entries last said anything, and which of them
+    /// are reporting.
+    async fn reported<'a>(&self, currency: &'a Currency) -> Result<&'a Reported> {
+        let find = || async {
+            let reader = self.reader.clone();
+            let until = currency.now + CLOCK_SKEW;
+            let last = tokio::task::spawn_blocking(move || reader.last_reports(until))
+                .await
+                .context("reading metrics")??;
+            let last: HashMap<String, Timestamp> = last
+                .into_iter()
+                .map(|last| (last.host_id, last.time))
+                .collect();
+            let reporting = self.reporting.hosts(&last, currency.now).await;
+            anyhow::Ok(Reported { last, reporting })
+        };
+        currency.reported.get_or_try_init(find).await
+    }
+
+    /// What a host is told to read now.
+    async fn items(&self, currency: &Currency, host_id: &str) -> Result<Arc<Items>> {
+        let mut known = currency.items.lock().await;
+        if let Some(items) = known.get(host_id) {
+            return Ok(items.clone());
+        }
+        let items = Arc::new(self.reporting.items(host_id).await?);
+        known.insert(host_id.to_string(), items.clone());
+        Ok(items)
+    }
+
+    /// The newest value of each series, across every host.
+    ///
+    /// What was said as entries is current however long ago it was read: a
+    /// collector that reads once an hour has said how things are until it reads
+    /// again. So what makes a reading stale isn't its age. A host that isn't
+    /// reporting has none, and nor has a check, command, file or page that its
+    /// host is no longer told to read.
+    pub async fn newest(&self, metric: &Arc<Metric>, now: Timestamp) -> Result<Vec<NewestReading>> {
+        self.newest_as_of(metric, &self.as_of(now)).await
+    }
+
+    /// As [`Self::newest`], going by what's already known to be current as of a
+    /// moment, for reading many metrics as of it.
+    pub async fn newest_as_of(
+        &self,
+        metric: &Arc<Metric>,
+        currency: &Currency,
+    ) -> Result<Vec<NewestReading>> {
+        let now = currency.now;
+        let reader = self.reader.clone();
+        let read = metric.clone();
+        let (mut newest, said) = tokio::task::spawn_blocking(move || {
+            let said = reader.said_as_entries(&read)?;
+            let newest = reader.newest(&read, now - CURRENT_WINDOW, now + CLOCK_SKEW)?;
+            anyhow::Ok((newest, said))
+        })
+        .await
+        .context("reading metrics")??;
+        // What's read from collectors' output is current for a few minutes after
+        // it was sent, whoever sent it, as it always was.
+        if !said {
+            return Ok(newest);
+        }
+        let reported = self.reported(currency).await?;
+        newest.retain(|reading| reported.reporting.contains(&reading.host_id));
+        let Some(collector) = configured(metric) else {
+            return Ok(newest);
+        };
+        let mut current = Vec::with_capacity(newest.len());
+        for reading in newest {
+            let items = self.items(currency, &reading.host_id).await?;
+            let item = series_values(&reading.series).into_iter().next();
+            if item.is_some_and(|item| items.has(collector, &item)) {
+                current.push(reading);
+            }
+        }
+        Ok(current)
+    }
+
+    /// When each host last said anything, by the host's clock: as entries,
+    /// however long ago, and in collectors' output, if that's still current.
     pub async fn last_samples(&self, now: Timestamp) -> Result<Vec<LastSample>> {
         let reader = self.reader.clone();
         tokio::task::spawn_blocking(move || {
-            reader.last_samples(now - CURRENT_WINDOW, now + CLOCK_SKEW)
+            let until = now + CLOCK_SKEW;
+            let mut newest: HashMap<String, Timestamp> = HashMap::new();
+            let collected = reader.last_samples(now - CURRENT_WINDOW, until)?;
+            for last in collected.into_iter().chain(reader.last_reports(until)?) {
+                let time = newest.entry(last.host_id).or_insert(last.time);
+                *time = (*time).max(last.time);
+            }
+            let last = newest.into_iter();
+            Ok(last
+                .map(|(host_id, time)| LastSample { host_id, time })
+                .collect())
         })
         .await
         .context("reading metrics")?
@@ -3098,23 +3190,67 @@ impl Metrics {
             .context("reading metrics")?
     }
 
+    /// Each host's headline numbers, for the hosts that have any that are
+    /// current.
     pub async fn current(&self, now: Timestamp) -> Result<BTreeMap<String, CurrentValues>> {
+        let currency = self.as_of(now);
         let reader = self.reader.clone();
-        tokio::task::spawn_blocking(move || {
-            let (since, until) = (now - CURRENT_WINDOW, now + CLOCK_SKEW);
-            let newest = |name| {
-                let metric = find(name).context("unknown metric")?;
-                reader.newest(&metric, since, until)
-            };
-            Ok(current_values(
-                reader.last_samples(since, until)?,
-                newest(CPU_USAGE)?,
-                newest(MEMORY_USAGE)?,
-                newest(DISK_USAGE)?,
-            ))
+        let collected = tokio::task::spawn_blocking(move || {
+            reader.last_samples(now - CURRENT_WINDOW, now + CLOCK_SKEW)
         })
         .await
-        .context("reading metrics")?
+        .context("reading metrics")??;
+        // A host that says entries has values while it's reporting, and one that
+        // only sends collectors' output while what it sent is still current.
+        let reported = self.reported(&currency).await?;
+        let mut last: Vec<LastSample> = collected
+            .into_iter()
+            .filter(|last| !reported.last.contains_key(&last.host_id))
+            .collect();
+        for host_id in &reported.reporting {
+            if let Some(time) = reported.last.get(host_id) {
+                last.push(LastSample {
+                    host_id: host_id.clone(),
+                    time: *time,
+                });
+            }
+        }
+        let mut newest = Vec::new();
+        for name in [CPU_USAGE, MEMORY_USAGE, DISK_USAGE] {
+            let metric = find(name).context("unknown metric")?;
+            newest.push(self.newest_as_of(&metric, &currency).await?);
+        }
+        let [cpu, memory, disks] = newest.try_into().unwrap_or_default();
+        Ok(current_values(last, cpu, memory, disks))
+    }
+}
+
+/// What's current as of one moment: which hosts are reporting, and what each is
+/// told to read. It's found out the first time it's needed and kept, so reading
+/// many metrics as of one moment asks once.
+pub struct Currency {
+    now: Timestamp,
+    reported: OnceCell<Reported>,
+    items: tokio::sync::Mutex<HashMap<String, Arc<Items>>>,
+}
+
+/// The hosts that say entries.
+struct Reported {
+    /// When each last said anything.
+    last: HashMap<String, Timestamp>,
+    /// Those that are reporting.
+    reporting: HashSet<String>,
+}
+
+/// The collector whose items the server knows that reads a metric, for a metric
+/// read an item at a time, the item being the first part of its series. A
+/// template's is read a database at a time, which isn't something a host is told
+/// to read by name here.
+fn configured(metric: &Metric) -> Option<&'static str> {
+    let per_item = metric.stored.as_ref().is_some_and(|stored| stored.per_item);
+    match per_item && metric.template.is_none() {
+        true => Items::known_for(&metric.collector),
+        false => None,
     }
 }
 

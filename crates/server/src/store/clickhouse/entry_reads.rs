@@ -16,7 +16,7 @@ use super::super::{
     StoredPoint, StoredPoints,
 };
 use super::{LARGEST_VALUE, MAX_QUERY_BYTES, moment, quoted, time_between, wait};
-use crate::metrics::{Metric, NewestReading, StoredKind};
+use crate::metrics::{LastSample, Metric, NewestReading, StoredKind};
 use crate::times::{self, Timestamp};
 
 /// How a metric's readings become the numbers a chart or a condition is given.
@@ -573,6 +573,26 @@ pub(super) fn current(client: &Client, host: &str, metrics: &[&Metric]) -> Resul
         .collect();
     current.sort_by(|a, b| (&a.metric, &a.series).cmp(&(&b.metric, &b.series)));
     Ok(current)
+}
+
+/// When each host's newest entry was read, up to `until`, from the table of latest
+/// readings. The server's readings of a host's clock don't count.
+pub(super) fn last_reports(client: &Client, until: Timestamp) -> Result<Vec<LastSample>> {
+    let sql = format!(
+        "SELECT host_id, max(time) AS newest FROM entry_latest FINAL
+         WHERE time <= {until} AND NOT startsWith(metric, {clock})
+         GROUP BY host_id",
+        until = moment(until),
+        clock = quoted(&format!("{}.", crate::clock::COLLECTOR)),
+    );
+    let rows: Vec<super::LastRow> = wait(client.query_raw(&sql).fetch_all())?;
+    Ok(rows
+        .into_iter()
+        .map(|row| LastSample {
+            host_id: row.host_id,
+            time: row.newest,
+        })
+        .collect())
 }
 
 /// What a metric's values are from the kinds stored for it, once it's had a value.

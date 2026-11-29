@@ -42,6 +42,7 @@ use crate::models::{Database, HeldLevel};
 use crate::presence::Presence;
 use crate::registration::{HostRecord, HostState, Registry};
 use crate::remote_checks::{FLEET_HOST_ID, FLEET_HOSTNAME};
+use crate::reporting;
 use crate::rule_engine::{Condition, Host};
 use crate::server_stats::ServerStatus;
 use crate::templates::hosts::RunningTemplates;
@@ -75,16 +76,6 @@ const MIN_FORECAST_SAMPLES: u64 = 10;
 /// A series not heard from for this long has no forecast, as with any missing
 /// reading, which says nothing about whether anything is wrong.
 const FORECAST_FRESH: TimeDelta = TimeDelta::minutes(10);
-
-/// A connected host isn't `reporting` once it has sent nothing for this many of its
-/// intervals, so one set to send a sample every ten minutes isn't silent between
-/// them. A first sample can take up to an interval longer than the rest, and a
-/// write can be held back to batch it, so this many means samples really have
-/// stopped, not that one is late.
-const MISSED_SAMPLES: i32 = 3;
-/// Nor for less than this, however often it sends, so how often isn't worked out
-/// for every host on every pass.
-const MIN_SILENCE: TimeDelta = TimeDelta::minutes(1);
 
 /// What a forecast reads: a metric over how far back it looks.
 type TrendKey = (String, TimeDelta);
@@ -808,8 +799,11 @@ impl Evaluator {
             wanted.insert(metric.name.clone(), metric.clone());
         }
         let mut readings = BTreeMap::new();
+        // Which hosts are reporting, and what each is told to read, is asked once
+        // for the whole pass.
+        let currency = self.metrics.as_of(now);
         for (name, metric) in wanted {
-            match self.metrics.newest(&metric, now).await {
+            match self.metrics.newest_as_of(&metric, &currency).await {
                 Ok(rows) => {
                     let mut by_host: BTreeMap<String, Vec<NewestReading>> = BTreeMap::new();
                     for row in rows {
@@ -1011,45 +1005,21 @@ impl Evaluator {
         }
     }
 
-    /// How often an agent is set to send a sample, by the config rules that apply to
-    /// it now, or nothing if its config can't be worked out.
     /// Whether a host has sent nothing for as long as a silence has to be, as
-    /// [`Self::reporting`] tells a quiet host.
+    /// [`Self::reporting`] tells a quiet host, by the rule pages go by too.
     async fn quiet_lately(
         &self,
         host_id: &str,
         last_samples: &BTreeMap<String, Timestamp>,
         now: Timestamp,
     ) -> bool {
-        match last_samples.get(host_id) {
-            Some(&taken) => self.silent_for(host_id, now - taken).await,
-            None => true,
-        }
+        let last = last_samples.get(host_id).copied();
+        reporting::quiet_lately(&self.configs, host_id, last, now).await
     }
 
-    /// Whether this long without a sample makes a host quiet: at least
-    /// [`MIN_SILENCE`], and a few of its intervals.
+    /// Whether this long without a sample makes a host quiet.
     async fn silent_for(&self, host_id: &str, quiet_for: TimeDelta) -> bool {
-        quiet_for >= MIN_SILENCE
-            && match self.interval(host_id).await {
-                Some(every) => quiet_for >= every * MISSED_SAMPLES,
-                None => true,
-            }
-    }
-
-    /// How often a host sends, as its config says.
-    async fn interval(&self, host_id: &str) -> Option<TimeDelta> {
-        match self.configs.config_for(host_id).await {
-            Ok(resolved) => TimeDelta::from_std(resolved.config.interval).ok(),
-            Err(error) => {
-                let error = format!("{error:#}");
-                error!(
-                    host_id,
-                    error, "working out how often a host sends samples failed"
-                );
-                None
-            }
-        }
+        reporting::silent_for(&self.configs, host_id, quiet_for).await
     }
 
     /// Reads which way a metric has been heading, if it's been long enough since
