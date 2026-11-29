@@ -2,29 +2,23 @@
 //! metrics' names from what it said as entries.
 
 use maxnines_protocol::descriptions::names_of;
-use maxnines_protocol::entries::{Entry, EntryValue, Reading};
+use maxnines_protocol::entries::Reading;
 
-use super::entries::{entry, lately, number, say, start_storing, text};
+use super::entries::{
+    entry, error, flag, lately, number, of_host, of_item, say, start_storing, text,
+};
 use super::*;
-
-fn flag(yes: bool) -> Reading {
-    Reading::Value(EntryValue::Bool(yes))
-}
-
-fn error(message: &str) -> Reading {
-    Reading::Error(message.to_string())
-}
 
 impl TestServer {
     /// What the API answers for a host.
-    async fn host_api(&self, host: &Identity, what: &str) -> Value {
+    pub(super) async fn host_api(&self, host: &Identity, what: &str) -> Value {
         let path = format!("/api/v1/hosts/{}/{what}", host.id());
         json_body(&self.http("GET", &path, Some(self.api_key.as_str())).await)
     }
 
     /// Has every host's agent run these collectors, with these settings, as well
     /// as the ones every agent runs.
-    async fn tell_to_read(&self, collectors: Value) {
+    pub(super) async fn tell_to_read(&self, collectors: Value) {
         let rule = RuleInput {
             name: "collectors".to_string(),
             priority: 100,
@@ -39,7 +33,7 @@ impl TestServer {
 
     /// Waits until this many things are kept as going wrong on a host, which is
     /// written after what it said is answered, however long the database takes.
-    async fn wait_for_error_count(&self, host: &Identity, count: usize) {
+    pub(super) async fn wait_for_error_count(&self, host: &Identity, count: usize) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let database = &self.state.database;
@@ -159,14 +153,6 @@ async fn a_hosts_drives_are_read_by_their_metrics_names() {
     );
 }
 
-/// Each metric of an item's, read at one time: its series is the item alone.
-fn of_item(item: &str, time: Timestamp, read: Vec<(&str, Reading)>) -> Vec<Entry> {
-    let entries = read.into_iter();
-    entries
-        .map(|(metric, reading)| entry(metric, &[item], time, reading))
-        .collect()
-}
-
 #[tokio::test]
 async fn a_hosts_arrays_and_pools_are_read_by_their_metrics_names() {
     let (server, _reader) = start_storing().await;
@@ -255,14 +241,6 @@ async fn a_hosts_arrays_and_pools_are_read_by_their_metrics_names() {
         server.host_api(&host, "raid").await,
         json!({ "arrays": [], "problems": [] })
     );
-}
-
-/// Each metric of something a host has one of, read at one time.
-fn of_host(time: Timestamp, read: Vec<(&str, Reading)>) -> Vec<Entry> {
-    let entries = read.into_iter();
-    entries
-        .map(|(metric, reading)| entry(metric, &[], time, reading))
-        .collect()
 }
 
 #[tokio::test]

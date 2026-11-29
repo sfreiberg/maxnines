@@ -10301,17 +10301,13 @@ mod charts {
 
     /// A sample with two disks, so a chart can be seen to keep to one of them.
     fn two_disks(time: Timestamp) -> AgentMessage {
-        let mut message = full_sample(time, "/data");
-        if let AgentMessage::Sample(EitherSample::Collected(sample)) = &mut message {
-            sample.metrics.insert(
-                "disk".to_string(),
-                json!([
-                    { "mount_point": "/data", "total_bytes": 100, "used_bytes": 95 },
-                    { "mount_point": "/boot", "total_bytes": 100, "used_bytes": 10 },
-                ]),
-            );
-        }
-        message
+        use crate::tests::entries::{entries, entry, number};
+
+        let mut read = full_entries(time, "/data");
+        read.retain(|entry| entry.metric != "disk.usage");
+        read.push(entry("disk.usage", &["/data"], time, number("95")));
+        read.push(entry("disk.usage", &["/boot"], time, number("10")));
+        entries(time, read)
     }
 
     #[tokio::test]

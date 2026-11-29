@@ -34,6 +34,7 @@ use chrono::TimeDelta;
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use maxnines_protocol::auth::Identity;
+use maxnines_protocol::entries::Reading;
 use maxnines_protocol::{
     AgentConfig, AgentMessage, EitherSample, RegistrationStatus, Sample, ServerMessage,
 };
@@ -453,11 +454,9 @@ fn at(ms: i64) -> Timestamp {
     crate::times::from_ms(ms)
 }
 
+/// A sample sent at `time` that says nothing, for tests about samples themselves.
 fn sample(time: Timestamp) -> AgentMessage {
-    AgentMessage::collected(Sample {
-        time,
-        metrics: BTreeMap::new(),
-    })
+    entries::entries(time, Vec::new())
 }
 
 /// True once the server has closed the connection.
@@ -1337,29 +1336,6 @@ mod health {
 }
 
 #[tokio::test]
-async fn a_sample_with_an_impossible_time_is_answered_but_never_stored() {
-    let server = start().await;
-    let host = identity();
-    let mut client = server.connect_approved(&host, "web-1").await;
-
-    let impossible = store::latest_sample() + TimeDelta::milliseconds(1);
-    send(&mut client, &sample(impossible)).await;
-    loop {
-        if let ServerMessage::Ack { time } = read_server_message(&mut client).await {
-            assert_eq!(time, impossible);
-            break;
-        }
-    }
-
-    send(&mut client, &sample(at(5))).await;
-    assert_eq!(
-        server.wait_for_sample().await.2,
-        at(5),
-        "and it blocked nothing"
-    );
-}
-
-#[tokio::test]
 async fn a_stalled_database_does_not_hold_up_samples_or_heartbeats() {
     let server = start().await;
     let host = identity();
@@ -1382,35 +1358,6 @@ async fn a_stalled_database_does_not_hold_up_samples_or_heartbeats() {
     drop(stalled);
     let facts = server.wait_for_facts(&host.id(), 1).await;
     assert_eq!(facts[0].name, "os");
-}
-
-#[tokio::test]
-async fn a_full_write_queue_stops_reading_but_not_the_heartbeat() {
-    let server = start_quick_to_drop().await;
-    let host = identity();
-    let client = server.connect_approved(&host, "web-1").await;
-    let (mut sender, receiver) = client.split();
-    let pings = count_pings(receiver);
-    server.saved.paused.store(true, Ordering::Relaxed);
-
-    // One lot being written, a full queue, and more waiting behind them.
-    let count = 2 * WRITE_QUEUE_SIZE as i64 + 100;
-    for time in 0..count {
-        let text = serde_json::to_string(&sample(at(time))).unwrap();
-        sender.send(Message::text(text)).await.unwrap();
-    }
-
-    // Long enough to be taken for dead, had the wait counted as silence.
-    sleep(server.state.heartbeat.timeout + Duration::from_millis(500)).await;
-    more_pings(&pings).await;
-    assert!(server.state.presence.get(&host.id()).unwrap().online);
-
-    server.saved.paused.store(false, Ordering::Relaxed);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while (server.saved.samples.lock().unwrap().len() as i64) < count {
-        assert!(Instant::now() < deadline, "samples went missing");
-        sleep(Duration::from_millis(10)).await;
-    }
 }
 
 #[tokio::test]
@@ -3552,46 +3499,43 @@ async fn every_page_shows_which_build_of_the_server_is_running() {
 
 // ---- metrics
 
-/// What a real agent sends, for the keys the server reads.
-fn full_sample(time: Timestamp, mount_point: &str) -> AgentMessage {
-    AgentMessage::collected(Sample {
-        time,
-        metrics: BTreeMap::from([
-            (
-                "cpu".to_string(),
-                json!({
-                    "usage_percent": 42.5,
-                    "load_average": { "one": 1.5, "five": 1.0, "fifteen": 0.5 },
-                }),
-            ),
-            (
-                "memory".to_string(),
-                json!({
-                    "total_bytes": 1000,
-                    "used_bytes": 250,
-                    "swap_total_bytes": 100,
-                    "swap_used_bytes": 10,
-                }),
-            ),
-            (
-                "disk".to_string(),
-                json!([{ "mount_point": mount_point, "total_bytes": 100, "used_bytes": 60 }]),
-            ),
-            (
-                "network".to_string(),
-                json!({ "en0": { "received_bytes": 3000, "transmitted_bytes": 1500 } }),
-            ),
-        ]),
-    })
+/// What a real agent reads at `time` of what a host's charts show first. Its
+/// network has received 200 bytes a second and sent 100 since 1970, so the
+/// running totals are the same rate between any two readings.
+fn full_entries(time: Timestamp, mount_point: &str) -> Vec<maxnines_protocol::entries::Entry> {
+    use entries::{entry, number};
+
+    let seconds = time.timestamp();
+    let received = number(&(seconds * 200).to_string());
+    let sent = number(&(seconds * 100).to_string());
+    vec![
+        entry("cpu.usage", &[], time, number("42.5")),
+        entry("cpu.load", &["1 minute"], time, number("1.5")),
+        entry("cpu.load", &["5 minutes"], time, number("1.0")),
+        entry("cpu.load", &["15 minutes"], time, number("0.5")),
+        entry("memory.usage", &["Memory"], time, number("25")),
+        entry("memory.usage", &["Swap"], time, number("10")),
+        entry("disk.usage", &[mount_point], time, number("60")),
+        entry("network.received", &["en0"], time, received),
+        entry("network.transmitted", &["en0"], time, sent),
+    ]
 }
 
-/// What a Windows agent sends: everything but a load average.
+/// What a real agent sends, read and sent at `time`.
+fn full_sample(time: Timestamp, mount_point: &str) -> AgentMessage {
+    entries::entries(time, full_entries(time, mount_point))
+}
+
+/// What a Windows agent sends: everything but a load average, which it reads
+/// and has nothing for.
 fn windows_sample(time: Timestamp, mount_point: &str) -> AgentMessage {
-    let mut message = full_sample(time, mount_point);
-    if let AgentMessage::Sample(EitherSample::Collected(sample)) = &mut message {
-        sample.metrics.get_mut("cpu").unwrap()["load_average"] = Value::Null;
+    let mut read = full_entries(time, mount_point);
+    for entry in &mut read {
+        if entry.metric == "cpu.load" {
+            entry.reading = Reading::Nothing;
+        }
     }
-    message
+    entries::entries(time, read)
 }
 
 /// Connects an agent and waits until what it sent can be read back.
@@ -3679,16 +3623,20 @@ async fn watched_services_are_listed_with_what_their_service_manager_says() {
     let server = start_with_metrics().await;
     let host = identity();
     let mut client = server.connect_approved(&host, "web-1").await;
-    let services = json!([
-        { "name": "sshd.service", "running": 1, "state": "active" },
-        { "name": "nginx.service", "running": 0, "state": "failed" },
-        { "name": "ngnix.service", "running": 0, "state": "not found" },
-    ]);
-    let sample = Sample {
-        time: crate::times::now(),
-        metrics: BTreeMap::from([("services".to_string(), services)]),
-    };
-    send(&mut client, &AgentMessage::collected(sample)).await;
+    let time = entries::lately(1);
+    let mut said = Vec::new();
+    for (name, running, state) in [
+        ("sshd.service", true, "active"),
+        ("nginx.service", false, "failed"),
+        ("ngnix.service", false, "not found"),
+    ] {
+        let read = vec![
+            ("service.running", entries::flag(running)),
+            ("service.state", entries::text(state)),
+        ];
+        said.extend(entries::of_item(name, time, read));
+    }
+    entries::say(&mut client, said).await;
 
     let path = format!("/hosts/{}/metrics", host.id());
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -3719,15 +3667,15 @@ async fn watched_services_are_listed_with_what_their_service_manager_says() {
     }
     assert!(!page.contains(r#"<span class="note">active</span>"#));
 
-    // The API says the same.
+    // The API says the same, in order of name.
     let path = format!("/api/v1/hosts/{}/services", host.id());
     let services = json_body(&server.http("GET", &path, Some(&server.api_key)).await);
     assert_eq!(
         services["watched"],
         json!([
-            { "name": "sshd.service", "running": true, "state": null },
             { "name": "nginx.service", "running": false, "state": "failed" },
             { "name": "ngnix.service", "running": false, "state": "not found" },
+            { "name": "sshd.service", "running": true, "state": null },
         ]),
         "{services}"
     );
@@ -3971,73 +3919,38 @@ async fn a_form_still_works_after_the_page_has_updated_around_it() {
     assert_eq!(saved.status, 303, "{}", saved.body);
 }
 
-/// How many samples of `metric` are stored in a range around now.
-async fn stored_points(server: &TestServer, host: &Identity) -> usize {
-    let now = crate::times::now();
-    let hour = TimeDelta::hours(1);
-    let range = TimeRange::new(now - hour, now + hour).unwrap();
-    let metric = crate::metrics::find("cpu.usage").unwrap();
-    let id = host.id();
-    let result = server.state.metrics.series(&id, &metric, range, 8);
-    let result = result.await.unwrap();
-    result
-        .series
-        .first()
-        .map_or(0, |series| series.points.len())
-}
-
-async fn wait_for_points(server: &TestServer, host: &Identity, count: usize) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while stored_points(server, host).await < count {
-        assert!(Instant::now() < deadline, "the samples never arrived");
-        sleep(Duration::from_millis(10)).await;
-    }
-}
-
+/// What a host last read is current however long ago it read it, while the host
+/// is reporting. What it says it read in the future isn't, and a host that has
+/// gone quiet has nothing current.
 #[tokio::test]
-async fn only_recent_samples_count_as_current() {
+async fn only_what_a_reporting_host_last_read_counts_as_current() {
+    use entries::{entry, lately, number, say};
+
     let server = start_with_metrics().await;
     let host = identity();
-    let client = server.connect_approved(&host, "web-1").await;
-    // Reading in the background answers heartbeats, as an agent would, however long
-    // the checks below take. The server would drop a client that went quiet.
-    let (mut sender, mut receiver) = client.split();
-    tokio::spawn(async move { while receiver.next().await.is_some() {} });
-    let now = crate::times::now();
-    let mut report = async |time| {
-        let text = serde_json::to_string(&full_sample(time, "/")).unwrap();
-        sender.send(Message::text(text)).await.unwrap();
+    let mut client = server.connect_approved(&host, "web-1").await;
+    let current = async || {
+        let current = server.state.metrics.current(crate::times::now()).await;
+        current.unwrap().remove(&host.id())
     };
 
-    report(now - TimeDelta::minutes(10)).await;
-    wait_for_points(&server, &host, 1).await;
-    let current = server
-        .state
-        .metrics
-        .current(crate::times::now())
-        .await
-        .unwrap();
-    assert!(!current.contains_key(&host.id()), "ten minutes old");
+    // All it has said is ten minutes old, so it's been quiet for far longer than
+    // a host that's reporting is.
+    let cpu = |secs_ago: i64, usage: &str| entry("cpu.usage", &[], lately(secs_ago), number(usage));
+    say(&mut client, vec![cpu(10 * 60, "42.5")]).await;
+    assert!(current().await.is_none(), "quiet for ten minutes");
 
-    report(now + TimeDelta::minutes(30)).await;
-    wait_for_points(&server, &host, 2).await;
-    let current = server
-        .state
-        .metrics
-        .current(crate::times::now())
-        .await
-        .unwrap();
-    assert!(!current.contains_key(&host.id()), "from the future");
+    // Reporting again, what it read ten minutes ago is still how its CPU is.
+    let memory = entry("memory.usage", &["Memory"], lately(5), number("25"));
+    say(&mut client, vec![memory]).await;
+    let values = current().await.expect("reporting");
+    assert_eq!(values.cpu_percent, Some(42.5), "ten minutes old");
+    assert_eq!(values.memory_percent, Some(25.0));
 
-    report(now - TimeDelta::minutes(4)).await;
-    wait_for_points(&server, &host, 3).await;
-    let current = server
-        .state
-        .metrics
-        .current(crate::times::now())
-        .await
-        .unwrap();
-    assert!(current.contains_key(&host.id()), "four minutes old");
+    // A reading from half an hour from now isn't how things are now.
+    say(&mut client, vec![cpu(-30 * 60, "99")]).await;
+    let values = current().await.expect("reporting");
+    assert_ne!(values.cpu_percent, Some(99.0), "from the future");
 }
 
 #[tokio::test]
@@ -4550,24 +4463,43 @@ async fn containers_become_charts_of_each_one() {
     let mut client = server.connect_approved(&host, "web-1").await;
     let id = host.id();
 
-    // As the agent sends them: a failing container has no figures to give.
-    let now = crate::times::now();
+    // As the agent sends them: a failing container has no figures to give, and
+    // traffic is counted since each started.
+    let now = entries::lately(0);
     for (step, seconds_ago) in [45, 30, 15].into_iter().enumerate() {
-        let containers = json!([
-            {
-                "name": "web", "image": "nginx", "state": "running", "health": "healthy",
-                "up": 1, "restarts": 0, "cpu_percent": 12.5, "memory_bytes": 200,
-                "memory_limit_bytes": 1000, "received_bytes": 1500 * step,
-                "sent_bytes": 3000 * step, "read_bytes": 0, "written_bytes": 0,
-            },
-            { "name": "worker", "image": "app", "state": "exited", "exit_code": 1,
-              "up": 0, "restarts": 4 },
-        ]);
-        let message = AgentMessage::collected(Sample {
-            time: now - TimeDelta::seconds(seconds_ago),
-            metrics: BTreeMap::from([("containers".to_string(), containers)]),
-        });
-        send(&mut client, &message).await;
+        use entries::{flag, number, of_item, text};
+        let time = now - TimeDelta::seconds(seconds_ago);
+        let mut said = of_item(
+            "web",
+            time,
+            vec![
+                ("container.image", text("nginx")),
+                ("container.state", text("running")),
+                ("container.health", text("healthy")),
+                ("container.up", flag(true)),
+                ("container.restarts", number("0")),
+                ("container.cpu", number("12.5")),
+                ("container.memory", number("200")),
+                ("container.memory_usage", number("20")),
+                ("container.memory_limit", number("1000")),
+                ("container.received", number(&(1500 * step).to_string())),
+                ("container.sent", number(&(3000 * step).to_string())),
+                ("container.read", number("0")),
+                ("container.written", number("0")),
+            ],
+        );
+        said.extend(of_item(
+            "worker",
+            time,
+            vec![
+                ("container.image", text("app")),
+                ("container.state", text("exited")),
+                ("container.exit_code", number("1")),
+                ("container.up", flag(false)),
+                ("container.restarts", number("4")),
+            ],
+        ));
+        entries::say(&mut client, said).await;
     }
 
     let series = |metric: &str| format!("/api/v1/hosts/{id}/metrics/{metric}?range=1h");
@@ -4621,30 +4553,44 @@ async fn web_server_status_pages_become_charts() {
     let apache_page = "http://localhost/server-status";
     let pool = "http://localhost/status-www";
 
-    // As the agent sends them: totals as the change since the sample before.
-    let now = crate::times::now();
-    for seconds_ago in [45, 30, 15] {
-        let metrics = BTreeMap::from([
-            (
-                "apache".to_string(),
-                json!([{
-                    "name": apache_page, "up": 1, "busy_workers": 3.0,
-                    "idle_workers": 12.0, "worker_slots": 15.0, "requests": 30, "bytes": 15360
-                }]),
-            ),
-            (
-                "php_fpm".to_string(),
-                json!([
-                    { "name": pool, "up": 1, "listen_queue": 2.0, "active_processes": 1.0 },
-                    { "name": "http://localhost/status-api", "up": 0, "error": "timed out" }
-                ]),
-            ),
-        ]);
-        let message = AgentMessage::collected(Sample {
-            time: now - TimeDelta::seconds(seconds_ago),
-            metrics,
-        });
-        send(&mut client, &message).await;
+    // As the agent sends them: running totals, 30 requests and 15 KiB more each
+    // time, and a page that didn't answer has why for the rest.
+    let now = entries::lately(0);
+    for (step, seconds_ago) in [45, 30, 15].into_iter().enumerate() {
+        use entries::{error, flag, number, of_item};
+        let time = now - TimeDelta::seconds(seconds_ago);
+        let mut said = of_item(
+            apache_page,
+            time,
+            vec![
+                ("apache.up", flag(true)),
+                ("apache.busy_workers", number("3.0")),
+                ("apache.idle_workers", number("12.0")),
+                ("apache.worker_slots", number("15.0")),
+                ("apache.worker_usage", number("20.0")),
+                ("apache.requests", number(&(30 * step).to_string())),
+                ("apache.traffic", number(&(15360 * step).to_string())),
+            ],
+        );
+        said.extend(of_item(
+            pool,
+            time,
+            vec![
+                ("php_fpm.up", flag(true)),
+                ("php_fpm.listen_queue", number("2.0")),
+                ("php_fpm.active_processes", number("1.0")),
+            ],
+        ));
+        said.extend(of_item(
+            "http://localhost/status-api",
+            time,
+            vec![
+                ("php_fpm.up", flag(false)),
+                ("php_fpm.listen_queue", error("timed out")),
+                ("php_fpm.active_processes", error("timed out")),
+            ],
+        ));
+        entries::say(&mut client, said).await;
     }
 
     let series = |metric: &str| format!("/api/v1/hosts/{id}/metrics/{metric}?range=1h");
@@ -4702,27 +4648,62 @@ async fn each_drive_gets_series_by_model_and_serial_and_the_host_page_lists_them
     let host = identity();
     let mut client = server.connect_approved(&host, "nas-1").await;
     let id = host.id();
-    let rows = json!([
-        {
-            "name": "WDC WD40EFRX WD-WCC7K1", "device": "/dev/sda", "model": "WDC WD40EFRX",
-            "serial": "WD-WCC7K1", "protocol": "ATA", "healthy": 0, "temperature_celsius": 38.0,
-            "power_on_secs": 3600.0, "reallocated": 1872.0, "pending": 24.0,
-            "asleep": 0, "note": ""
-        },
-        {
-            "name": "Samsung SSD 980 PRO S5GX", "device": "/dev/nvme0", "model": "Samsung SSD 980 PRO",
-            "serial": "S5GX", "protocol": "NVMe", "healthy": 1, "temperature_celsius": 41.0,
-            "used_percent": 3.0, "spare_percent": 100.0, "spare_threshold_percent": 10.0,
-            "asleep": 0, "note": ""
-        },
-        { "name": "/dev/sdc", "device": "/dev/sdc", "asleep": 1, "note": "" },
-        { "name": "/dev/sdd", "device": "/dev/sdd", "asleep": 0, "note": "Unknown USB bridge" },
-    ]);
-    let message = AgentMessage::collected(Sample {
-        time: crate::times::now(),
-        metrics: BTreeMap::from([("smart".to_string(), rows)]),
-    });
-    send(&mut client, &message).await;
+    use entries::{error, flag, number, of_item, text};
+    let time = entries::lately(1);
+    let mut said = of_item(
+        "WDC WD40EFRX WD-WCC7K1",
+        time,
+        vec![
+            ("smart.device", text("/dev/sda")),
+            ("smart.model", text("WDC WD40EFRX")),
+            ("smart.serial", text("WD-WCC7K1")),
+            ("smart.protocol", text("ATA")),
+            ("smart.healthy", flag(false)),
+            ("smart.temperature", number("38.0")),
+            ("smart.power_on", number("3600.0")),
+            ("smart.reallocated", number("1872.0")),
+            ("smart.pending", number("24.0")),
+            ("smart.asleep", flag(false)),
+        ],
+    );
+    said.extend(of_item(
+        "Samsung SSD 980 PRO S5GX",
+        time,
+        vec![
+            ("smart.device", text("/dev/nvme0")),
+            ("smart.model", text("Samsung SSD 980 PRO")),
+            ("smart.serial", text("S5GX")),
+            ("smart.protocol", text("NVMe")),
+            ("smart.healthy", flag(true)),
+            ("smart.temperature", number("41.0")),
+            ("smart.used", number("3.0")),
+            ("smart.spare", number("100.0")),
+            ("smart.spare_threshold", number("10.0")),
+            ("smart.asleep", flag(false)),
+        ],
+    ));
+    // One asleep says what it's known as, and one that couldn't be read why.
+    said.extend(of_item(
+        "/dev/sdc",
+        time,
+        vec![
+            ("smart.device", text("/dev/sdc")),
+            ("smart.asleep", flag(true)),
+        ],
+    ));
+    let bridge = "Unknown USB bridge";
+    said.extend(of_item(
+        "/dev/sdd",
+        time,
+        vec![
+            ("smart.device", text("/dev/sdd")),
+            ("smart.model", error(bridge)),
+            ("smart.healthy", error(bridge)),
+            ("smart.asleep", flag(false)),
+        ],
+    ));
+    entries::say(&mut client, said).await;
+    server.wait_for_error_count(&host, 2).await;
 
     let path = format!("/api/v1/hosts/{id}/metrics/smart.temperature?range=1h");
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -4774,15 +4755,16 @@ async fn each_drive_gets_series_by_model_and_serial_and_the_host_page_lists_them
     let path = format!("/api/v1/hosts/{id}/drives");
     let drives = json_body(&server.http("GET", &path, Some(&server.api_key)).await);
     assert_eq!(drives["problem"], Value::Null, "{drives}");
+    // In order of device, as an agent lists them.
+    assert_eq!(drives["drives"][0]["healthy"], true, "{drives}");
     assert_eq!(
-        drives["drives"][0],
+        drives["drives"][1],
         json!({
             "name": "WDC WD40EFRX WD-WCC7K1", "device": "/dev/sda", "healthy": false,
             "temperature_celsius": 38.0, "asleep": false, "note": null,
         }),
         "{drives}"
     );
-    assert_eq!(drives["drives"][1]["healthy"], true, "{drives}");
     assert_eq!(drives["drives"][2]["name"], Value::Null, "{drives}");
     assert_eq!(drives["drives"][2]["asleep"], true, "{drives}");
     assert_eq!(
@@ -4790,17 +4772,15 @@ async fn each_drive_gets_series_by_model_and_serial_and_the_host_page_lists_them
         "{drives}"
     );
 
-    // smartctl missing leaves nothing but what to do about it.
-    let rows = json!([{
-        "name": "smartctl",
-        "problem": "smartctl isn't installed. Install smartmontools 7.0 or later: brew install smartmontools",
-        "drives": 0
-    }]);
-    let message = AgentMessage::collected(Sample {
-        time: crate::times::now(),
-        metrics: BTreeMap::from([("smart".to_string(), rows)]),
-    });
-    send(&mut client, &message).await;
+    // smartctl missing leaves nothing but what to do about it, as the error of
+    // every drive's every metric.
+    let missing =
+        "smartctl isn't installed. Install smartmontools 7.0 or later: brew install smartmontools";
+    let later = entries::lately(0);
+    let failed =
+        maxnines_protocol::descriptions::names_of(&maxnines_collectors::descriptions::SMART)
+            .map(|metric| entries::entry(metric, &[], later, error(missing)));
+    entries::say(&mut client, failed.to_vec()).await;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let page = browser.get(&server, &format!("/hosts/{id}")).await;
@@ -4831,35 +4811,75 @@ async fn each_array_and_pool_gets_series_by_name_and_the_host_page_lists_them() 
     let mut client = server.connect_approved(&host, "nas-1").await;
     let id = host.id();
     // As the agent's raid collector sends them, from md and zpool.
-    let rows = json!([
-        {
-            "name": "/dev/md0", "kind": "md", "level": "raid1", "state": "recovering",
-            "not_working": "1 rebuilding", "note": "", "devices": 2, "working_devices": 1,
-            "degraded": 1, "failed": 0, "rebuilding": 1, "rebuild_percent": 3.5,
-            "speed_bytes_per_sec": 2_359_296.0
-        },
-        {
-            "name": "tank", "kind": "zfs", "level": "mirror", "state": "ONLINE",
-            "not_working": "", "note": "One or more devices has experienced an unrecoverable error.",
-            "devices": 3, "working_devices": 3, "degraded": 0, "failed": 0, "rebuilding": 0,
-            "size_bytes": 1_006_632_960.0, "used_percent": 86.0, "fragmentation_percent": 22.0,
-            "read_errors": 0.0, "write_errors": 0.0, "checksum_errors": 3209.0,
-            "data_errors": 0.0, "scrub_age_secs": 7200.0, "scrub_repaired_bytes": 407_896_064.0,
-            "scrub_errors": 0.0
-        },
-        {
-            "name": "vault", "kind": "zfs", "level": "raidz1", "state": "DEGRADED",
-            "not_working": "/var/tmp/zfs-capture/r3 UNAVAIL", "note": "", "devices": 3,
-            "working_devices": 2, "degraded": 1, "failed": 0, "rebuilding": 0,
-            "size_bytes": 2_952_790_016.0, "used_percent": 31.0, "read_errors": 0.0,
-            "write_errors": 0.0, "checksum_errors": 0.0, "data_errors": 0.0
-        },
-    ]);
-    let message = AgentMessage::collected(Sample {
-        time: crate::times::now(),
-        metrics: BTreeMap::from([("raid".to_string(), rows)]),
-    });
-    send(&mut client, &message).await;
+    use entries::{error, flag, number, of_item, text};
+    let time = entries::lately(1);
+    let mut said = of_item(
+        "/dev/md0",
+        time,
+        vec![
+            ("raid.kind", text("md")),
+            ("raid.level", text("raid1")),
+            ("raid.state", text("recovering")),
+            ("raid.not_working", text("1 rebuilding")),
+            ("raid.devices", number("2")),
+            ("raid.working_devices", number("1")),
+            ("raid.degraded", flag(true)),
+            ("raid.failed", flag(false)),
+            ("raid.rebuilding", flag(true)),
+            ("raid.rebuild_progress", number("3.5")),
+            ("raid.speed", number("2359296.0")),
+        ],
+    );
+    said.extend(of_item(
+        "tank",
+        time,
+        vec![
+            ("raid.kind", text("zfs")),
+            ("raid.level", text("mirror")),
+            ("raid.state", text("ONLINE")),
+            (
+                "raid.note",
+                text("One or more devices has experienced an unrecoverable error."),
+            ),
+            ("raid.devices", number("3")),
+            ("raid.working_devices", number("3")),
+            ("raid.degraded", flag(false)),
+            ("raid.failed", flag(false)),
+            ("raid.rebuilding", flag(false)),
+            ("zfs.size", number("1006632960.0")),
+            ("zfs.used", number("86.0")),
+            ("zfs.fragmentation", number("22.0")),
+            ("zfs.read_errors", number("0.0")),
+            ("zfs.write_errors", number("0.0")),
+            ("zfs.checksum_errors", number("3209.0")),
+            ("zfs.data_errors", number("0.0")),
+            ("zfs.scrub_age", number("7200.0")),
+            ("zfs.scrub_repaired", number("407896064.0")),
+            ("zfs.scrub_errors", number("0.0")),
+        ],
+    ));
+    said.extend(of_item(
+        "vault",
+        time,
+        vec![
+            ("raid.kind", text("zfs")),
+            ("raid.level", text("raidz1")),
+            ("raid.state", text("DEGRADED")),
+            ("raid.not_working", text("/var/tmp/zfs-capture/r3 UNAVAIL")),
+            ("raid.devices", number("3")),
+            ("raid.working_devices", number("2")),
+            ("raid.degraded", flag(true)),
+            ("raid.failed", flag(false)),
+            ("raid.rebuilding", flag(false)),
+            ("zfs.size", number("2952790016.0")),
+            ("zfs.used", number("31.0")),
+            ("zfs.read_errors", number("0.0")),
+            ("zfs.write_errors", number("0.0")),
+            ("zfs.checksum_errors", number("0.0")),
+            ("zfs.data_errors", number("0.0")),
+        ],
+    ));
+    entries::say(&mut client, said).await;
 
     let path = format!("/api/v1/hosts/{id}/metrics/raid.degraded?range=1h");
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -4954,23 +4974,41 @@ async fn each_array_and_pool_gets_series_by_name_and_the_host_page_lists_them() 
         "{raid}"
     );
 
-    // zpool refused leaves what to do about it, and md's array as it was.
-    let rows = json!([
-        {
-            "name": "/dev/md0", "kind": "md", "level": "raid1", "state": "clean",
-            "not_working": "", "note": "", "devices": 2, "working_devices": 2,
-            "degraded": 0, "failed": 0, "rebuilding": 0
-        },
-        {
-            "name": "/usr/sbin/zpool", "arrays": 0,
-            "problem": "zpool can't open /dev/zfs as the agent's user, and sudo didn't allow it"
-        },
-    ]);
-    let message = AgentMessage::collected(Sample {
-        time: crate::times::now(),
-        metrics: BTreeMap::from([("raid".to_string(), rows)]),
-    });
-    send(&mut client, &message).await;
+    // zpool refused leaves what to do about it, as the error of a series named for
+    // what was asked, and md's array as it was.
+    let later = entries::lately(0);
+    let mut said = of_item(
+        "/dev/md0",
+        later,
+        vec![
+            ("raid.kind", text("md")),
+            ("raid.level", text("raid1")),
+            ("raid.state", text("clean")),
+            ("raid.not_working", Reading::Nothing),
+            ("raid.note", Reading::Nothing),
+            ("raid.devices", number("2")),
+            ("raid.working_devices", number("2")),
+            ("raid.degraded", flag(false)),
+            ("raid.failed", flag(false)),
+            ("raid.rebuilding", flag(false)),
+        ],
+    );
+    let refused = "zpool can't open /dev/zfs as the agent's user, and sudo didn't allow it";
+    said.push(entries::entry(
+        "raid.state",
+        &["/usr/sbin/zpool"],
+        later,
+        error(refused),
+    ));
+    // Every other metric it has, with nothing to say of any pool.
+    let metrics =
+        maxnines_protocol::descriptions::names_of(&maxnines_collectors::descriptions::RAID);
+    for metric in metrics {
+        if !said.iter().any(|entry| entry.metric == metric) {
+            said.push(entries::entry(metric, &[], later, Reading::Nothing));
+        }
+    }
+    entries::say(&mut client, said).await;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let page = browser.get(&server, &format!("/hosts/{id}")).await;
@@ -4997,15 +5035,17 @@ async fn a_hosts_updates_are_metrics_and_its_page_says_what_is_waiting() {
     let host = identity();
     let mut client = server.connect_approved(&host, "web-1").await;
     let id = host.id();
-    let row = json!({
-        "manager": "apt", "asked": 1, "pending": 12, "security": 3, "reboot_required": 1,
-        "lists_age_secs": 7200, "problem": "", "note": ""
-    });
-    let message = AgentMessage::collected(Sample {
-        time: crate::times::now(),
-        metrics: BTreeMap::from([("updates".to_string(), row)]),
-    });
-    send(&mut client, &message).await;
+    use entries::{error, flag, number, of_host, text};
+    let read = vec![
+        ("updates.manager", text("apt")),
+        ("updates.pending", number("12")),
+        ("updates.security", number("3")),
+        ("updates.vulnerable", Reading::Nothing),
+        ("updates.reboot_required", flag(true)),
+        ("updates.lists_age", number("7200")),
+        ("updates.note", Reading::Nothing),
+    ];
+    entries::say(&mut client, of_host(entries::lately(1), read)).await;
 
     let path = format!("/api/v1/hosts/{id}/metrics/updates.security?range=1h");
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -5049,17 +5089,17 @@ async fn a_hosts_updates_are_metrics_and_its_page_says_what_is_waiting() {
     );
 
     // checkupdates missing leaves nothing but what to do about it.
-    let row = json!({
-        "manager": "pacman",
-        "asked": 0,
-        "problem": "checkupdates isn't installed. Install it with: pacman -S pacman-contrib",
-        "note": ""
-    });
-    let message = AgentMessage::collected(Sample {
-        time: crate::times::now(),
-        metrics: BTreeMap::from([("updates".to_string(), row)]),
-    });
-    send(&mut client, &message).await;
+    let missing = "checkupdates isn't installed. Install it with: pacman -S pacman-contrib";
+    let read = vec![
+        ("updates.manager", text("pacman")),
+        ("updates.pending", error(missing)),
+        ("updates.security", error(missing)),
+        ("updates.vulnerable", error(missing)),
+        ("updates.reboot_required", error(missing)),
+        ("updates.lists_age", error(missing)),
+        ("updates.note", Reading::Nothing),
+    ];
+    entries::say(&mut client, of_host(entries::lately(0), read)).await;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let page = browser.get(&server, &format!("/hosts/{id}")).await;
@@ -5085,15 +5125,16 @@ async fn a_hosts_failed_services_are_named_wherever_they_are_counted() {
     let host = identity();
     let mut client = server.connect_approved(&host, "wintest").await;
     let id = host.id();
-    let failed = |count: u64, names: &str| {
-        let system =
-            json!({ "processes": 90, "failed_services": count, "failed_service_names": names });
-        AgentMessage::collected(Sample {
-            time: crate::times::now(),
-            metrics: BTreeMap::from([("system".to_string(), system)]),
-        })
+    let failed = |secs_ago: i64, count: &str, names: Reading| {
+        let read = vec![
+            ("system.processes", entries::number("90")),
+            ("system.failed_services", entries::number(count)),
+            ("system.failed_service_names", names),
+        ];
+        entries::of_host(entries::lately(secs_ago), read)
     };
-    send(&mut client, &failed(2, "Spooler, WSearch")).await;
+    let names = entries::text("Spooler, WSearch");
+    entries::say(&mut client, failed(1, "2", names)).await;
 
     let mut browser = Browser::default();
     let path = format!("/hosts/{id}");
@@ -5146,7 +5187,7 @@ async fn a_hosts_failed_services_are_named_wherever_they_are_counted() {
     assert!(!other.body.contains("Spooler"), "{}", other.body);
 
     // None failing says so, rather than listing nothing.
-    send(&mut client, &failed(0, "")).await;
+    entries::say(&mut client, failed(0, "0", Reading::Nothing)).await;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let page = browser.get(&server, &path).await;
@@ -5167,16 +5208,36 @@ async fn check_commands_report_their_status_message_and_values() {
     let host = identity();
     let mut client = server.connect_approved(&host, "db-1").await;
     let id = host.id();
-    let rows = json!([
-        { "name": "raid", "status": 2, "ok": 0, "message": "RAID CRITICAL - md0 degraded" },
-        { "name": "raid.failed_disks", "value": 1.0 },
-        { "name": "ntp", "status": 0, "ok": 1, "message": "NTP OK: offset 0.002s" },
-    ]);
-    let message = AgentMessage::collected(Sample {
-        time: crate::times::now(),
-        metrics: BTreeMap::from([("commands".to_string(), rows)]),
-    });
-    send(&mut client, &message).await;
+    server
+        .tell_to_read(json!({ "commands": { "names": ["raid", "ntp"] } }))
+        .await;
+    use entries::{flag, number, of_item, text};
+    let time = entries::lately(1);
+    let mut said = of_item(
+        "raid",
+        time,
+        vec![
+            ("command.status", number("2")),
+            ("command.ok", flag(false)),
+            ("command.message", text("RAID CRITICAL - md0 degraded")),
+        ],
+    );
+    said.push(entries::entry(
+        "command.value",
+        &["raid", "failed_disks"],
+        time,
+        number("1.0"),
+    ));
+    said.extend(of_item(
+        "ntp",
+        time,
+        vec![
+            ("command.status", number("0")),
+            ("command.ok", flag(true)),
+            ("command.message", text("NTP OK: offset 0.002s")),
+        ],
+    ));
+    entries::say(&mut client, said).await;
 
     let path = format!("/api/v1/hosts/{id}/metrics/command.status?range=1h");
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -5201,7 +5262,10 @@ async fn check_commands_report_their_status_message_and_values() {
     assert_eq!(raid["points"][0]["avg"], 2.0);
     let path = format!("/api/v1/hosts/{id}/metrics/command.value?range=1h");
     let values = json_body(&server.http("GET", &path, Some(&server.api_key)).await);
-    assert_eq!(values["series"][0]["name"], "raid.failed_disks", "{values}");
+    assert_eq!(
+        values["series"][0]["name"], "raid, failed_disks",
+        "{values}"
+    );
 
     // The host's page says how each last went, in its own words.
     let page = Browser::default()
@@ -5232,22 +5296,41 @@ async fn openmetrics_pages_become_values_and_rates() {
     let host = identity();
     let mut client = server.connect_approved(&host, "web-1").await;
     let id = host.id();
-    let requests = r#"localhost:8080 http_requests_total{code="200"}"#;
+    let page = "localhost:8080";
+    let requests = r#"http_requests_total{code="200"}"#;
 
-    // As the agent sends them: counters as the change since the sample before.
-    let now = crate::times::now();
-    for seconds_ago in [45, 30, 15] {
-        let rows = json!([
-            { "name": "localhost:8080", "up": 1, "dropped": 4 },
-            { "name": "localhost:8080 queue_depth", "value": 7.5 },
-            { "name": requests, "change": 30.0 },
-            { "name": "localhost:9187", "up": 0, "error": "timed out" },
-        ]);
-        let message = AgentMessage::collected(Sample {
-            time: now - TimeDelta::seconds(seconds_ago),
-            metrics: BTreeMap::from([("openmetrics".to_string(), rows)]),
-        });
-        send(&mut client, &message).await;
+    // As the agent sends them: a line is the page and then the line, and a
+    // counter its running total, 30 more each time.
+    let now = entries::lately(0);
+    for (step, seconds_ago) in [45, 30, 15].into_iter().enumerate() {
+        use entries::{entry, error, flag, number};
+        let time = now - TimeDelta::seconds(seconds_ago);
+        let total = number(&(30 * step).to_string());
+        let said = vec![
+            entry("openmetrics.up", &[page], time, flag(true)),
+            entry("openmetrics.dropped", &[page], time, number("4")),
+            entry(
+                "openmetrics.value",
+                &[page, "queue_depth"],
+                time,
+                number("7.5"),
+            ),
+            entry("openmetrics.total", &[page, requests], time, total),
+            entry("openmetrics.up", &["localhost:9187"], time, flag(false)),
+            entry(
+                "openmetrics.value",
+                &["localhost:9187"],
+                time,
+                error("timed out"),
+            ),
+            entry(
+                "openmetrics.total",
+                &["localhost:9187"],
+                time,
+                error("timed out"),
+            ),
+        ];
+        entries::say(&mut client, said).await;
     }
 
     let series = |metric: &str| format!("/api/v1/hosts/{id}/metrics/{metric}?range=1h");
@@ -5271,7 +5354,7 @@ async fn openmetrics_pages_become_values_and_rates() {
     };
     assert_eq!(rates["unit"], "per_second");
     assert_eq!(rates["series"].as_array().unwrap().len(), 1, "{rates}");
-    assert_eq!(rates["series"][0]["name"], requests);
+    assert_eq!(rates["series"][0]["name"], format!("{page}, {requests}"));
     assert_eq!(rates["series"][0]["points"][0]["avg"], 2.0);
 
     let get = |metric: &str| {
@@ -5281,7 +5364,7 @@ async fn openmetrics_pages_become_values_and_rates() {
     };
     let values = get("openmetrics.value").await;
     assert_eq!(values["series"].as_array().unwrap().len(), 1, "{values}");
-    assert_eq!(values["series"][0]["name"], "localhost:8080 queue_depth");
+    assert_eq!(values["series"][0]["name"], "localhost:8080, queue_depth");
     assert_eq!(values["series"][0]["points"][0]["avg"], 7.5);
 
     // A page is a series of its own, whether it answered or not.

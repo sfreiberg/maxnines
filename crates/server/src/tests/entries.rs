@@ -26,6 +26,32 @@ pub(super) fn text(text: &str) -> Reading {
     Reading::Value(EntryValue::Text(text.to_string()))
 }
 
+/// A yes or a no.
+pub(super) fn flag(yes: bool) -> Reading {
+    Reading::Value(EntryValue::Bool(yes))
+}
+
+/// Why there's nothing for a metric.
+pub(super) fn error(message: &str) -> Reading {
+    Reading::Error(message.to_string())
+}
+
+/// Each metric of an item's, read at one time: its series is the item alone.
+pub(super) fn of_item(item: &str, time: Timestamp, read: Vec<(&str, Reading)>) -> Vec<Entry> {
+    let entries = read.into_iter();
+    entries
+        .map(|(metric, reading)| entry(metric, &[item], time, reading))
+        .collect()
+}
+
+/// Each metric of something a host has one of, read at one time.
+pub(super) fn of_host(time: Timestamp, read: Vec<(&str, Reading)>) -> Vec<Entry> {
+    let entries = read.into_iter();
+    entries
+        .map(|(metric, reading)| entry(metric, &[], time, reading))
+        .collect()
+}
+
 /// A sample of entries, sent at `time`.
 pub(super) fn entries(time: Timestamp, entries: Vec<Entry>) -> AgentMessage {
     AgentMessage::Sample(EitherSample::Entries(entries::Sample {
