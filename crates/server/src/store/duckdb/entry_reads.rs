@@ -7,8 +7,8 @@ use anyhow::Result;
 use chrono::TimeDelta;
 use duckdb::{Connection, params};
 
-use super::super::rollups::RATE_LEAD;
-use super::{LARGEST_VALUE, bucket_of, interval_literal, timestamp};
+use super::super::rollups::{RATE_LEAD, Tier};
+use super::{LARGEST_VALUE, bucket_of, interval_literal, timestamp, timestamp_literal};
 use crate::calculations::{Calculation, CalculationQuery};
 use crate::metrics::{Metric, NewestReading, StoredKind};
 use crate::times::Timestamp;
@@ -30,6 +30,8 @@ pub(super) struct Read {
     values: Values,
     /// Whether each run covers only the series under one first value.
     per_item: bool,
+    /// Every hour before this is rolled up, once any is.
+    done: Option<Timestamp>,
 }
 
 /// Parameters every reading of a span of time takes: from and to.
@@ -49,16 +51,17 @@ impl Read {
             return Ok(None);
         };
         let found = connection.query_row(
-            "SELECT m.id FROM entry_metrics m
+            "SELECT m.id, (SELECT max(done_until) FROM entry_rollup_progress)
+             FROM entry_metrics m
              WHERE m.name = $1 AND ($2::INTEGER IS NULL OR EXISTS (
                  SELECT 1 FROM entry_series s
                  WHERE s.metric_id = m.id AND s.host_number = $2::INTEGER
              ))",
             params![metric.name, host],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         );
-        let id = match found {
-            Ok(id) => id,
+        let (id, done) = match found {
+            Ok(found) => found,
             Err(duckdb::Error::QueryReturnedNoRows) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
@@ -71,7 +74,21 @@ impl Read {
             id,
             values,
             per_item: stored.per_item,
+            done,
         }))
+    }
+
+    /// The table a tier's rollups of the metric are in, and how far they go, if
+    /// the tier is a rolled-up one and anything is rolled up yet.
+    fn rolled(&self, tier: Tier) -> Option<(&'static str, Timestamp)> {
+        let table = match (tier, self.values) {
+            (Tier::Full, _) => return None,
+            (Tier::FiveMinutes, Values::Flags) => "entry_flag_rollups_five_minute",
+            (Tier::Hour, Values::Flags) => "entry_flag_rollups_hour",
+            (Tier::FiveMinutes, Values::Numbers | Values::Rates) => "entry_rollups_five_minute",
+            (Tier::Hour, Values::Numbers | Values::Rates) => "entry_rollups_hour",
+        };
+        Some((table, self.done?))
     }
 
     /// The metric's series as `id`, `host_number`, `series` and `item`: each one's
@@ -147,22 +164,48 @@ impl Read {
 
     /// Tables named `chosen` and `cells`, the second with rows of `host_number`,
     /// `time`, `series`, `low`, `high`, `summed` and `samples` between [`FROM`] and
-    /// [`TO`], each reading a row of its own.
-    fn cells(&self, only: &str) -> String {
+    /// [`TO`]: rolled up for what is, at `tier`, and each reading after that, as a
+    /// row of its own. A yes or no that's rolled up is low if it was ever no and
+    /// high if it was ever yes, and its total and count aren't used.
+    fn cells(&self, only: &str, tier: Tier) -> String {
+        let rolled = self.rolled(tier);
+        let readings_from = match rolled {
+            Some((_, done)) => format!("greatest({FROM}, {})", timestamp_literal(done)),
+            None => FROM.to_string(),
+        };
         let time = format!(
-            "s.time >= {FROM} - {lead} AND s.time < {TO}",
+            "s.time >= {readings_from} - {lead} AND s.time < {TO}",
             lead = interval_literal(self.lead())
         );
+        let mut cells = format!(
+            "SELECT c.host_number, r.time, c.series,
+                    r.v AS low, r.v AS high, r.v AS summed, 1::BIGINT AS samples
+             FROM ({computed}) r JOIN chosen c ON c.id = r.series_id
+             WHERE r.time >= {readings_from} AND abs(r.v) <= {LARGEST_VALUE}",
+            computed = self.computed(&time),
+        );
+        if let Some((table, done)) = rolled {
+            let columns = match self.values {
+                Values::Numbers | Values::Rates => "r.low, r.high, r.summed, r.samples",
+                Values::Flags => {
+                    "CASE WHEN r.ever_false THEN 0.0 ELSE 1.0 END,
+                     CASE WHEN r.ever_true THEN 1.0 ELSE 0.0 END, 0.0, 0::BIGINT"
+                }
+            };
+            cells.push_str(&format!(
+                " UNION ALL
+                 SELECT c.host_number, r.time, c.series, {columns}
+                 FROM {table} r JOIN chosen c ON c.id = r.series_id
+                 WHERE r.metric_id = {id}
+                   AND r.time >= {FROM} AND r.time < least({TO}, {done})",
+                id = self.id,
+                done = timestamp_literal(done),
+            ));
+        }
         format!(
             "chosen AS ({chosen}),
-             cells AS (
-                 SELECT c.host_number, r.time, c.series,
-                        r.v AS low, r.v AS high, r.v AS summed, 1::BIGINT AS samples
-                 FROM ({computed}) r JOIN chosen c ON c.id = r.series_id
-                 WHERE r.time >= {FROM} AND abs(r.v) <= {LARGEST_VALUE}
-             )",
+             cells AS ({cells})",
             chosen = self.chosen(only),
-            computed = self.computed(&time),
         )
     }
 
@@ -170,7 +213,7 @@ impl Read {
     /// keep, and the one series to read, or null for all. Rows of a series' name, a
     /// bucket, what it comes to, its lowest and highest, and how many series there
     /// were to choose from.
-    pub(super) fn series_sql(&self, host: i32, step: TimeDelta) -> String {
+    pub(super) fn series_sql(&self, host: i32, step: TimeDelta, tier: Tier) -> String {
         let only = format!(
             "AND se.host_number = {host}
              AND ($4::VARCHAR IS NULL OR coalesce(named.series, '') = $4::VARCHAR)"
@@ -190,7 +233,7 @@ impl Read {
              WHERE position <= $3::BIGINT
              GROUP BY series, bucket, total
              ORDER BY series, bucket",
-            cells = self.cells(&only),
+            cells = self.cells(&only, tier),
             mean = self.mean(),
             bucket = bucket_of("time", step),
         )
@@ -205,6 +248,7 @@ impl Read {
         query: &CalculationQuery,
         members: &[(i32, usize)],
         step: TimeDelta,
+        tier: Tier,
     ) -> String {
         let members: Vec<String> = members
             .iter()
@@ -249,7 +293,10 @@ impl Read {
              WHERE position <= $3::BIGINT
              ORDER BY line, bucket",
             members = members.join(", "),
-            cells = self.cells("AND se.host_number IN (SELECT host_number FROM members)"),
+            cells = self.cells(
+                "AND se.host_number IN (SELECT host_number FROM members)",
+                tier,
+            ),
             mean = self.mean(),
             bucket = bucket_of("u.time", step),
             step = interval_literal(step),

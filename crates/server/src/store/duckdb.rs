@@ -1,5 +1,6 @@
 mod entries;
 mod entry_reads;
+mod entry_upkeep;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -440,6 +441,8 @@ pub struct DuckDbStore {
     next_expiry: Timestamp,
     /// The metrics there are, which are what's rolled up.
     catalog: SharedCatalog,
+    /// How far entries are rolled up, which every metric with any is.
+    entry_upkeep: entry_upkeep::Upkeep,
 }
 
 impl DuckDbStore {
@@ -469,6 +472,8 @@ impl DuckDbStore {
             .query_map([], |row| row.get(0))?
             .collect::<duckdb::Result<_>>()?;
         drop(statement);
+        let entry_upkeep = entry_upkeep::Upkeep::load(&connection)
+            .context("loading how far entries are rolled up")?;
         Ok(Self {
             connection,
             names: Some(names),
@@ -477,6 +482,7 @@ impl DuckDbStore {
             redo,
             next_expiry: DateTime::<Utc>::MIN_UTC,
             catalog: SharedCatalog::default(),
+            entry_upkeep,
         })
     }
 
@@ -583,13 +589,18 @@ impl DuckDbStore {
             names.add_sample(new, &mut rows)?;
         }
         let late = self.late_hours(&rows);
+        let late_entries = self
+            .entry_upkeep
+            .late_hours(rows.entries.times(), &self.retention);
         let transaction = self.connection.transaction()?;
         write_rows(&transaction, &rows)?;
         for hour in &late {
             transaction.execute("INSERT INTO rollup_redo VALUES (?)", [timestamp(*hour)])?;
         }
+        entry_upkeep::Upkeep::write_late(&transaction, &late_entries)?;
         transaction.commit()?;
         self.redo.extend(late);
+        self.entry_upkeep.noted(late_entries);
         Ok(())
     }
 
@@ -741,6 +752,8 @@ impl DuckDbStore {
                 )?;
             }
         }
+        self.entry_upkeep
+            .expire(&transaction, now, &self.retention)?;
         transaction.commit()?;
         self.next_expiry = now + EXPIRE_EVERY;
         Ok(false)
@@ -802,10 +815,18 @@ impl Store for DuckDbStore {
 
     /// Sorting comes first, as it keeps up with what's arriving. Then hours to roll up
     /// again, as charts are wrong until they are, then new hours, then deleting.
+    /// Entries are rolled up on their own, beside collectors' output.
     fn tidy(&mut self, now: Timestamp) -> Result<bool> {
+        let catalog = self.catalog.get();
         Ok(self.tidy_up_to(now, MAX_TIDY_ROWS)?
             || self.redo_next()?
+            || self
+                .entry_upkeep
+                .redo_next(&mut self.connection, &catalog)?
             || self.roll_up_next(now)?
+            || self
+                .entry_upkeep
+                .roll_up_next(&mut self.connection, &catalog, now)?
             || self.expire(now)?)
     }
 
@@ -1316,11 +1337,11 @@ impl MetricsReader for DuckDbReader {
             return Ok(SeriesResult::default());
         };
         let range = query.range;
+        let tier = tier_for(range.step, range.from, times::now(), &self.retention);
         // From what was said as entries, or else from collectors' output.
         let sql = match entry_reads::Read::of(&connection, query.metric, Some(host))? {
-            Some(read) => read.series_sql(host, range.step),
+            Some(read) => read.series_sql(host, range.step, tier),
             None => {
-                let tier = tier_for(range.step, range.from, times::now(), &self.retention);
                 let done = rolled_up_until(&connection, query.metric)?;
                 series_sql(&connection, query.metric, host, range.step, tier, done)?
             }
@@ -1553,11 +1574,11 @@ impl MetricsReader for DuckDbReader {
 
         let range = query.range;
         let step = range.step.max(SMALLEST_STEP);
+        let tier = tier_for(step, range.from, times::now(), &self.retention);
         // From what was said as entries, or else from collectors' output.
         let sql = match entry_reads::Read::of(&connection, &query.metric, None)? {
-            Some(read) => read.calculation_sql(query, &members, step),
+            Some(read) => read.calculation_sql(query, &members, step, tier),
             None => {
-                let tier = tier_for(step, range.from, times::now(), &self.retention);
                 let done = rolled_up_until(&connection, &query.metric)?;
                 calculation_sql(&connection, query, &members, step, tier, done)?
             }

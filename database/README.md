@@ -865,6 +865,10 @@ erDiagram
     entry_series ||..o{ entry_flags : "yes or no"
     entry_series ||..o{ entry_texts : "text"
     entry_series ||..|| entry_latest : "latest reading"
+    entry_series ||..o{ entry_rollups_five_minute : "numbers, 5 minutes at a time"
+    entry_series ||..o{ entry_rollups_hour : "numbers, an hour at a time"
+    entry_series ||..o{ entry_flag_rollups_five_minute : "yes or no, 5 minutes at a time"
+    entry_series ||..o{ entry_flag_rollups_hour : "yes or no, an hour at a time"
 
     collectors {
         int id PK
@@ -987,6 +991,44 @@ erDiagram
         timestamp previous_time "when the number before it was read"
         double previous_number
     }
+    entry_rollups_five_minute {
+        int metric_id
+        bigint series_id
+        timestamp time
+        double low
+        double high
+        double summed
+        bigint samples
+    }
+    entry_rollups_hour {
+        int metric_id
+        bigint series_id
+        timestamp time
+        double low
+        double high
+        double summed
+        bigint samples
+    }
+    entry_flag_rollups_five_minute {
+        int metric_id
+        bigint series_id
+        timestamp time
+        boolean ever_true
+        boolean ever_false
+    }
+    entry_flag_rollups_hour {
+        int metric_id
+        bigint series_id
+        timestamp time
+        boolean ever_true
+        boolean ever_false
+    }
+    entry_rollup_progress {
+        timestamp done_until "every hour before this is rolled up"
+    }
+    entry_rollup_redo {
+        timestamp hour "its start"
+    }
 ```
 
 The view `all_samples` is `samples` and `samples_recent` together, and
@@ -1009,6 +1051,17 @@ was, in the column for its kind, or in none of them when its run had nothing to
 say. For a number it also keeps the one read before, which is what a running
 total's rate is worked out from. A reading that arrives late is stored and never
 replaces a newer row there. Errors aren't kept in the metrics store.
+
+Every metric said as entries is rolled up, an hour at a time once the hour is over,
+whether or not anything describes it, so `entry_rollup_progress` has one row for
+them all. `entry_rollups_five_minute` and `entry_rollups_hour` keep the lowest,
+highest, total and count of each series of numbers, and a running total is rolled
+up as its rate, as that's what a chart of it shows. A yes or no is never averaged:
+`entry_flag_rollups_five_minute` and `entry_flag_rollups_hour` keep whether it was
+ever yes and whether it was ever no, in real `BOOLEAN` columns. Readings are deleted
+once they're older than full resolution is kept and rolled up, and rollups once
+they're older than theirs is. A series' row in `entry_latest` is never deleted for
+being old, as its latest reading is current whatever its age.
 
 ## Metrics store: ClickHouse
 

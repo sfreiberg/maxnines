@@ -100,7 +100,8 @@ fn low_avg_high(series: &Series) -> Vec<(f64, f64, f64)> {
 
 /// What's newest of a metric, as of long after anything a test stores.
 fn newest(store: &TestStore, metric: &Metric) -> Vec<NewestReading> {
-    newest_until(store, metric, 400 * DAY_MS)
+    let long_after = crate::store::latest_sample().timestamp_millis();
+    newest_until(store, metric, long_after)
 }
 
 /// Asked as the server asks, for the last few minutes, which is no reason to

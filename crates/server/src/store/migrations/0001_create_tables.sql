@@ -195,3 +195,59 @@ CREATE TABLE entry_latest (
     previous_time   TIMESTAMP,
     previous_number DOUBLE
 );
+
+-- What each series of numbers came to, 5 minutes and an hour at a time, so long
+-- ranges are quick and outlast the readings. Each keeps the lowest and highest
+-- value, so spikes survive, and the total and how many there were, so averages stay
+-- exact however many are combined. A running total is rolled up as its rate, a
+-- second, which is what a chart of it shows.
+CREATE TABLE entry_rollups_five_minute (
+    metric_id INTEGER   NOT NULL,
+    series_id BIGINT    NOT NULL,
+    time      TIMESTAMP NOT NULL,
+    low       DOUBLE    NOT NULL,
+    high      DOUBLE    NOT NULL,
+    summed    DOUBLE    NOT NULL,
+    samples   BIGINT    NOT NULL
+);
+
+CREATE TABLE entry_rollups_hour (
+    metric_id INTEGER   NOT NULL,
+    series_id BIGINT    NOT NULL,
+    time      TIMESTAMP NOT NULL,
+    low       DOUBLE    NOT NULL,
+    high      DOUBLE    NOT NULL,
+    summed    DOUBLE    NOT NULL,
+    samples   BIGINT    NOT NULL
+);
+
+-- A yes or no is never averaged: what's kept of each 5 minutes and hour is whether
+-- it was ever yes and whether it was ever no, so a span was always one, always the
+-- other, or both.
+CREATE TABLE entry_flag_rollups_five_minute (
+    metric_id  INTEGER   NOT NULL,
+    series_id  BIGINT    NOT NULL,
+    time       TIMESTAMP NOT NULL,
+    ever_true  BOOLEAN   NOT NULL,
+    ever_false BOOLEAN   NOT NULL
+);
+
+CREATE TABLE entry_flag_rollups_hour (
+    metric_id  INTEGER   NOT NULL,
+    series_id  BIGINT    NOT NULL,
+    time       TIMESTAMP NOT NULL,
+    ever_true  BOOLEAN   NOT NULL,
+    ever_false BOOLEAN   NOT NULL
+);
+
+-- How far entries are rolled up: every hour before this, in the one row there is
+-- once any hour has been. Every metric is rolled up, so they all get as far.
+CREATE TABLE entry_rollup_progress (
+    done_until TIMESTAMP NOT NULL
+);
+
+-- Hours that got entries after they were rolled up, to be rolled up again, by when
+-- each starts.
+CREATE TABLE entry_rollup_redo (
+    hour TIMESTAMP NOT NULL
+);

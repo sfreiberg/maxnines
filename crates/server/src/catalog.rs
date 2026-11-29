@@ -72,6 +72,17 @@ impl Catalog {
         catalog
     }
 
+    /// The metrics named in code and these, each as given, for tests of what a
+    /// metric's description says of how it's stored.
+    #[cfg(test)]
+    pub fn with_metrics(metrics: impl IntoIterator<Item = Metric>) -> Self {
+        let mut catalog = Self::built_in();
+        for metric in metrics {
+            catalog.insert(metric, true);
+        }
+        catalog
+    }
+
     fn add(&mut self, template: &Template) {
         for (metric, on) in crate::templates::metrics_of(template) {
             self.insert(metric, on);

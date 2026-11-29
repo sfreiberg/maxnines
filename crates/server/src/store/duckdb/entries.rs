@@ -81,6 +81,14 @@ pub(super) struct Rows {
     latest: HashMap<i64, LatestRow>,
 }
 
+impl Rows {
+    /// When each number and yes or no in a batch was read.
+    pub(super) fn times(&self) -> impl Iterator<Item = Timestamp> + '_ {
+        let numbers = self.numbers.iter().map(|(time, ..)| *time);
+        numbers.chain(self.flags.iter().map(|(time, ..)| *time))
+    }
+}
+
 impl Memory {
     pub(super) fn load(connection: &Connection) -> Result<Self> {
         let mut memory = Self::default();
@@ -461,6 +469,10 @@ pub(super) fn delete_host(transaction: &Transaction<'_>, host: i32) -> Result<()
         "entry_flags",
         "entry_texts",
         "entry_latest",
+        "entry_rollups_five_minute",
+        "entry_rollups_hour",
+        "entry_flag_rollups_five_minute",
+        "entry_flag_rollups_hour",
         "entry_series_values",
     ];
     for table in tables {
@@ -491,10 +503,15 @@ mod tests {
 
     include!("../entry_contract_tests.rs");
     include!("../entry_read_contract_tests.rs");
+    include!("../entry_rollup_contract_tests.rs");
 
     fn in_memory() -> TestStore {
+        with_retention(Retention::KEEP_EVERYTHING)
+    }
+
+    fn with_retention(retention: Retention) -> TestStore {
         let connection = Connection::open_in_memory().unwrap();
-        DuckDbStore::with_connection(connection, Retention::KEEP_EVERYTHING).unwrap()
+        DuckDbStore::with_connection(connection, retention).unwrap()
     }
 
     /// A writer starting on the same database, with nothing in memory but what
