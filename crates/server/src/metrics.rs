@@ -303,8 +303,8 @@ pub struct Described {
     pub noun: &'static str,
     /// The metric that holds the word, as text, for each series this one has.
     pub state_metric: &'static str,
-    /// In a collector's output, where an item's state is, and the number that
-    /// says it's working.
+    /// Where an item's state is in what its collector sent, and the number that
+    /// says it's working. Both go with collectors' output.
     pub state: &'static str,
     pub working: &'static str,
 }
@@ -347,7 +347,7 @@ impl Described {
     }
 
     /// The state of the item called `series` in what the collector last sent,
-    /// unless it's working by now.
+    /// unless it's working by now. It goes with collectors' output.
     pub fn state_of(&self, output: &Value, series: &str) -> Option<String> {
         let item = output.as_array()?.iter().find(|item| {
             item["name"]

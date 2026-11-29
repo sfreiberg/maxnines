@@ -326,7 +326,8 @@ struct Reported {
 enum States {
     /// What it last read of whether each is working and of its state.
     Said(Vec<Current>),
-    /// What their collector last sent, for a host that has said no entries.
+    /// What their collector last sent, for a host that has said no entries. It
+    /// goes with collectors' output.
     Output(Value),
 }
 

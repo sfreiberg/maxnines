@@ -74,7 +74,8 @@ impl<'a> Reader<'a> {
         Ok((!said.is_empty()).then_some(said))
     }
 
-    /// What one of the host's collectors last sent.
+    /// What one of the host's collectors last sent, for a host that has said no
+    /// entries. It goes with collectors' output.
     pub async fn output(&self, collector: &str) -> Result<Option<Value>> {
         let metrics = &self.state.metrics;
         metrics
