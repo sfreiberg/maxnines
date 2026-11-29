@@ -1,10 +1,12 @@
 //! Whether a host's clock is kept in sync, as its time_sync collector last read.
 
 use anyhow::Result;
+use maxnines_collectors::time_sync::TIME_SYNC_DESCRIPTIONS;
+use maxnines_protocol::descriptions::names_of;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{Reader, text};
+use super::{Reader, Said, text};
 
 /// Whether a host's time service keeps its clock in sync, from the time_sync
 /// collector's newest reading.
@@ -39,11 +41,31 @@ impl TimeSync {
         })
     }
 
+    /// From what was last read of each of the clock's metrics, of which a system
+    /// reads only its own. Why they couldn't be read is what's going wrong
+    /// reading them.
+    fn said(said: &Said) -> Self {
+        Self {
+            synced: said.flag("time_sync.synced", &[]),
+            max_error_secs: said.number("time_sync.max_error", &[]),
+            offset_secs: said.number("time_sync.offset", &[]),
+            sources: said.count("time_sync.sources", &[]),
+            problem: said.error(&[]),
+        }
+    }
+
     pub async fn load(reader: &Reader<'_>) -> Result<Option<Self>> {
+        if let Some(said) = reader.said(&TIME_SYNC_METRICS).await? {
+            return Ok(Some(Self::said(&said)));
+        }
+        // Until every host says entries, one that hasn't is read from its
+        // collectors' output.
         let output = reader.output("time_sync").await?;
         Ok(output.as_ref().and_then(Self::of))
     }
 }
+
+const TIME_SYNC_METRICS: [&str; 4] = names_of(&TIME_SYNC_DESCRIPTIONS);
 
 #[cfg(test)]
 mod tests {

@@ -348,3 +348,83 @@ async fn whether_a_host_is_up_to_date_is_read_by_its_metrics_names() {
         .await;
     assert!(page.body.contains(locked));
 }
+
+#[tokio::test]
+async fn whether_a_hosts_clock_is_synced_is_read_by_its_metrics_names() {
+    let (server, _reader) = start_storing().await;
+    let (linux, windows) = (identity(), identity());
+    let mut linux_client = server.connect_approved(&linux, "web-1").await;
+    let mut windows_client = server.connect_approved(&windows, "win-1").await;
+
+    // A host that hasn't read its clock's sync has nothing to say of it.
+    say(
+        &mut linux_client,
+        vec![entry("cpu.usage", &[], lately(5), number("12.5"))],
+    )
+    .await;
+    assert_eq!(server.host_api(&linux, "time-sync").await, Value::Null);
+
+    // A kernel says whether it's synced and the most it could be out.
+    say(
+        &mut linux_client,
+        of_host(
+            lately(5),
+            vec![
+                ("time_sync.synced", flag(true)),
+                ("time_sync.max_error", number("0.25")),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        server.host_api(&linux, "time-sync").await,
+        json!({
+            "synced": true, "max_error_secs": 0.25, "offset_secs": null, "sources": null,
+            "problem": null,
+        })
+    );
+
+    // Windows with no time source isn't synced, and has nothing to be offset from.
+    say(
+        &mut windows_client,
+        of_host(
+            lately(5),
+            vec![
+                ("time_sync.synced", flag(false)),
+                ("time_sync.offset", Reading::Nothing),
+                ("time_sync.sources", number("0")),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        server.host_api(&windows, "time-sync").await,
+        json!({
+            "synced": false, "max_error_secs": null, "offset_secs": null, "sources": 0,
+            "problem": null,
+        })
+    );
+
+    // Why it couldn't be read is the problem, and what was read before isn't how
+    // things are.
+    let unreadable = "The Windows Time service is running, but its counters couldn't be read";
+    let failed = vec![
+        ("time_sync.synced", error(unreadable)),
+        ("time_sync.offset", error(unreadable)),
+        ("time_sync.sources", error(unreadable)),
+    ];
+    say(&mut windows_client, of_host(lately(2), failed)).await;
+    server.wait_for_error_count(&windows, 3).await;
+    assert_eq!(
+        server.host_api(&windows, "time-sync").await,
+        json!({
+            "synced": null, "max_error_secs": null, "offset_secs": null, "sources": null,
+            "problem": unreadable,
+        })
+    );
+    // Which says nothing of any other host.
+    assert_eq!(
+        server.host_api(&linux, "time-sync").await["synced"],
+        json!(true)
+    );
+}
