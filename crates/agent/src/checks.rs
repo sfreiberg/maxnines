@@ -24,7 +24,7 @@ use maxnines_protocol::{Check, CheckKind, LocalCheck, MAX_CHECK_NAME_LEN, is_che
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::background::{Background, FAILED_UNEXPECTEDLY, rows_of};
+use crate::background::{Background, FAILED_UNEXPECTEDLY};
 use crate::collector::Collector;
 
 /// How long a check gets to report once its own time limit is up.
@@ -187,8 +187,10 @@ pub fn load_check_definitions(definitions: &mut CheckDefinitions, folder: &Path)
     Ok(())
 }
 
+/// Each check's newest result, as the checks themselves give it, which is how the
+/// server keeps the results of the checks it runs too.
 pub struct CheckCollector {
-    background: Background,
+    background: Background<Value>,
 }
 
 /// A check ready to run, or why one the server asked for can't.
@@ -283,10 +285,6 @@ impl Collector for CheckCollector {
         "checks"
     }
 
-    fn collect(&mut self) -> Result<Value> {
-        Ok(self.background.rows())
-    }
-
     fn descriptions(&self) -> &'static [Description] {
         &CHECK
     }
@@ -296,16 +294,14 @@ impl Collector for CheckCollector {
     }
 
     fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(self
-            .background
-            .read(|result, time| self.entries(result, time)))
+        Ok(self.background.read(result_entries))
     }
+}
 
-    /// What one check found, or each of a list, as the checks themselves say it,
-    /// which the server says the same way of the checks it runs.
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        maxnines_checks::entries::entries(rows_of(output), time)
-    }
+/// What one check found, as the checks themselves say it, which the server says
+/// the same way of the checks it runs.
+fn result_entries(result: &Value, time: DateTime<Utc>) -> Vec<Entry> {
+    maxnines_checks::entries::entries(std::slice::from_ref(result), time)
 }
 
 #[cfg(test)]
@@ -347,18 +343,15 @@ mod tests {
             { "name": "nowhere", "up": 0, "error": "the agent's config has no check named that" },
             timed_out_report(&ping),
         ]);
-        let entries = collector.entries(&output, time());
-        assert_eq!(
-            entries,
-            maxnines_checks::entries::entries(rows_of(&output), time())
-        );
+        let results = output.as_array().unwrap();
+        let entries: Vec<Entry> = results
+            .iter()
+            .flat_map(|result| result_entries(result, time()))
+            .collect();
+        assert_eq!(entries, maxnines_checks::entries::entries(results, time()));
         assert!(!entries.is_empty());
         each_is_for_a_series(&entries);
         every_entry_is_for_its_metrics(&collector, &entries);
-        // One result alone, as each is published, is the same as in a list.
-        let one = collector.entries(&output[0], time());
-        assert_eq!(one, entries[..one.len()]);
-        assert_eq!(collector.entries(&Value::Null, time()), []);
     }
 
     #[test]
@@ -398,16 +391,14 @@ mod tests {
                 failed_report(&web, FAILED_UNEXPECTEDLY),
             ),
         };
-        assert_eq!(collector.collect().unwrap(), json!([known]));
-        let broke = read_after_breaking(&mut collector, |collector, time| {
-            collector.entries(&known, time)
-        });
+        assert_eq!(collector.background.newest(), [Some(known.clone())]);
+        let broke = read_after_breaking(&mut collector, |_, time| result_entries(&known, time));
         every_entry_is_for_its_metrics(&collector, &broke);
         // The metrics of its kind, as the run before said, each under its name.
         let metrics = |read: &[Entry]| -> Vec<String> {
             read.iter().map(|entry| entry.metric.clone()).collect()
         };
-        assert_eq!(metrics(&broke), metrics(&collector.entries(&known, time())));
+        assert_eq!(metrics(&broke), metrics(&result_entries(&known, time())));
         assert!(broke.iter().all(|entry| entry.series == ["site"]));
         let value = |metric: &str| {
             let entry = broke.iter().find(|entry| entry.metric == metric).unwrap();
@@ -421,10 +412,21 @@ mod tests {
     }
 
     #[test]
-    fn running_no_checks_collects_and_says_nothing() {
+    fn running_no_checks_says_nothing() {
         let mut collector = checking_nothing();
-        assert_eq!(collector.collect().unwrap(), json!([]));
         assert_eq!(collector.read(time()).unwrap(), []);
+    }
+
+    /// Each check's newest result, together.
+    fn results(collector: &CheckCollector) -> Value {
+        Value::Array(
+            collector
+                .background
+                .newest()
+                .into_iter()
+                .flatten()
+                .collect(),
+        )
     }
 
     #[test]
@@ -432,7 +434,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let target = listener.local_addr().unwrap().to_string();
         let check = Check::new("a", CheckKind::Tcp, &target);
-        let mut collector = CheckCollector::new(
+        let collector = CheckCollector::new(
             vec![check],
             &[],
             &CheckDefinitions::new(),
@@ -442,7 +444,7 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let output = collector.collect().unwrap();
+            let output = results(&collector);
             if output[0]["up"] == 1 {
                 break;
             }
@@ -465,7 +467,7 @@ mod tests {
         .unwrap();
         config.validate_sent().unwrap();
         let checks = config.collectors["checks"].checks.clone().unwrap();
-        let mut collector = CheckCollector::new(
+        let collector = CheckCollector::new(
             checks,
             &[],
             &CheckDefinitions::new(),
@@ -473,7 +475,7 @@ mod tests {
         )
         .unwrap();
 
-        let output = collect_until(&mut collector, |output| {
+        let output = collect_until(&collector, |output| {
             output
                 .as_array()
                 .is_some_and(|rows| rows.iter().any(|row| row["up"] == 1))
@@ -528,7 +530,7 @@ mod tests {
             interval: Some(Duration::from_secs(1)),
             ..Check::new("slow", CheckKind::Tcp, &target)
         };
-        let mut collector = CheckCollector::new(
+        let collector = CheckCollector::new(
             vec![fast, slow],
             &[],
             &CheckDefinitions::new(),
@@ -537,13 +539,13 @@ mod tests {
         .unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        while names(&collector.collect().unwrap()) != ["fast", "slow"] {
+        while names(&results(&collector)) != ["fast", "slow"] {
             assert!(Instant::now() < deadline, "the slow check never ran");
             thread::sleep(Duration::from_millis(5));
         }
         // Still there on later samples, though it hasn't run again.
         thread::sleep(Duration::from_millis(100));
-        assert_eq!(names(&collector.collect().unwrap()), ["fast", "slow"]);
+        assert_eq!(names(&results(&collector)), ["fast", "slow"]);
     }
 
     /// Somewhere to connect to that counts the connections.
@@ -781,10 +783,10 @@ mod tests {
         assert_eq!(bastion.private_key_file, Some(folder.path().join("key")));
     }
 
-    fn collect_until(collector: &mut CheckCollector, done: impl Fn(&Value) -> bool) -> Value {
+    fn collect_until(collector: &CheckCollector, done: impl Fn(&Value) -> bool) -> Value {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let output = collector.collect().unwrap();
+            let output = results(collector);
             if done(&output) {
                 return output;
             }
@@ -804,11 +806,11 @@ mod tests {
             },
             LocalCheck::new("nowhere"),
         ];
-        let mut collector =
+        let collector =
             CheckCollector::new(Vec::new(), &local, &definitions, Duration::from_millis(50))
                 .unwrap();
 
-        let output = collect_until(&mut collector, |output| {
+        let output = collect_until(&collector, |output| {
             output.as_array().is_some_and(|rows| rows.len() == 2)
         });
         let row = |name: &str| {

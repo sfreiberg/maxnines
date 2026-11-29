@@ -457,41 +457,6 @@ impl<T: Clone + Send + 'static> Background<T> {
     }
 }
 
-/// What only a collector that still collects asks of its items.
-impl Background<Value> {
-    /// Every item's rows together, a list's items each a row of their own. Null
-    /// until something has a result, unless there's nothing to wait for.
-    pub fn rows(&self) -> Value {
-        let results = self.lock();
-        let values = || {
-            results
-                .iter()
-                .map(|kept| kept.value.as_ref().unwrap_or(&Value::Null))
-        };
-        if !results.is_empty() && values().all(Value::is_null) {
-            return Value::Null;
-        }
-        let mut rows = Vec::new();
-        for value in values() {
-            match value {
-                Value::Null => {}
-                Value::Array(items) => rows.extend(items.iter().cloned()),
-                row => rows.push(row.clone()),
-            }
-        }
-        Value::Array(rows)
-    }
-}
-
-/// The rows of one result: a list's items, or the one row it is.
-pub fn rows_of(result: &Value) -> &[Value] {
-    match result {
-        Value::Null => &[],
-        Value::Array(rows) => rows,
-        row => std::slice::from_ref(row),
-    }
-}
-
 impl<T> Drop for Background<T> {
     fn drop(&mut self) {
         for task in &self.tasks {
@@ -1205,21 +1170,6 @@ mod tests {
         assert_eq!(background.newest()[0], None);
         let fast = background.newest()[1].clone();
         assert!(fast.as_ref().and_then(Value::as_u64).unwrap() >= 1);
-    }
-
-    #[test]
-    fn rows_from_every_item_go_together() {
-        let mut background = Background::new();
-        let every = Duration::from_secs(3600);
-        background
-            .constant(json!([{ "name": "a" }, { "name": "b" }]), every)
-            .unwrap();
-        background.constant(json!({ "name": "c" }), every).unwrap();
-        background.constant(Value::Null, every).unwrap();
-        assert_eq!(
-            background.rows(),
-            json!([{ "name": "a" }, { "name": "b" }, { "name": "c" }])
-        );
     }
 
     /// On a paused clock, so a busy host can't change what's measured.
