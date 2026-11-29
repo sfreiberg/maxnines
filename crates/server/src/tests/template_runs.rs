@@ -14,38 +14,24 @@ const STOCK: &str = r#"template "stock" {
   }
 }"#;
 
-/// Waits until what's kept of what's going wrong on `host` is as `wanted` says.
-async fn wait_for_errors(
-    database: &crate::models::Database,
-    host: &str,
-    wanted: impl Fn(&[(String, String)]) -> bool,
-) -> Vec<(String, String)> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let kept: Vec<(String, String)> = database
-            .template_errors(Some(host), None)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|error| (error.part, error.message))
-            .collect();
-        if wanted(&kept) {
-            return kept;
-        }
-        assert!(std::time::Instant::now() < deadline, "{kept:?}");
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+/// A sample of what a run of the `orders` query said for each database, read and
+/// sent at `time`.
+fn orders(time: Timestamp, said: &[(&str, maxnines_protocol::entries::Reading)]) -> AgentMessage {
+    let said = said
+        .iter()
+        .map(|(database, reading)| {
+            super::entries::entry("stock.waiting", &[database], time, reading.clone())
+        })
+        .collect();
+    super::entries::entries(time, said)
 }
 
-fn errors_sample(time: Timestamp, said: Value) -> AgentMessage {
-    AgentMessage::collected(Sample {
-        time,
-        metrics: BTreeMap::from([("template_errors".to_string(), said)]),
-    })
-}
-
+/// What goes wrong reading a template's metrics is shown where it runs, under the
+/// part that reads them, for as long as that part runs there.
 #[tokio::test]
-async fn what_goes_wrong_is_kept_shown_where_each_template_runs_and_forgotten() {
+async fn what_goes_wrong_is_kept_and_shown_where_each_template_runs() {
+    use super::entries::{error, number};
+
     let server = start_with_metrics().await;
     let host = identity();
     let mut client = server.connect_approved(&host, "db-1").await;
@@ -64,14 +50,9 @@ async fn what_goes_wrong_is_kept_shown_where_each_template_runs_and_forgotten() 
     TestServer::next_config(&mut client).await;
 
     let time = crate::times::now() - TimeDelta::seconds(10);
-    let broken = json!([{
-        "template": "stock",
-        "database": "a",
-        "errors": { "query orders": "relation \"orders\" does not exist" },
-    }]);
-    send(&mut client, &errors_sample(time, broken)).await;
-    wait_for_errors(database, &host.id(), |kept| kept.len() == 1).await;
-    let since = database.template_errors(None, Some(id)).await.unwrap()[0].since;
+    let missing = "relation \"orders\" does not exist";
+    send(&mut client, &orders(time, &[("a", error(missing))])).await;
+    wait_for_metric_errors(database, &host.id(), |kept| kept.len() == 1).await;
 
     // Where it runs, on the template's page and the host's, and through the API.
     let mut browser = Browser::default();
@@ -84,7 +65,6 @@ async fn what_goes_wrong_is_kept_shown_where_each_template_runs_and_forgotten() 
         "<code>b</code>",
         "query orders",
         "relation &quot;orders&quot; does not exist",
-        "discover server",
     ] {
         assert!(page.body.contains(expected), "{expected}\n{}", page.body);
     }
@@ -99,91 +79,70 @@ async fn what_goes_wrong_is_kept_shown_where_each_template_runs_and_forgotten() 
     assert!(page.body.contains("does not exist"));
     assert!(page.has_only_our_scripts());
 
-    let path = format!("/api/v1/templates/{id}/runs");
-    let runs = json_body(&server.http("GET", &path, Some(&server.api_key)).await);
-    assert_eq!(runs.as_array().unwrap().len(), 2, "{runs}");
-    assert_eq!(runs[0]["database"], "a");
-    assert_eq!(runs[0]["queries"], json!(["orders"]));
-    assert_eq!(runs[0]["errors"][0]["part"], "query orders");
-    let path = format!("/api/v1/hosts/{}/templates", host.id());
-    let on_host = json_body(&server.http("GET", &path, Some(&server.api_key)).await);
-    assert_eq!(on_host, runs);
+    let runs = async || {
+        let path = format!("/api/v1/templates/{id}/runs");
+        let runs = json_body(&server.http("GET", &path, Some(&server.api_key)).await);
+        let path = format!("/api/v1/hosts/{}/templates", host.id());
+        let on_host = json_body(&server.http("GET", &path, Some(&server.api_key)).await);
+        assert_eq!(on_host, runs);
+        runs
+    };
+    let shown = runs().await;
+    assert_eq!(shown.as_array().unwrap().len(), 2, "{shown}");
+    assert_eq!(shown[0]["database"], "a");
+    assert_eq!(shown[0]["queries"], json!(["orders"]));
+    assert_eq!(shown[0]["errors"][0]["part"], "query orders");
+    assert_eq!(shown[0]["errors"][0]["since"], json!(time));
 
-    // The same said again keeps when it began; something else is new.
-    let same = json!([{
-        "template": "stock",
-        "database": "a",
-        "errors": {
-            "query orders": "relation \"orders\" does not exist",
-            "discover server": "permission denied",
-        },
-    }]);
-    send(
-        &mut client,
-        &errors_sample(time + TimeDelta::seconds(2), same),
-    )
-    .await;
-    let kept = wait_for_errors(database, &host.id(), |kept| kept.len() == 2).await;
-    assert!(kept.contains(&(
-        "discover server".to_string(),
-        "permission denied".to_string()
-    )));
-    let errors = database.template_errors(None, Some(id)).await.unwrap();
-    let orders = errors.iter().find(|e| e.part == "query orders").unwrap();
-    assert_eq!(orders.since, since);
-
-    // A sample kept while the agent was away, older than what's kept, changes
-    // nothing. Jobs are done in order, so once the next is in, it was skipped.
-    let old = json!([{ "template": "stock", "database": "a", "errors": {} }]);
-    send(
-        &mut client,
-        &errors_sample(time + TimeDelta::seconds(1), old),
-    )
-    .await;
-    let refused =
-        json!([{ "template": "stock", "database": "b", "errors": { "connecting": "refused" } }]);
-    send(
-        &mut client,
-        &errors_sample(time + TimeDelta::seconds(3), refused),
-    )
-    .await;
-    wait_for_errors(database, &host.id(), |kept| kept.len() == 3).await;
+    // The same said again keeps when it began. One sent late, read before what's
+    // kept, changes nothing, and once something sent after it is kept, it was
+    // skipped.
+    let again = time + TimeDelta::seconds(2);
+    send(&mut client, &orders(again, &[("a", error(missing))])).await;
+    let late = time + TimeDelta::seconds(1);
+    send(&mut client, &orders(late, &[("a", number("3"))])).await;
+    let refused = "connection refused";
+    let then = time + TimeDelta::seconds(3);
+    send(&mut client, &orders(then, &[("b", error(refused))])).await;
+    let kept = wait_for_metric_errors(database, &host.id(), |kept| kept.len() == 2).await;
+    assert_eq!(
+        kept,
+        [
+            wrong("stock.waiting", "a", missing),
+            wrong("stock.waiting", "b", refused),
+        ]
+    );
+    let errors = database.metric_errors(&host.id()).await.unwrap();
+    assert_eq!(errors[0].since, time);
 
     // A newer one saying all's well clears it.
-    let clear = json!([{ "template": "stock", "database": "a", "errors": {} }]);
-    send(
-        &mut client,
-        &errors_sample(time + TimeDelta::seconds(4), clear),
-    )
-    .await;
-    let kept = wait_for_errors(database, &host.id(), |kept| kept.len() == 1).await;
-    assert_eq!(kept, [("connecting".to_string(), "refused".to_string())]);
+    let well = time + TimeDelta::seconds(4);
+    send(&mut client, &orders(well, &[("a", number("3"))])).await;
+    let kept = wait_for_metric_errors(database, &host.id(), |kept| kept.len() == 1).await;
+    assert_eq!(kept, [wrong("stock.waiting", "b", refused)]);
 
-    // What's said of a database the agent isn't sent is let go, and what's said of
-    // one it no longer reads is forgotten.
-    let other = json!([{ "template": "stock", "database": "c", "errors": { "connecting": "no" } }]);
-    send(
-        &mut client,
-        &errors_sample(time + TimeDelta::seconds(5), other),
-    )
-    .await;
-    let again = json!([{ "template": "stock", "database": "b", "errors": { "connecting": "refused again" } }]);
-    send(
-        &mut client,
-        &errors_sample(time + TimeDelta::seconds(6), again),
-    )
-    .await;
-    let kept = wait_for_errors(database, &host.id(), |kept| {
-        kept.iter().any(|(_, message)| message == "refused again")
-    })
-    .await;
-    assert_eq!(kept.len(), 1, "{kept:?}");
+    // What's said of a database the agent isn't sent is never shown, and nor is
+    // what's said of one it no longer reads, as nothing that runs says what's
+    // become of it.
+    let other = time + TimeDelta::seconds(5);
+    send(&mut client, &orders(other, &[("c", error("no"))])).await;
+    wait_for_metric_errors(database, &host.id(), |kept| kept.len() == 2).await;
+    let shown = runs().await;
+    assert_eq!(shown.as_array().unwrap().len(), 2, "{shown}");
+    assert_eq!(shown[0]["database"], "b", "{shown}");
+    assert_eq!(shown[0]["errors"][0]["message"], refused, "{shown}");
+    assert_eq!(shown[1]["errors"], json!([]), "{shown}");
     let fewer = AgentMessage::Facts {
         facts: json!({ "agent": { "databases": { "a": "postgres" } } }),
     };
     send(&mut client, &fewer).await;
     TestServer::next_config(&mut client).await;
-    wait_for_errors(database, &host.id(), <[_]>::is_empty).await;
+    let shown = runs().await;
+    assert_eq!(shown.as_array().unwrap().len(), 1, "{shown}");
+    assert_eq!(shown[0]["database"], "a", "{shown}");
+    assert_eq!(shown[0]["errors"], json!([]), "{shown}");
+    let page = browser.get(&server, &format!("/hosts/{}", host.id())).await;
+    assert!(!page.body.contains(refused), "{}", page.body);
 }
 
 /// A save that fails partway leaves what was kept before as it was, rather than

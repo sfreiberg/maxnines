@@ -36,7 +36,7 @@ use futures_util::{SinkExt, StreamExt};
 use maxnines_protocol::auth::Identity;
 use maxnines_protocol::entries::Reading;
 use maxnines_protocol::{
-    AgentConfig, AgentMessage, EitherSample, RegistrationStatus, Sample, ServerMessage,
+    AgentConfig, AgentMessage, EitherSample, RegistrationStatus, ServerMessage,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
