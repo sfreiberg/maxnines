@@ -32,7 +32,10 @@ use super::shared::{
     MAX_NAME_BYTES, MAX_SERIES_PER_HOST, StoredSeries, labels_key, rebuilt_output, shortened,
     top_of,
 };
-use super::{CollectorStats, MetricsReader, NewSample, Said, Store, StoreStats, can_store};
+use super::{
+    CollectorStats, Current, MetricsReader, NewSample, Said, Store, StoreStats, StoredMetric,
+    can_store,
+};
 use crate::calculations::{Calculation, CalculationQuery, SMALLEST_STEP, numbered};
 use crate::catalog::SharedCatalog;
 use crate::metrics::{
@@ -1854,6 +1857,14 @@ impl MetricsReader for ClickHouseReader {
         result.series.sort_by(|a, b| a.name.cmp(&b.name));
         result.hidden = total.saturating_sub(result.series.len());
         Ok(result)
+    }
+
+    fn current(&self, host_id: &str, metrics: &[&Metric]) -> Result<Vec<Current>> {
+        entry_reads::current(&self.client, host_id, metrics)
+    }
+
+    fn stored_metrics(&self, host_id: &str) -> Result<Vec<StoredMetric>> {
+        entry_reads::stored_metrics(&self.client, host_id)
     }
 
     fn series_count(&self) -> Result<u64> {

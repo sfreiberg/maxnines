@@ -9,8 +9,10 @@ use clickhouse::serde::chrono::datetime64::millis;
 use clickhouse::{Client, Row};
 use serde::Deserialize;
 
+use super::super::entries::Kind;
 use super::super::rollups::{RATE_LEAD, Tier};
-use super::{LARGEST_VALUE, moment, quoted, time_between, wait};
+use super::super::{Current, CurrentValue, StoredMetric};
+use super::{LARGEST_VALUE, MAX_QUERY_BYTES, moment, quoted, time_between, wait};
 use crate::metrics::{Metric, NewestReading, StoredKind};
 use crate::times::Timestamp;
 
@@ -274,4 +276,109 @@ impl Read {
             })
             .collect())
     }
+}
+
+#[derive(Row, Deserialize)]
+struct CurrentRow {
+    metric: String,
+    series: Vec<String>,
+    #[serde(with = "millis")]
+    time: Timestamp,
+    number: Option<f64>,
+    flag: Option<bool>,
+    text: Option<String>,
+}
+
+#[derive(Row, Deserialize)]
+struct StoredRow {
+    name: String,
+    kinds: Vec<String>,
+}
+
+/// What each series of these metrics was last read as on one host, by the metrics'
+/// names, from the table of latest readings. A series is left out when its metric's
+/// newest run didn't have it, a run being the host's every series of the metric or,
+/// for a metric read an item at a time, the ones under one first value.
+pub(super) fn current(client: &Client, host: &str, metrics: &[&Metric]) -> Result<Vec<Current>> {
+    if metrics.is_empty() {
+        return Ok(Vec::new());
+    }
+    let listed = |metrics: Vec<&&Metric>| {
+        let names: Vec<String> = metrics.iter().map(|metric| quoted(&metric.name)).collect();
+        names.join(", ")
+    };
+    let read_by_item = |metric: &&&Metric| {
+        let stored = metric.stored.as_ref();
+        stored.is_some_and(|stored| stored.per_item)
+    };
+    let by_item = listed(metrics.iter().filter(read_by_item).collect());
+    // A series with no values is told from one whose first is empty.
+    let item = if by_item.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ", if(metric IN ({by_item}), series[1], ''),
+               metric IN ({by_item}) AND empty(series)"
+        )
+    };
+    let sql = format!(
+        "SELECT metric, series, time, number, flag, text FROM (
+             SELECT metric, series, time, number, flag, text,
+                    max(time) OVER (PARTITION BY metric {item}) AS run
+             FROM entry_latest FINAL
+             WHERE metric IN ({names}) AND host_id = {host}
+         )
+         WHERE time = run",
+        names = listed(metrics.iter().collect()),
+        host = quoted(host),
+    );
+    // Naming every metric of a page can be longer than ClickHouse's default.
+    let rows: Vec<CurrentRow> = wait(
+        client
+            .query_raw(&sql)
+            .with_setting("max_query_size", MAX_QUERY_BYTES)
+            .fetch_all(),
+    )?;
+    let mut current: Vec<Current> = rows
+        .into_iter()
+        .map(|row| Current {
+            metric: row.metric,
+            series: row.series,
+            time: row.time,
+            value: match (row.number, row.flag, row.text) {
+                (Some(number), ..) => CurrentValue::Number(number),
+                (None, Some(flag), _) => CurrentValue::Flag(flag),
+                (None, None, Some(text)) => CurrentValue::Text(text),
+                (None, None, None) => CurrentValue::Nothing,
+            },
+        })
+        .collect();
+    current.sort_by(|a, b| (&a.metric, &a.series).cmp(&(&b.metric, &b.series)));
+    Ok(current)
+}
+
+/// The metrics a host has sent entries for, in order of name, each with what its
+/// values are once it's had one. A number that's had a fraction has two kinds
+/// stored, which are both numbers.
+pub(super) fn stored_metrics(client: &Client, host: &str) -> Result<Vec<StoredMetric>> {
+    let sql = format!(
+        "SELECT stored.metric AS name, groupUniqArray(kinds.kind) AS kinds
+         FROM (SELECT DISTINCT metric FROM entry_latest WHERE host_id = {host}) AS stored
+         LEFT JOIN entry_metrics AS kinds ON kinds.metric = stored.metric
+         GROUP BY name
+         ORDER BY name",
+        host = quoted(host),
+    );
+    let rows: Vec<StoredRow> = wait(client.query_raw(&sql).fetch_all())?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let kinds = row.kinds.iter().filter_map(|kind| Kind::parse(kind));
+            let kind = kinds.reduce(|known, kind| known.with(kind).unwrap_or(known));
+            StoredMetric {
+                name: row.name,
+                kind: kind.map(Kind::stored),
+            }
+        })
+        .collect())
 }
