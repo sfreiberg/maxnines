@@ -70,14 +70,19 @@ async fn wait_for_kind(server: &TestServer, host: &Identity, kind: &str) -> Vec<
     }
 }
 
+/// A sample that says when the host started, as its host collector does.
 fn with_boot(booted_at: Timestamp) -> AgentMessage {
-    AgentMessage::collected(Sample {
-        time: crate::times::now(),
-        metrics: BTreeMap::from([(
-            "host".to_string(),
-            json!({ "uptime_secs": 60, "booted_at": booted_at }),
-        )]),
-    })
+    use super::entries::{entries, entry, number, text};
+
+    // No two of a host's samples are sent at the same moment.
+    static SENT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let nth = SENT.fetch_add(1, Ordering::Relaxed);
+    let time = crate::times::now() + TimeDelta::milliseconds(nth);
+    let said = vec![
+        entry("host.uptime", &[], time, number("60")),
+        entry("host.booted_at", &[], time, text(&booted_at.to_rfc3339())),
+    ];
+    entries(time, said)
 }
 
 /// When a host started, this long ago, to the second as systems say.
