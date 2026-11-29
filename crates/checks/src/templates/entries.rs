@@ -1,7 +1,8 @@
 //! What reading a database for a template says, as entries. A template's metric is
 //! `<its key>.<column>`, and a series is the database it's read for, then the row's
 //! labels in the order the query names them, so nothing here is ever said of every
-//! database at once.
+//! database at once. A row with nothing for a label is still a series of its own,
+//! with an empty value there, and not the database's.
 //!
 //! Each run of a query says something of every column it's known to read: what a
 //! row had, nothing for a NULL or for a run that gave no rows, or why it failed, on
@@ -140,7 +141,7 @@ pub fn read(
                 continue;
             }
             if let Some(metric) = metric(template, name) {
-                entries.read(&metric, &series, &value(cell));
+                entries.read_row(&metric, &series, &value(cell));
             }
         }
     }
@@ -384,14 +385,28 @@ mod tests {
         );
     }
 
-    /// A row whose label is empty can't be told from the database alone, so it's
-    /// left out, and a column only it had is still said something of.
+    /// As PostgreSQL's row for what belongs to no database, whose `datname` is
+    /// NULL: a series of its own, which isn't the database's.
     #[test]
-    fn a_column_no_series_has_is_nothing_for_the_database() {
+    fn a_row_whose_label_is_empty_is_a_series_of_its_own() {
         let query = query(&["name"], &[]);
-        let rows = [row(&[("name", Cell::Null), ("size", Cell::Number(1.0))])];
-        let entries = read("pg", "main", &query, &rows, &names(&["size"]), time());
-        assert_eq!(entries, [nothing("pg.size", &["main"], time())]);
+        let rows = [
+            row(&[("name", Cell::Null), ("size", Cell::Number(1.0))]),
+            row(&[("name", Cell::Text("app".into())), ("size", Cell::Null)]),
+        ];
+        let columns = names(&["size", "age"]);
+        let entries = read("pg", "main", &query, &rows, &columns, time());
+        assert_eq!(entries[0].series, ["main", ""]);
+        assert_ne!(entries[0].series, ["main"]);
+        assert_eq!(
+            said(&entries),
+            all(&[
+                ("pg.size[main, ]", json!(1.0)),
+                ("pg.size[main, app]", Value::Null),
+                // A column no row had is still nothing for the database.
+                ("pg.age[main]", Value::Null),
+            ])
+        );
     }
 
     #[test]

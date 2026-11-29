@@ -399,6 +399,20 @@ fn a_series_is_its_labels_values_in_the_order_the_server_names_them() {
     );
 }
 
+/// An instance its pattern gives nothing for one group of is still a series of
+/// its own, with nothing there, rather than left out.
+#[test]
+fn an_instance_with_nothing_for_a_label_is_a_series_of_its_own() {
+    let work = block(
+        Instances::Pattern(r"^(?<site>[a-z]+)(?:_(?<app>[a-z]+))?$".to_string()),
+        vec![metric("requests", "Requests")],
+    );
+    let read = readings(&[("Requests", &[("shop_cart", 2.0), ("blog", 1.0)])]);
+    let entries = entries("iis", &work, Ok(&read), &[], time());
+    let series: Vec<&[String]> = entries.iter().map(|entry| &entry.series[..]).collect();
+    assert_eq!(series, [&["shop", "cart"][..], &["blog", ""]]);
+}
+
 #[test]
 fn a_block_with_no_instances_says_nothing_of_each_metric() {
     let work = block(

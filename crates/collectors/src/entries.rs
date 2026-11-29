@@ -58,7 +58,22 @@ impl Entries {
     /// for it. A metric that's a yes or a no says true or false, whether it was read
     /// as that or as 1 or 0.
     pub fn read(&mut self, metric: &str, series: &[&str], value: &Value) {
-        let reading = match value {
+        let reading = self.reading_of(metric, value);
+        self.put(metric, series, reading);
+    }
+
+    /// As [`Self::read`], for a series that's a row's labels rather than an item's
+    /// name: a label with no value is still one of the row's labels, so the row
+    /// is kept, as the series it is. A query's row with a NULL for its one label
+    /// is `["main", ""]`, which isn't the database's own `["main"]`.
+    pub fn read_row(&mut self, metric: &str, series: &[&str], value: &Value) {
+        let reading = self.reading_of(metric, value);
+        self.put_row(metric, series, reading);
+    }
+
+    /// What a value that was read says, for a metric.
+    fn reading_of(&self, metric: &str, value: &Value) -> Reading {
+        match value {
             Value::Number(number) if self.is_yes_or_no(metric) => {
                 Reading::Value(EntryValue::Bool(number.as_f64() != Some(0.0)))
             }
@@ -68,8 +83,7 @@ impl Entries {
                 Reading::Value(EntryValue::Text(text.clone()))
             }
             Value::String(_) | Value::Null | Value::Array(_) | Value::Object(_) => Reading::Nothing,
-        };
-        self.put(metric, series, reading);
+        }
     }
 
     /// Whether a metric is a yes or a no, as its collector says.
@@ -80,11 +94,13 @@ impl Entries {
     /// A number worked out from what was read, or nothing for one that can't be,
     /// such as a share of nothing.
     pub fn number(&mut self, metric: &str, series: &[&str], value: Option<f64>) {
-        let reading = match value.and_then(Number::from_f64) {
-            Some(number) => Reading::Value(EntryValue::Number(number)),
-            None => Reading::Nothing,
-        };
-        self.put(metric, series, reading);
+        self.put(metric, series, number_read(value));
+    }
+
+    /// As [`Self::number`], for a series that's a row's labels, which is kept
+    /// though a label has no value, as [`Self::read_row`] keeps one.
+    pub fn number_row(&mut self, metric: &str, series: &[&str], value: Option<f64>) {
+        self.put_row(metric, series, number_read(value));
     }
 
     /// The reading worked and had nothing for this metric.
@@ -125,15 +141,21 @@ impl Entries {
         }
     }
 
+    /// An entry for a series named by an item's name, or by nothing. An item with
+    /// an empty name can't be told from the others, so it has no entry.
     fn put(&mut self, metric: &str, series: &[&str], reading: Reading) {
+        if series.iter().any(|value| value.trim().is_empty()) {
+            return;
+        }
+        self.put_row(metric, series, reading);
+    }
+
+    /// An entry for a series as it's given, empty values and all.
+    fn put_row(&mut self, metric: &str, series: &[&str], reading: Reading) {
         debug_assert!(
             maxnines_protocol::entries::is_metric_name(metric),
             "{metric}"
         );
-        // A series with an empty name would be read as no series at all.
-        if series.iter().any(|value| value.trim().is_empty()) {
-            return;
-        }
         let series: Vec<String> = series.iter().map(|value| value.to_string()).collect();
         // Looked up by the name as it's given, which is only kept the first time
         // the metric is said.
@@ -183,6 +205,15 @@ impl Entries {
 
     pub fn done(self) -> Vec<Entry> {
         self.entries
+    }
+}
+
+/// A number worked out from what was read, as an entry says it: nothing for one
+/// that can't be a number, such as a share of nothing.
+fn number_read(value: Option<f64>) -> Reading {
+    match value.and_then(Number::from_f64) {
+        Some(number) => Reading::Value(EntryValue::Number(number)),
+        None => Reading::Nothing,
     }
 }
 
@@ -480,6 +511,34 @@ mod tests {
 
     use super::testing::*;
     use super::*;
+
+    /// An item with no name has no entry, and a row keeps its place though one of
+    /// its labels has no value: it's a series of its own, not the one above it.
+    #[test]
+    fn a_rows_series_keeps_a_label_with_no_value_and_an_items_does_not() {
+        let mut entries = Entries::undescribed(time());
+        entries.read("pg.size", &["main", ""], &json!(1));
+        entries.number("pg.size", &["main", " "], Some(2.0));
+        assert_eq!(entries.done(), []);
+
+        let mut entries = Entries::undescribed(time());
+        entries.read_row("pg.size", &["main", ""], &json!(1));
+        entries.number_row("pg.rate", &["main", ""], Some(2.0));
+        entries.read_row("pg.size", &["main"], &json!(3));
+        // Still one entry for a metric and series.
+        entries.read_row("pg.size", &["main", ""], &json!(4));
+        let entries = entries.done();
+        let series: Vec<&[String]> = entries.iter().map(|entry| &entry.series[..]).collect();
+        assert_eq!(series, [&["main", ""][..], &["main", ""], &["main"]]);
+        assert_eq!(
+            said(&entries),
+            [
+                ("pg.size[main, ]".to_string(), json!(1)),
+                ("pg.rate[main, ]".to_string(), json!(2.0)),
+                ("pg.size[main]".to_string(), json!(3)),
+            ]
+        );
+    }
 
     #[test]
     fn a_yes_or_no_says_true_or_false_however_it_was_read() {

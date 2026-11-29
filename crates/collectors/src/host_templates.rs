@@ -292,7 +292,7 @@ pub fn entries(
                 .iter()
                 .map(|label| found.get(label).map_or("", String::as_str))
                 .collect();
-            entries.number(name, &series, values.get(&metric.key).copied());
+            entries.number_row(name, &series, values.get(&metric.key).copied());
         }
     }
     // No instances, or none with anything for a metric.
