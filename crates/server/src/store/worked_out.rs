@@ -25,7 +25,7 @@ use super::{
     Current, LatestPoint, LatestQuery, MetricsReader, PointsQuery, StoreStats, StoredMetric,
     StoredPoint,
 };
-use crate::calculations::CalculationQuery;
+use crate::calculations::{Calculation, CalculationQuery, SMALLEST_STEP};
 use crate::metrics::{
     Input, LastSample, Metric, NewestReading, Point, Series, SeriesQuery, SeriesResult, StoredKind,
     Trend, WorkedOut,
@@ -356,12 +356,7 @@ fn charted(
     only: Option<&str>,
     flag: bool,
 ) -> SeriesResult {
-    struct Charted {
-        name: String,
-        overall: f64,
-        points: Vec<Point>,
-    }
-    let mut series: Vec<Charted> = Vec::new();
+    let mut series: Vec<Line> = Vec::new();
     for ((_, name), cells) in cells {
         if only.is_some_and(|only| only != name) {
             continue;
@@ -370,43 +365,118 @@ fn charted(
             continue;
         };
         let mut overall = Span::of(first);
-        let mut buckets: BTreeMap<Timestamp, Span> = BTreeMap::new();
-        for (index, cell) in cells.iter().enumerate() {
-            if index > 0 {
-                overall.add(cell);
-            }
-            buckets
-                .entry(bucket_of(cell.time, step))
-                .and_modify(|span| span.add(cell))
-                .or_insert_with(|| Span::of(cell));
-        }
-        let points = buckets.into_iter().map(|(time, span)| Point {
-            time,
-            avg: span.mean(flag),
-            min: span.low,
-            max: span.high,
-        });
-        series.push(Charted {
+        cells[1..].iter().for_each(|cell| overall.add(cell));
+        let points = bucketed(&cells, step)
+            .into_iter()
+            .map(|(time, span)| Point {
+                time,
+                avg: span.mean(flag),
+                min: span.low,
+                max: span.high,
+            });
+        series.push(Line {
             name,
             overall: overall.mean(flag),
             points: points.collect(),
         });
     }
-    // One that stayed at zero is still shown, after the busier ones.
-    series.sort_by(|a, b| b.overall.total_cmp(&a.overall).then(a.name.cmp(&b.name)));
-    let hidden = series.len().saturating_sub(max_series);
-    series.truncate(max_series);
-    series.sort_by(|a, b| a.name.cmp(&b.name));
+    highest(series, max_series)
+}
+
+/// A line of a chart, with what it comes to over the whole chart.
+struct Line {
+    name: String,
+    overall: f64,
+    points: Vec<Point>,
+}
+
+/// One series' cells put together into each span of `step`.
+fn bucketed(cells: &[Cell], step: TimeDelta) -> BTreeMap<Timestamp, Span> {
+    let mut buckets: BTreeMap<Timestamp, Span> = BTreeMap::new();
+    for cell in cells {
+        buckets
+            .entry(bucket_of(cell.time, step))
+            .and_modify(|span| span.add(cell))
+            .or_insert_with(|| Span::of(cell));
+    }
+    buckets
+}
+
+/// The `keep` lines that come to the most, in order of name, with how many were
+/// left out. One that stayed at zero is still shown, after the busier ones.
+fn highest(mut lines: Vec<Line>, keep: usize) -> SeriesResult {
+    lines.sort_by(|a, b| b.overall.total_cmp(&a.overall).then(a.name.cmp(&b.name)));
+    let hidden = lines.len().saturating_sub(keep);
+    lines.truncate(keep);
+    lines.sort_by(|a, b| a.name.cmp(&b.name));
     SeriesResult {
-        series: series
+        series: lines
             .into_iter()
-            .map(|series| Series {
-                name: series.name,
-                points: series.points,
+            .map(|line| Series {
+                name: line.name,
+                points: line.points,
             })
             .collect(),
         hidden,
     }
+}
+
+/// Hosts' series combined into lines, as a store combines a stored metric's. Each
+/// series is put together within a moment of `step` first, so a host that's read
+/// more often doesn't count for more, and then counts towards the line of each
+/// group its host is in, or towards its own name's line. A moment still filling up
+/// is left out, as it would look like hosts disappearing. Each point's average,
+/// lowest and highest are all the combined value.
+fn combined(
+    cells: &BTreeMap<SeriesKey, Vec<Cell>>,
+    query: &CalculationQuery,
+    step: TimeDelta,
+    flag: bool,
+) -> SeriesResult {
+    let mut lines: BTreeMap<&str, BTreeMap<Timestamp, Vec<f64>>> = BTreeMap::new();
+    for ((host_id, series), cells) in cells {
+        let moments = bucketed(cells, step);
+        for member in query.members.iter().filter(|m| m.host_id == *host_id) {
+            let line = match query.by_series {
+                true => series.as_str(),
+                false => member.group.as_str(),
+            };
+            for (moment, span) in &moments {
+                if *moment + step <= query.range.to {
+                    let values = lines.entry(line).or_default().entry(*moment);
+                    values.or_default().push(span.mean(flag));
+                }
+            }
+        }
+    }
+    let combine = |values: &[f64]| match query.calculation {
+        Calculation::Avg => values.iter().sum::<f64>() / values.len() as f64,
+        Calculation::Sum => values.iter().sum(),
+        Calculation::Min => values.iter().copied().fold(f64::INFINITY, f64::min),
+        Calculation::Max => values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        Calculation::Count => values.len() as f64,
+    };
+    let lines = lines.into_iter().map(|(name, moments)| {
+        let points: Vec<Point> = moments
+            .into_iter()
+            .map(|(time, values)| {
+                let value = combine(&values);
+                Point {
+                    time,
+                    avg: value,
+                    min: value,
+                    max: value,
+                }
+            })
+            .collect();
+        let overall = points.iter().map(|point| point.avg).sum::<f64>() / points.len() as f64;
+        Line {
+            name: name.to_string(),
+            overall,
+            points,
+        }
+    });
+    highest(lines.collect(), query.max_lines)
 }
 
 impl MetricsReader for WorkedOutReader {
@@ -487,7 +557,18 @@ impl MetricsReader for WorkedOutReader {
     }
 
     fn calculate(&self, query: &CalculationQuery) -> Result<SeriesResult> {
-        self.stored.calculate(query)
+        let Some(worked) = Worked::of(&query.metric) else {
+            return self.stored.calculate(query);
+        };
+        let range = query.range;
+        let step = range.step.max(SMALLEST_STEP);
+        let hosts: Vec<&str> = query.members.iter().map(|m| m.host_id.as_str()).collect();
+        match self.cells(&worked, Some(&hosts), (range.from, range.to))? {
+            Some(cells) => Ok(combined(&cells, query, step, worked.flag)),
+            // What the server worked out as collectors' output arrived is stored
+            // under the metric's own name, and read as any metric is.
+            None => self.stored.calculate(query),
+        }
     }
 
     fn current(&self, host_id: &str, metrics: &[&Metric]) -> Result<Vec<Current>> {

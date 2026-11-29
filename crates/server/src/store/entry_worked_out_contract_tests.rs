@@ -607,3 +607,133 @@ fn a_trend_needs_two_worked_out_values_at_different_times() {
     // From 80 to 60 in 15 seconds.
     assert!((trend.slope_per_sec + 20.0 / 15.0).abs() < 1e-9, "{trend:?}");
 }
+
+/// A calculation over the first hour of 1970, a minute at a time, keeping 8 lines.
+fn combining(
+    metric: &Metric,
+    calculation: Calculation,
+    members: &[(&str, &str)],
+    by_series: bool,
+) -> CalculationQuery {
+    CalculationQuery {
+        metric: Arc::new(metric.clone()),
+        range: TimeRange::new(ms(0), ms(HOUR_MS)).unwrap(),
+        calculation,
+        members: members
+            .iter()
+            .map(|(host_id, group)| Member {
+                host_id: host_id.to_string(),
+                group: group.to_string(),
+            })
+            .collect(),
+        by_series,
+        max_lines: 8,
+    }
+}
+
+/// Each line of a calculation, as its name and each point's time in milliseconds
+/// and value.
+fn lines(result: &SeriesResult) -> Vec<(&str, Vec<(i64, f64)>)> {
+    let points = |series: &Series| {
+        let points = series.points.iter();
+        points
+            .map(|point| {
+                assert_eq!((point.min, point.max), (point.avg, point.avg));
+                (point.time.timestamp_millis(), point.avg)
+            })
+            .collect()
+    };
+    result
+        .series
+        .iter()
+        .map(|series| (series.name.as_str(), points(series)))
+        .collect()
+}
+
+/// Three hosts whose shop databases found 80%, 50% and all of what they read in
+/// memory, the first with a blog that found none of it.
+fn three_caches() -> TestStore {
+    let mut store = in_memory();
+    for host in ["a", "b", "c"] {
+        say(&mut store, host, cache(1000, "shop", "1000", "500", "3"));
+    }
+    say(&mut store, "a", cache(1000, "blog", "1000", "500", "3"));
+    say(&mut store, "a", cache(16000, "shop", "1120", "530", "3"));
+    say(&mut store, "a", cache(16000, "blog", "1000", "530", "3"));
+    say(&mut store, "b", cache(16000, "shop", "1010", "510", "3"));
+    say(&mut store, "c", cache(16000, "shop", "1120", "500", "3"));
+    store
+}
+
+#[test]
+fn hosts_worked_out_values_are_combined_into_one_line() {
+    let store = three_caches();
+    let reader = working_out(&store, Value::Null);
+    let everyone = [("a", "all"), ("b", "all"), ("c", "all"), ("nobody's", "all")];
+
+    let cases = [
+        (Calculation::Avg, 57.5),
+        (Calculation::Sum, 230.0),
+        (Calculation::Min, 0.0),
+        (Calculation::Max, 100.0),
+        (Calculation::Count, 4.0),
+    ];
+    for (calculation, expected) in cases {
+        let query = combining(&cache_hit(), calculation, &everyone, false);
+        let result = reader.calculate(&query).unwrap();
+        assert_eq!(lines(&result), [("all", vec![(0, expected)])], "{calculation:?}");
+        assert_eq!(result.hidden, 0);
+    }
+}
+
+#[test]
+fn hosts_worked_out_values_are_combined_a_group_or_a_series_at_a_time() {
+    let store = three_caches();
+    let reader = working_out(&store, Value::Null);
+    let grouped = [("a", "web"), ("b", "web"), ("c", "db")];
+
+    let query = combining(&cache_hit(), Calculation::Sum, &grouped, false);
+    assert_eq!(
+        lines(&reader.calculate(&query).unwrap()),
+        [("db", vec![(0, 100.0)]), ("web", vec![(0, 130.0)])]
+    );
+    // Only the hosts asked for count.
+    let query = combining(&cache_hit(), Calculation::Max, &grouped[..2], true);
+    assert_eq!(
+        lines(&reader.calculate(&query).unwrap()),
+        [("main, blog", vec![(0, 0.0)]), ("main, shop", vec![(0, 80.0)])]
+    );
+    let nobody = combining(&cache_hit(), Calculation::Max, &[], true);
+    assert_eq!(reader.calculate(&nobody).unwrap(), SeriesResult::default());
+}
+
+#[test]
+fn the_highest_worked_out_lines_are_kept_and_a_moment_still_filling_is_left_out() {
+    let mut store = three_caches();
+    // Another reading of each in the second minute, which is only half asked for.
+    say(&mut store, "a", cache(61000, "shop", "1240", "560", "3"));
+    say(&mut store, "b", cache(61000, "shop", "1020", "520", "3"));
+    say(&mut store, "c", cache(61000, "shop", "1240", "500", "3"));
+    let reader = working_out(&store, Value::Null);
+    let each = [("a", "a"), ("b", "b"), ("c", "c")];
+
+    let mut query = combining(&cache_hit(), Calculation::Avg, &each, false);
+    query.range = TimeRange {
+        from: ms(0),
+        to: ms(90_000),
+        step: TimeDelta::seconds(15),
+    };
+    query.max_lines = 2;
+    let result = reader.calculate(&query).unwrap();
+    // The first host's two databases come to 40% between them.
+    assert_eq!(lines(&result), [("b", vec![(0, 50.0)]), ("c", vec![(0, 100.0)])]);
+    assert_eq!(result.hidden, 1);
+
+    // A metric that's read as it's stored is left to the store.
+    say(&mut store, "a", vec![entry("cpu.usage", &[], 1000, number("12.5"))]);
+    let query = combining(&cpu(), Calculation::Avg, &each, false);
+    assert_eq!(
+        reader.calculate(&query).unwrap(),
+        calculate(&store, &cpu(), Calculation::Avg, &each, false)
+    );
+}
