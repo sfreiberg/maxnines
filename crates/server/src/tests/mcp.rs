@@ -306,7 +306,7 @@ async fn get_host_says_which_drives_pass_and_which_services_failed() {
         time: crate::times::now(),
         metrics: readings,
     };
-    send(&mut client, &AgentMessage::Sample(sample)).await;
+    send(&mut client, &AgentMessage::collected(sample)).await;
     let key = key_with(&server, Role::Viewer).await;
 
     let deadline = Instant::now() + Duration::from_secs(5);

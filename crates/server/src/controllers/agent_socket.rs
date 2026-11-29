@@ -10,11 +10,13 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use ipnet::IpNet;
 use maxnines_protocol::actions::ActionResult;
+use maxnines_protocol::entries::{Entry, EntryValue, Reading};
 use maxnines_protocol::templates::work::{
     DISCOVERED, Discovered, ERRORS, MAX_WORK, TemplateErrors, TemplateWork,
 };
 use maxnines_protocol::{
-    AgentMessage, COLLECTORS, ProtocolFit, Protocols, RegistrationStatus, ServerMessage, auth,
+    AgentMessage, COLLECTORS, EitherSample, ProtocolFit, Protocols, RegistrationStatus,
+    ServerMessage, auth,
 };
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -32,7 +34,7 @@ use crate::facts::flatten;
 use crate::models::ConfigStatus;
 use crate::presence::Presence;
 use crate::registration::Admission;
-use crate::store::{NewSample, WriterCommand, can_store};
+use crate::store::{NewSample, Said, WriterCommand, can_store};
 use crate::templates::values::{LastSent, strip_queries, work_out};
 use crate::templates::work::{forget_unread, keep_read, keep_read_errors};
 use crate::times::{self, Timestamp};
@@ -60,6 +62,15 @@ const JOB_QUEUE_SIZE: usize = 8;
 /// More than an agent has waiting at once. A missed one only means a sample is sent
 /// twice.
 const ACK_QUEUE_SIZE: usize = 128;
+/// The longest one part of an entry's series can be, in bytes, which is the longest
+/// name the metrics stores keep.
+const MAX_SERIES_PART_LEN: usize = 512;
+/// Far more parts than any metric's series has, as a series has one for each of
+/// its metric's labels. An agent chooses how many it sends, and each is a row to a
+/// database.
+const MAX_SERIES_PARTS: usize = 32;
+/// The metric that says when a host started.
+const BOOTED_AT: &str = "host.booted_at";
 
 pub async fn upgrade(
     socket: WebSocketUpgrade,
@@ -669,14 +680,35 @@ fn receive(
             *time_came_late = !save_time(&nonce, answered_at, agent, state, asked);
             return None;
         }
-        Ok(AgentMessage::Sample(sample)) if !can_store(sample.time) => {
+        Ok(AgentMessage::Sample(sample)) if !can_store(sample.time()) => {
             // Answered, so the agent lets go of something that can never be stored.
             warn!(id = agent.id, "skipping a sample with an impossible time");
-            acks.try_send(sample.time).ok();
+            acks.try_send(sample.time()).ok();
             return None;
         }
-        Ok(AgentMessage::Sample(mut sample)) => {
-            note_boot(&sample, agent, jobs, last_boot);
+        Ok(AgentMessage::Sample(EitherSample::Entries(sample))) => {
+            let time = sample.time;
+            let entries = entries_to_keep(sample, agent);
+            for booted_at in entries.iter().filter_map(boot_time) {
+                note_boot(booted_at, agent, jobs, last_boot);
+            }
+            let command = WriterCommand::SaveAndAck {
+                sample: NewSample {
+                    host_id: agent.id.clone(),
+                    hostname: agent.hostname.clone(),
+                    time,
+                    said: Said::Entries(entries),
+                },
+                acks: acks.clone(),
+            };
+            return queue_sample(command, agent, state);
+        }
+        // A sample of collectors' output, which goes when agents stop sending it,
+        // with everything only this arm calls.
+        Ok(AgentMessage::Sample(EitherSample::Collected(mut sample))) => {
+            if let Some(booted_at) = collected_boot_time(&sample) {
+                note_boot(booted_at, agent, jobs, last_boot);
+            }
             note_discovered(&mut sample, agent, jobs);
             note_errors(&mut sample, agent, jobs);
             let templates = state.database.running_templates();
@@ -695,14 +727,7 @@ fn receive(
                 sample: NewSample::collected(agent.id.clone(), agent.hostname.clone(), sample),
                 acks: acks.clone(),
             };
-            return match state.writer.try_send(command) {
-                Ok(()) => None,
-                Err(TrySendError::Full(command)) => Some(command),
-                Err(TrySendError::Closed(_)) => {
-                    warn!(id = agent.id, "writer stopped, sample dropped");
-                    None
-                }
-            };
+            return queue_sample(command, agent, state);
         }
         Ok(AgentMessage::Facts { .. }) if text.len() > MAX_FACTS_LEN => {
             warn!(id = agent.id, size = text.len(), "skipping oversized facts");
@@ -760,6 +785,71 @@ fn receive(
     None
 }
 
+/// Hands a sample to the writer, or back when the writer has no room for it yet.
+fn queue_sample(command: WriterCommand, agent: &Agent, state: &AppState) -> Option<WriterCommand> {
+    match state.writer.try_send(command) {
+        Ok(()) => None,
+        Err(TrySendError::Full(command)) => Some(command),
+        Err(TrySendError::Closed(_)) => {
+            warn!(id = agent.id, "writer stopped, sample dropped");
+            None
+        }
+    }
+}
+
+/// The entries of a sample that can be kept. What wasn't an entry at all is logged,
+/// and so is one read at a time no store can hold, or for a series with more parts
+/// or a longer one than is kept: each is left out, and costs the agent nothing
+/// else it sent.
+fn entries_to_keep(sample: maxnines_protocol::entries::Sample, agent: &Agent) -> Vec<Entry> {
+    for refused in &sample.refused {
+        warn!(
+            id = agent.id,
+            metric = refused.metric.as_deref().unwrap_or_default(),
+            why = refused.why,
+            "skipping something sent as an entry that isn't one"
+        );
+    }
+    let mut entries = sample.entries;
+    entries.retain(|entry| {
+        let why = if !can_store(entry.time) {
+            "skipping an entry with an impossible time"
+        } else if entry.series.len() > MAX_SERIES_PARTS
+            || entry
+                .series
+                .iter()
+                .any(|part| part.len() > MAX_SERIES_PART_LEN)
+        {
+            "skipping an entry for a series with too long a name"
+        } else {
+            return true;
+        };
+        warn!(id = agent.id, metric = entry.metric, "{why}");
+        false
+    });
+    entries
+}
+
+/// When the host started, if that's what this entry says.
+fn boot_time(entry: &Entry) -> Option<Timestamp> {
+    match &entry.reading {
+        Reading::Value(EntryValue::Text(booted_at)) if entry.metric == BOOTED_AT => {
+            times::parse_moment(booted_at)
+        }
+        _ => None,
+    }
+}
+
+/// When the host started, as a sample of collectors' output says it.
+fn collected_boot_time(sample: &maxnines_protocol::Sample) -> Option<Timestamp> {
+    sample
+        .metrics
+        .get("host")
+        .and_then(|output| output.get("booted_at"))
+        .and_then(Value::as_str)
+        .and_then(times::parse_moment)
+}
+
 /// Saves how the host's clock compares with the server's, if this answers the
 /// question that's waiting. Any other answer is ignored. Returns false only for
 /// the right answer taking too long to use.
@@ -791,20 +881,11 @@ fn save_time(
 /// connection has already passed on. An agent sends samples it kept from before a
 /// restart after its live ones, and those mustn't look like another restart.
 fn note_boot(
-    sample: &maxnines_protocol::Sample,
+    booted_at: Timestamp,
     agent: &Agent,
     jobs: &mpsc::Sender<Job>,
     last_boot: &mut Option<Timestamp>,
 ) {
-    let Some(booted_at) = sample
-        .metrics
-        .get("host")
-        .and_then(|output| output.get("booted_at"))
-        .and_then(Value::as_str)
-        .and_then(times::parse_moment)
-    else {
-        return;
-    };
     let later = last_boot.is_none_or(|known| booted_at > known + BOOT_TIME_SLACK);
     if later && jobs.try_send(Job::Boot(booted_at)).is_ok() {
         *last_boot = Some(booted_at);

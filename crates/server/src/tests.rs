@@ -7,6 +7,7 @@ mod audit;
 mod built_in_rules;
 mod dashboards;
 mod docs;
+mod entries;
 mod events;
 mod heartbeats;
 mod mcp;
@@ -31,7 +32,9 @@ use chrono::TimeDelta;
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use maxnines_protocol::auth::Identity;
-use maxnines_protocol::{AgentConfig, AgentMessage, RegistrationStatus, Sample, ServerMessage};
+use maxnines_protocol::{
+    AgentConfig, AgentMessage, EitherSample, RegistrationStatus, Sample, ServerMessage,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -439,7 +442,7 @@ fn at(ms: i64) -> Timestamp {
 }
 
 fn sample(time: Timestamp) -> AgentMessage {
-    AgentMessage::Sample(Sample {
+    AgentMessage::collected(Sample {
         time,
         metrics: BTreeMap::new(),
     })
@@ -3498,7 +3501,7 @@ async fn every_page_shows_which_build_of_the_server_is_running() {
 
 /// What a real agent sends, for the keys the server reads.
 fn full_sample(time: Timestamp, mount_point: &str) -> AgentMessage {
-    AgentMessage::Sample(Sample {
+    AgentMessage::collected(Sample {
         time,
         metrics: BTreeMap::from([
             (
@@ -3532,7 +3535,7 @@ fn full_sample(time: Timestamp, mount_point: &str) -> AgentMessage {
 /// What a Windows agent sends: everything but a load average.
 fn windows_sample(time: Timestamp, mount_point: &str) -> AgentMessage {
     let mut message = full_sample(time, mount_point);
-    if let AgentMessage::Sample(sample) = &mut message {
+    if let AgentMessage::Sample(EitherSample::Collected(sample)) = &mut message {
         sample.metrics.get_mut("cpu").unwrap()["load_average"] = Value::Null;
     }
     message
@@ -3631,7 +3634,7 @@ async fn watched_services_are_listed_with_what_their_service_manager_says() {
         time: crate::times::now(),
         metrics: BTreeMap::from([("services".to_string(), services)]),
     };
-    send(&mut client, &AgentMessage::Sample(sample)).await;
+    send(&mut client, &AgentMessage::collected(sample)).await;
 
     let path = format!("/hosts/{}/metrics", host.id());
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -4469,7 +4472,7 @@ async fn containers_become_charts_of_each_one() {
             { "name": "worker", "image": "app", "state": "exited", "exit_code": 1,
               "up": 0, "restarts": 4 },
         ]);
-        let message = AgentMessage::Sample(Sample {
+        let message = AgentMessage::collected(Sample {
             time: now - TimeDelta::seconds(seconds_ago),
             metrics: BTreeMap::from([("containers".to_string(), containers)]),
         });
@@ -4546,7 +4549,7 @@ async fn web_server_status_pages_become_charts() {
                 ]),
             ),
         ]);
-        let message = AgentMessage::Sample(Sample {
+        let message = AgentMessage::collected(Sample {
             time: now - TimeDelta::seconds(seconds_ago),
             metrics,
         });
@@ -4624,7 +4627,7 @@ async fn each_drive_gets_series_by_model_and_serial_and_the_host_page_lists_them
         { "name": "/dev/sdc", "device": "/dev/sdc", "asleep": 1, "note": "" },
         { "name": "/dev/sdd", "device": "/dev/sdd", "asleep": 0, "note": "Unknown USB bridge" },
     ]);
-    let message = AgentMessage::Sample(Sample {
+    let message = AgentMessage::collected(Sample {
         time: crate::times::now(),
         metrics: BTreeMap::from([("smart".to_string(), rows)]),
     });
@@ -4702,7 +4705,7 @@ async fn each_drive_gets_series_by_model_and_serial_and_the_host_page_lists_them
         "problem": "smartctl isn't installed. Install smartmontools 7.0 or later: brew install smartmontools",
         "drives": 0
     }]);
-    let message = AgentMessage::Sample(Sample {
+    let message = AgentMessage::collected(Sample {
         time: crate::times::now(),
         metrics: BTreeMap::from([("smart".to_string(), rows)]),
     });
@@ -4761,7 +4764,7 @@ async fn each_array_and_pool_gets_series_by_name_and_the_host_page_lists_them() 
             "write_errors": 0.0, "checksum_errors": 0.0, "data_errors": 0.0
         },
     ]);
-    let message = AgentMessage::Sample(Sample {
+    let message = AgentMessage::collected(Sample {
         time: crate::times::now(),
         metrics: BTreeMap::from([("raid".to_string(), rows)]),
     });
@@ -4872,7 +4875,7 @@ async fn each_array_and_pool_gets_series_by_name_and_the_host_page_lists_them() 
             "problem": "zpool can't open /dev/zfs as the agent's user, and sudo didn't allow it"
         },
     ]);
-    let message = AgentMessage::Sample(Sample {
+    let message = AgentMessage::collected(Sample {
         time: crate::times::now(),
         metrics: BTreeMap::from([("raid".to_string(), rows)]),
     });
@@ -4907,7 +4910,7 @@ async fn a_hosts_updates_are_metrics_and_its_page_says_what_is_waiting() {
         "manager": "apt", "asked": 1, "pending": 12, "security": 3, "reboot_required": 1,
         "lists_age_secs": 7200, "problem": "", "note": ""
     });
-    let message = AgentMessage::Sample(Sample {
+    let message = AgentMessage::collected(Sample {
         time: crate::times::now(),
         metrics: BTreeMap::from([("updates".to_string(), row)]),
     });
@@ -4961,7 +4964,7 @@ async fn a_hosts_updates_are_metrics_and_its_page_says_what_is_waiting() {
         "problem": "checkupdates isn't installed. Install it with: pacman -S pacman-contrib",
         "note": ""
     });
-    let message = AgentMessage::Sample(Sample {
+    let message = AgentMessage::collected(Sample {
         time: crate::times::now(),
         metrics: BTreeMap::from([("updates".to_string(), row)]),
     });
@@ -4994,7 +4997,7 @@ async fn a_hosts_failed_services_are_named_wherever_they_are_counted() {
     let failed = |count: u64, names: &str| {
         let system =
             json!({ "processes": 90, "failed_services": count, "failed_service_names": names });
-        AgentMessage::Sample(Sample {
+        AgentMessage::collected(Sample {
             time: crate::times::now(),
             metrics: BTreeMap::from([("system".to_string(), system)]),
         })
@@ -5078,7 +5081,7 @@ async fn check_commands_report_their_status_message_and_values() {
         { "name": "raid.failed_disks", "value": 1.0 },
         { "name": "ntp", "status": 0, "ok": 1, "message": "NTP OK: offset 0.002s" },
     ]);
-    let message = AgentMessage::Sample(Sample {
+    let message = AgentMessage::collected(Sample {
         time: crate::times::now(),
         metrics: BTreeMap::from([("commands".to_string(), rows)]),
     });
@@ -5149,7 +5152,7 @@ async fn openmetrics_pages_become_values_and_rates() {
             { "name": requests, "change": 30.0 },
             { "name": "localhost:9187", "up": 0, "error": "timed out" },
         ]);
-        let message = AgentMessage::Sample(Sample {
+        let message = AgentMessage::collected(Sample {
             time: now - TimeDelta::seconds(seconds_ago),
             metrics: BTreeMap::from([("openmetrics".to_string(), rows)]),
         });

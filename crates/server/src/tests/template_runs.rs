@@ -38,7 +38,7 @@ async fn wait_for_errors(
 }
 
 fn errors_sample(time: Timestamp, said: Value) -> AgentMessage {
-    AgentMessage::Sample(Sample {
+    AgentMessage::collected(Sample {
         time,
         metrics: BTreeMap::from([("template_errors".to_string(), said)]),
     })

@@ -71,7 +71,7 @@ async fn wait_for_kind(server: &TestServer, host: &Identity, kind: &str) -> Vec<
 }
 
 fn with_boot(booted_at: Timestamp) -> AgentMessage {
-    AgentMessage::Sample(Sample {
+    AgentMessage::collected(Sample {
         time: crate::times::now(),
         metrics: BTreeMap::from([(
             "host".to_string(),

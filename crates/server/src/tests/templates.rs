@@ -2242,7 +2242,7 @@ async fn what_discovery_finds_is_kept_and_picks_queries_and_alerts() {
         { "labels": { "instance": "b" }, "_query": "orders", "waiting": 40 },
     ]);
     let time = crate::times::now() - TimeDelta::seconds(1);
-    let sample = AgentMessage::Sample(Sample {
+    let sample = AgentMessage::collected(Sample {
         time,
         metrics: BTreeMap::from([
             ("template.stock".to_string(), rows),
@@ -2321,7 +2321,7 @@ async fn what_discovery_finds_is_kept_and_picks_queries_and_alerts() {
     // Not for the host for a while, what discovery found there was forgotten, and
     // the agent finds it again as it's sent the template again.
     assert!(database.discoveries(&host.id()).await.unwrap().is_empty());
-    let found_again = AgentMessage::Sample(Sample {
+    let found_again = AgentMessage::collected(Sample {
         time: time + TimeDelta::milliseconds(1),
         metrics: BTreeMap::from([(
             "discovered".to_string(),
@@ -2358,7 +2358,7 @@ async fn what_discovery_finds_is_kept_and_picks_queries_and_alerts() {
     let kept = database.discoveries(&host.id()).await.unwrap();
     assert!(kept.values().any(|values| values["role"] == "replica"));
     // A newer one does, and the alert goes.
-    let newer = AgentMessage::Sample(Sample {
+    let newer = AgentMessage::collected(Sample {
         time: crate::times::now(),
         metrics: BTreeMap::from([("discovered".to_string(), json!([found("primary", "a")]))]),
     });
@@ -2458,7 +2458,7 @@ async fn a_services_template_reads_a_windows_host_by_what_its_discovery_finds() 
 
     // The agent sends what it found on the host, which picks the queues' counters.
     let found = |queues: bool| json!([{ "template": "web", "values": { "version": "Version 10.0", "queues": queues } }]);
-    let sample = AgentMessage::Sample(Sample {
+    let sample = AgentMessage::collected(Sample {
         time: crate::times::now() - TimeDelta::seconds(1),
         metrics: BTreeMap::from([("discovered".to_string(), found(true))]),
     });
@@ -2474,7 +2474,7 @@ async fn a_services_template_reads_a_windows_host_by_what_its_discovery_finds() 
         { "labels": { "site": "Shop" }, "_query": "sites", "connections": 3 },
         { "labels": { "pool": "shop" }, "_query": "queues", "queue_length": 20, "queue_share": 20 },
     ]);
-    let sample = AgentMessage::Sample(Sample {
+    let sample = AgentMessage::collected(Sample {
         time: crate::times::now(),
         metrics: BTreeMap::from([("template.web".to_string(), rows)]),
     });
@@ -2506,7 +2506,7 @@ async fn a_services_template_reads_a_windows_host_by_what_its_discovery_finds() 
     evaluator.evaluate(crate::times::now()).await.unwrap();
     let open = database.open_alerts().await.unwrap();
     assert_eq!(open.len(), 1, "{open:?}");
-    let sample = AgentMessage::Sample(Sample {
+    let sample = AgentMessage::collected(Sample {
         time: crate::times::now(),
         metrics: BTreeMap::from([("discovered".to_string(), found(false))]),
     });

@@ -246,7 +246,7 @@ impl ServerLink {
 
     pub fn send_sample(&self, sample: Sample) -> Result<()> {
         let taken_at = sample.time;
-        let text = serde_json::to_string(&AgentMessage::Sample(sample))?;
+        let text = serde_json::to_string(&AgentMessage::collected(sample))?;
         self.spool.push(text, taken_at);
         Ok(())
     }
@@ -804,7 +804,7 @@ mod tests {
         ));
         assert_eq!(
             next_message(&mut socket).await,
-            AgentMessage::Sample(sample())
+            AgentMessage::collected(sample())
         );
     }
 
@@ -1175,7 +1175,7 @@ mod tests {
         next_message(&mut socket).await;
         assert_eq!(
             next_message(&mut socket).await,
-            AgentMessage::Sample(sample())
+            AgentMessage::collected(sample())
         );
     }
 
@@ -1188,7 +1188,7 @@ mod tests {
         assert_eq!(link.spool.saved_bytes(), 0);
         assert_eq!(
             next_message(&mut socket).await,
-            AgentMessage::Sample(sample())
+            AgentMessage::collected(sample())
         );
     }
 
@@ -1231,14 +1231,14 @@ mod tests {
         link.send_sample(sample()).unwrap();
         assert_eq!(
             next_message(&mut socket).await,
-            AgentMessage::Sample(sample())
+            AgentMessage::collected(sample())
         );
         drop(socket);
 
         let mut socket = reconnected(&listener, &url).await;
         assert_eq!(
             next_message(&mut socket).await,
-            AgentMessage::Sample(sample())
+            AgentMessage::collected(sample())
         );
     }
 
@@ -1268,7 +1268,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let url = format!("ws://{address}/ws");
         let settings = config(&url);
-        let saved = serde_json::to_string(&AgentMessage::Sample(sample())).unwrap();
+        let saved = serde_json::to_string(&AgentMessage::collected(sample())).unwrap();
         Spool::open(&settings.sample_queue_folder()).push(saved, taken_at());
 
         let _link = start(&settings, "web-1", identity());
@@ -1279,7 +1279,7 @@ mod tests {
         next_message(&mut socket).await;
         assert_eq!(
             next_message(&mut socket).await,
-            AgentMessage::Sample(sample())
+            AgentMessage::collected(sample())
         );
     }
 

@@ -230,7 +230,7 @@ impl SimulatedAgent {
         let elapsed = self.last_sample.elapsed();
         self.last_sample = Instant::now();
         let metrics = self.readings.metrics(elapsed);
-        let sample = AgentMessage::Sample(Sample { time, metrics });
+        let sample = AgentMessage::collected(Sample { time, metrics });
         Ok(serde_json::to_string(&sample)?)
     }
 

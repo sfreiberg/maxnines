@@ -1436,6 +1436,18 @@ pub struct Sample {
     pub metrics: BTreeMap<String, Value>,
 }
 
+/// A sample in whichever of the two ways an agent says one: a flat list of
+/// entries, or each collector's output by its name. They're told apart by which
+/// of `entries` and `metrics` is there, so each is sent exactly as it is on its
+/// own. Here only until agents stop sending collectors' output, when a sample is
+/// its entries and nothing else.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EitherSample {
+    Entries(entries::Sample),
+    Collected(Sample),
+}
+
 /// What an agent sends to the server, one message per WebSocket text frame.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1455,7 +1467,7 @@ pub enum AgentMessage {
         /// The agent's own version, as [`BuildInfo::version`].
         agent_version: String,
     },
-    Sample(Sample),
+    Sample(EitherSample),
     /// What the agent reports about its host, as a JSON object. The server
     /// doesn't interpret it, so new facts need no server change. Sent on every
     /// connection and then regularly, and the server keeps what changed.
@@ -1484,6 +1496,23 @@ pub enum AgentMessage {
     /// ignores.
     #[serde(other)]
     Unknown,
+}
+
+impl EitherSample {
+    /// When it was sent, which is what the server answers with once it has it.
+    pub fn time(&self) -> DateTime<Utc> {
+        match self {
+            Self::Entries(sample) => sample.time,
+            Self::Collected(sample) => sample.time,
+        }
+    }
+}
+
+impl AgentMessage {
+    /// A sample of collectors' output, which goes when [`EitherSample`] does.
+    pub fn collected(sample: Sample) -> Self {
+        Self::Sample(EitherSample::Collected(sample))
+    }
 }
 
 /// What the server sends to an agent.
@@ -2362,10 +2391,20 @@ mod tests {
                 protocol: PROTOCOL_VERSION,
                 agent_version: "1.2.3".to_string(),
             },
-            AgentMessage::Sample(Sample {
+            AgentMessage::collected(Sample {
                 time: DateTime::from_timestamp_millis(1_789_000_000_123).unwrap(),
                 metrics: BTreeMap::from([("memory".to_string(), json!({ "total": 1 }))]),
             }),
+            AgentMessage::Sample(EitherSample::Entries(entries::Sample {
+                time: DateTime::from_timestamp_millis(1_789_000_000_123).unwrap(),
+                entries: vec![entries::Entry {
+                    metric: "memory.usage".to_string(),
+                    series: vec!["Memory".to_string()],
+                    time: DateTime::from_timestamp_millis(1_789_000_000_000).unwrap(),
+                    reading: entries::Reading::Value(entries::EntryValue::Number(61.into())),
+                }],
+                refused: Vec::new(),
+            })),
             AgentMessage::Facts {
                 facts: json!({ "os": { "family": "linux" } }),
             },
@@ -2387,6 +2426,53 @@ mod tests {
                 message
             );
         }
+    }
+
+    /// Each is sent as it is on its own, under the one `sample` type, and read
+    /// back as the one it was.
+    #[test]
+    fn a_sample_is_read_as_entries_or_as_collectors_output_by_what_it_holds() {
+        let entries = json!({
+            "type": "sample",
+            "time": "2026-11-27T18:41:15.120Z",
+            "entries": [
+                { "metric": "cpu.usage", "time": "2026-11-27T18:41:10.311Z", "value": 12 },
+                { "metric": "Not One", "time": "2026-11-27T18:41:10.311Z", "value": 1 },
+            ],
+        });
+        let message: AgentMessage = serde_json::from_value(entries).unwrap();
+        let AgentMessage::Sample(EitherSample::Entries(sample)) = &message else {
+            panic!("expected entries, got {message:?}");
+        };
+        assert_eq!(sample.entries.len(), 1);
+        assert_eq!(sample.entries[0].metric, "cpu.usage");
+        assert_eq!(sample.refused.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&message).unwrap(),
+            json!({
+                "type": "sample",
+                "time": "2026-11-27T18:41:15.120Z",
+                "entries": [
+                    { "metric": "cpu.usage", "time": "2026-11-27T18:41:10.311Z", "value": 12 },
+                ],
+            })
+        );
+
+        let collected = json!({
+            "type": "sample",
+            "time": "2026-11-27T18:41:15.120Z",
+            "metrics": { "memory": { "total": 1 } },
+        });
+        let message: AgentMessage = serde_json::from_value(collected.clone()).unwrap();
+        assert!(matches!(
+            message,
+            AgentMessage::Sample(EitherSample::Collected(_))
+        ));
+        assert_eq!(serde_json::to_value(&message).unwrap(), collected);
+
+        // Neither is no sample at all.
+        let neither = json!({ "type": "sample", "time": "2026-11-27T18:41:15.120Z" });
+        assert!(serde_json::from_value::<AgentMessage>(neither).is_err());
     }
 
     #[test]

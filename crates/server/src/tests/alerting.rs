@@ -2310,7 +2310,7 @@ async fn a_stopped_process_alerts_from_what_an_agent_really_sends() {
         .unwrap();
 
     let sample = |time: Timestamp, count: u64| {
-        AgentMessage::Sample(Sample {
+        AgentMessage::collected(Sample {
             time,
             metrics: BTreeMap::from([(
                 "processes".to_string(),
@@ -2373,7 +2373,7 @@ async fn process_charts_only_appear_for_agents_that_report_processes() {
     let watching = identity();
     let mut client = server.connect_approved(&watching, "web-2").await;
     let time = crate::times::now() - TimeDelta::seconds(1);
-    let sample = AgentMessage::Sample(Sample {
+    let sample = AgentMessage::collected(Sample {
         time,
         metrics: BTreeMap::from([(
             "processes".to_string(),
@@ -2417,7 +2417,7 @@ async fn a_metric_for_alerts_only_gets_no_chart_but_can_still_be_read() {
     let host = identity();
     let mut client = server.connect_approved(&host, "web-1").await;
     let time = crate::times::now() - TimeDelta::seconds(1);
-    let sample = AgentMessage::Sample(Sample {
+    let sample = AgentMessage::collected(Sample {
         time,
         metrics: BTreeMap::from([(
             "network".to_string(),
@@ -2452,7 +2452,7 @@ async fn an_hosts_page_shows_how_its_checks_last_went() {
     let host = identity();
     let mut client = server.connect_approved(&host, "web-1").await;
     let time = crate::times::now() - TimeDelta::seconds(1);
-    let sample = AgentMessage::Sample(Sample {
+    let sample = AgentMessage::collected(Sample {
         time,
         metrics: BTreeMap::from([(
             "checks".to_string(),
@@ -2504,7 +2504,7 @@ async fn an_hosts_page_shows_its_custom_metrics_without_trusting_them() {
     let server = start_with_metrics().await;
     let host = identity();
     let mut client = server.connect_approved(&host, "web-1").await;
-    let sample = AgentMessage::Sample(Sample {
+    let sample = AgentMessage::collected(Sample {
         time: (crate::times::now() - TimeDelta::seconds(1)),
         metrics: BTreeMap::from([(
             "custom".to_string(),
@@ -2551,7 +2551,7 @@ async fn a_windows_hosts_page_shows_its_performance_counters() {
     let server = start_with_metrics().await;
     let host = identity();
     let mut client = server.connect_approved(&host, "win-1").await;
-    let sample = AgentMessage::Sample(Sample {
+    let sample = AgentMessage::collected(Sample {
         time: (crate::times::now() - TimeDelta::seconds(1)),
         metrics: BTreeMap::from([(
             "counters".to_string(),
@@ -3189,7 +3189,7 @@ async fn an_agent_whose_samples_are_all_refused_alerts_until_they_are_stored_aga
 
     // An agent that sends what the server reads is stored, and that ends it.
     let taken = connected + MINUTE * 6;
-    let sample = AgentMessage::Sample(Sample {
+    let sample = AgentMessage::collected(Sample {
         time: taken,
         metrics: BTreeMap::from([("cpu".to_string(), json!({ "usage_percent": 5.0 }))]),
     });
@@ -9539,7 +9539,7 @@ mod pages {
         let server = start_with_metrics().await;
         let host = identity();
         let mut client = server.connect_approved(&host, "web-1").await;
-        let sample = AgentMessage::Sample(Sample {
+        let sample = AgentMessage::collected(Sample {
             time: crate::times::now() - TimeDelta::seconds(1),
             metrics: BTreeMap::from([
                 (
@@ -9620,7 +9620,7 @@ mod pages {
             .create_alert_rule(&rule)
             .await
             .unwrap();
-        let sample = AgentMessage::Sample(Sample {
+        let sample = AgentMessage::collected(Sample {
             time: crate::times::now() - TimeDelta::seconds(1),
             metrics: BTreeMap::from([("host".to_string(), json!({ "uptime_secs": 90 }))]),
         });
@@ -9665,7 +9665,7 @@ mod pages {
             .create_alert_rule(&rule)
             .await
             .unwrap();
-        let sample = AgentMessage::Sample(Sample {
+        let sample = AgentMessage::collected(Sample {
             time: crate::times::now() - TimeDelta::seconds(1),
             metrics: BTreeMap::from([("agent".to_string(), json!({ "uptime_secs": 90 }))]),
         });
@@ -10194,7 +10194,7 @@ mod charts {
     /// A sample with two disks, so a chart can be seen to keep to one of them.
     fn two_disks(time: Timestamp) -> AgentMessage {
         let mut message = full_sample(time, "/data");
-        if let AgentMessage::Sample(sample) = &mut message {
+        if let AgentMessage::Sample(EitherSample::Collected(sample)) = &mut message {
             sample.metrics.insert(
                 "disk".to_string(),
                 json!([
