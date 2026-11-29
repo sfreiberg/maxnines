@@ -7,11 +7,10 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use maxnines_collectors::descriptions;
-use maxnines_collectors::entries::{Entries, metrics_of};
-use maxnines_protocol::descriptions::Description;
+use maxnines_collectors::entries::Entries;
+use maxnines_protocol::descriptions::{Description, names_of};
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::{AgentConfig, COLLECTORS, CollectorSettings};
-use serde_json::{Value, json};
 use sysinfo::{
     Components, CpuRefreshKind, Process, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate,
     System, UpdateKind,
@@ -319,22 +318,6 @@ fn status_pages(
     )?))
 }
 
-/// The entries of a collector that reads when asked and whose output is a list of
-/// items, each a series under what its `name` field says. With no named items, each
-/// metric says it has nothing. `described` is what the collector says of them.
-fn item_entries<const METRICS: usize>(
-    described: &'static [Description],
-    output: &Value,
-    name: &str,
-    fields: &[(&'static str, &'static str); METRICS],
-    time: DateTime<Utc>,
-) -> Vec<Entry> {
-    let mut entries = Entries::at(time, described);
-    entries.items(output, name, fields);
-    entries.fill(&metrics_of::<METRICS>(&[], fields));
-    entries.done()
-}
-
 /// Some sensors report raw values that aren't temperatures, such as -9200 on
 /// Apple hardware. Nothing a host can survive falls outside this.
 fn is_plausible(celsius: f32) -> bool {
@@ -360,30 +343,41 @@ impl Collector for SensorCollector {
         "sensors"
     }
 
-    fn collect(&mut self) -> Result<Value> {
-        self.components.refresh(true);
-        let sensors: Vec<Value> = self
-            .components
-            .iter()
-            .filter_map(|component| {
-                let celsius = component.temperature().filter(|c| is_plausible(*c))?;
-                Some(json!({ "label": component.label(), "celsius": celsius }))
-            })
-            .collect();
-        Ok(Value::Array(sensors))
-    }
-
     fn descriptions(&self) -> &'static [Description] {
         &descriptions::SENSOR
     }
 
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        item_entries(&descriptions::SENSOR, output, "label", &SENSOR_FIELDS, time)
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+        Ok(sensor_entries(&self.measure(), time))
     }
 }
 
-/// A sensor's metric, and what it's read from.
-const SENSOR_FIELDS: [(&str, &str); 1] = [("sensor.temperature", "celsius")];
+impl SensorCollector {
+    /// Each sensor's label and temperature, in Celsius, where it's one a host could
+    /// have.
+    fn measure(&mut self) -> Vec<(String, f32)> {
+        self.components.refresh(true);
+        self.components
+            .iter()
+            .filter_map(|component| {
+                let celsius = component.temperature().filter(|c| is_plausible(*c))?;
+                Some((component.label().to_string(), celsius))
+            })
+            .collect()
+    }
+}
+
+/// A series for each sensor, under its label. With none, the metric says it has
+/// nothing.
+fn sensor_entries(sensors: &[(String, f32)], time: DateTime<Utc>) -> Vec<Entry> {
+    let mut entries = Entries::at(time, &descriptions::SENSOR);
+    for (label, celsius) in sensors {
+        let celsius = Some(f64::from(*celsius));
+        entries.number("sensor.temperature", &[label], celsius);
+    }
+    entries.fill(&names_of(&descriptions::SENSOR));
+    entries.done()
+}
 
 /// The process list, read once a sample however many collectors use it. CPU usage
 /// is measured between two reads, like the CPU collector's, so it's read once now.
@@ -471,8 +465,17 @@ fn is_named(process: &RunningProcess, wanted: &str) -> bool {
     process.name == wanted || process.file.as_deref() == Some(wanted)
 }
 
-/// One entry per watched name, whether anything matched or not.
-fn tally(names: &[(String, String)], processes: &[RunningProcess]) -> Vec<Value> {
+/// The processes of one name, added up.
+#[derive(Debug, Clone, PartialEq)]
+struct Tally {
+    name: String,
+    count: u64,
+    cpu_percent: f64,
+    memory_bytes: u64,
+}
+
+/// One per watched name, whether anything matched or not.
+fn tally(names: &[(String, String)], processes: &[RunningProcess]) -> Vec<Tally> {
     names
         .iter()
         .map(|(name, wanted)| {
@@ -484,12 +487,12 @@ fn tally(names: &[(String, String)], processes: &[RunningProcess]) -> Vec<Value>
                     totals.2.saturating_add(process.memory_bytes),
                 )
             });
-            json!({
-                "name": name,
-                "count": count,
-                "cpu_percent": cpu,
-                "memory_bytes": memory,
-            })
+            Tally {
+                name: name.clone(),
+                count,
+                cpu_percent: cpu,
+                memory_bytes: memory,
+            }
         })
         .collect()
 }
@@ -542,33 +545,29 @@ impl Collector for ProcessCollector {
         "processes"
     }
 
-    fn collect(&mut self) -> Result<Value> {
-        self.samples += 1;
-        let running = ProcessTable::running_for(&self.table, self.samples);
-        Ok(Value::Array(tally(&self.names, &running)))
-    }
-
     fn descriptions(&self) -> &'static [Description] {
         &descriptions::PROCESS
     }
 
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        item_entries(
-            &descriptions::PROCESS,
-            output,
-            "name",
-            &PROCESS_FIELDS,
-            time,
-        )
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+        self.samples += 1;
+        let running = ProcessTable::running_for(&self.table, self.samples);
+        Ok(process_entries(&tally(&self.names, &running), time))
     }
 }
 
-/// A watched name's metrics, and what each is read from.
-const PROCESS_FIELDS: [(&str, &str); 3] = [
-    ("process.count", "count"),
-    ("process.cpu", "cpu_percent"),
-    ("process.memory", "memory_bytes"),
-];
+/// A series for each watched name. With none, each metric says it has nothing.
+fn process_entries(tallies: &[Tally], time: DateTime<Utc>) -> Vec<Entry> {
+    let mut entries = Entries::at(time, &descriptions::PROCESS);
+    for tally in tallies {
+        let series = [tally.name.as_str()];
+        entries.count("process.count", &series, Some(tally.count));
+        entries.number("process.cpu", &series, Some(tally.cpu_percent));
+        entries.count("process.memory", &series, Some(tally.memory_bytes));
+    }
+    entries.fill(&names_of(&descriptions::PROCESS));
+    entries.done()
+}
 
 /// How many programs each of the top lists keeps.
 const TOP: usize = 5;
@@ -594,30 +593,32 @@ impl Collector for TopProcessCollector {
         "top_processes"
     }
 
-    fn collect(&mut self) -> Result<Value> {
-        self.samples += 1;
-        let running = ProcessTable::running_for(&self.table, self.samples);
-        Ok(Value::Array(top(running)))
-    }
-
     fn descriptions(&self) -> &'static [Description] {
         &descriptions::TOP
     }
 
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        item_entries(&descriptions::TOP, output, "name", &TOP_FIELDS, time)
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+        self.samples += 1;
+        let running = ProcessTable::running_for(&self.table, self.samples);
+        Ok(top_entries(&top(running), time))
     }
 }
 
-/// A top program's metrics, and what each is read from.
-const TOP_FIELDS: [(&str, &str); 3] = [
-    ("top.cpu", "cpu_percent"),
-    ("top.memory", "memory_bytes"),
-    ("top.count", "count"),
-];
+/// A series for each top program. With none, each metric says it has nothing.
+fn top_entries(programs: &[Tally], time: DateTime<Utc>) -> Vec<Entry> {
+    let mut entries = Entries::at(time, &descriptions::TOP);
+    for program in programs {
+        let series = [program.name.as_str()];
+        entries.number("top.cpu", &series, Some(program.cpu_percent));
+        entries.count("top.memory", &series, Some(program.memory_bytes));
+        entries.count("top.count", &series, Some(program.count));
+    }
+    entries.fill(&names_of(&descriptions::TOP));
+    entries.done()
+}
 
 /// The top programs by CPU and by memory, together, each once, busiest first.
-fn top(processes: Vec<RunningProcess>) -> Vec<Value> {
+fn top(processes: Vec<RunningProcess>) -> Vec<Tally> {
     let mut programs: HashMap<String, (u64, f64, u64)> = HashMap::new();
     for process in processes {
         let program = programs.entry(process.name).or_default();
@@ -642,19 +643,19 @@ fn top(processes: Vec<RunningProcess>) -> Vec<Value> {
     kept.iter()
         .filter_map(|name| {
             let (count, cpu, memory) = found.get(name)?;
-            Some(json!({
-                "name": name,
-                "count": count,
-                "cpu_percent": cpu,
-                "memory_bytes": memory,
-            }))
+            Some(Tally {
+                name: name.clone(),
+                count: *count,
+                cpu_percent: *cpu,
+                memory_bytes: *memory,
+            })
         })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use maxnines_collectors::entries::testing::{every_metric_has_an_entry, said, time};
 
@@ -832,12 +833,12 @@ mod tests {
 
         assert_eq!(
             tally,
-            [json!({
-                "name": "nginx",
-                "count": 2,
-                "cpu_percent": 5.0,
-                "memory_bytes": 200,
-            })]
+            [Tally {
+                name: "nginx".to_string(),
+                count: 2,
+                cpu_percent: 5.0,
+                memory_bytes: 200,
+            }]
         );
     }
 
@@ -845,8 +846,8 @@ mod tests {
     fn a_name_with_nothing_running_reports_zero() {
         let tally = tally(&watching(&["nginx"]), &[process("sshd", None)]);
 
-        assert_eq!(tally[0]["count"], 0);
-        assert_eq!(tally[0]["cpu_percent"], 0.0);
+        assert_eq!(tally[0].count, 0);
+        assert_eq!(tally[0].cpu_percent, 0.0);
     }
 
     #[test]
@@ -855,14 +856,14 @@ mod tests {
         let tally = tally(&watching(&["nginx"]), &processes);
 
         assert_eq!(tally.len(), 1);
-        assert!(!Value::Array(tally).to_string().contains("secret-thing"));
+        assert_eq!(tally[0].name, "nginx");
     }
 
     #[test]
     fn a_watched_name_is_reported_as_it_was_given() {
         let tally = tally(&watching(&["NGINX.exe"]), &[process("nginx", None)]);
-        assert_eq!(tally[0]["name"], "NGINX.exe");
-        assert_eq!(tally[0]["count"], 1);
+        assert_eq!(tally[0].name, "NGINX.exe");
+        assert_eq!(tally[0].count, 1);
     }
 
     #[test]
@@ -886,8 +887,7 @@ mod tests {
 
     #[test]
     fn with_no_names_nothing_is_reported() {
-        let mut collector = processes_watching(&[]);
-        assert_eq!(collector.collect().unwrap(), json!([]));
+        assert_eq!(tally(&[], &[process("nginx", None)]), []);
     }
 
     #[cfg(unix)]
@@ -902,10 +902,13 @@ mod tests {
         rustix::process::waitid(rustix::process::WaitId::Pid(pid), options).unwrap();
 
         let mut collector = processes_watching(&["true"]);
-        let output = collector.collect().unwrap();
+        let read = collector.read(time()).unwrap();
         child.wait().unwrap();
 
-        assert_eq!(output[0]["count"], 0, "{output}");
+        assert_eq!(
+            said(&read)[0],
+            ("process.count[true]".to_string(), json!(0))
+        );
     }
 
     #[test]
@@ -914,10 +917,10 @@ mod tests {
         let name = exe.file_name().unwrap().to_string_lossy().to_string();
         let mut collector = processes_watching(&[&name, "no-such-process"]);
 
-        let output = collector.collect().unwrap();
-        assert!(output[0]["count"].as_u64().unwrap() >= 1, "{output}");
-        assert!(output[0]["memory_bytes"].as_u64().unwrap() > 0, "{output}");
-        assert_eq!(output[1]["count"], 0);
+        let read = said(&collector.read(time()).unwrap());
+        assert!(read[0].1.as_u64().unwrap() >= 1, "{read:?}");
+        assert!(read[2].1.as_u64().unwrap() > 0, "{read:?}");
+        assert_eq!(read[3].1, json!(0), "{read:?}");
     }
 
     #[test]
@@ -927,13 +930,13 @@ mod tests {
         let mut top = TopProcessCollector::new(table.clone());
         let read_for = || table.lock().unwrap().read_for;
 
-        watched.collect().unwrap();
+        watched.read(time()).unwrap();
         assert_eq!(read_for(), 1);
-        top.collect().unwrap();
+        top.read(time()).unwrap();
         assert_eq!(read_for(), 1, "the second collector reads it again");
-        top.collect().unwrap();
+        top.read(time()).unwrap();
         assert_eq!(read_for(), 2);
-        watched.collect().unwrap();
+        watched.read(time()).unwrap();
         assert_eq!(read_for(), 2);
     }
 
@@ -956,10 +959,15 @@ mod tests {
         let top = top(processes);
         assert_eq!(
             top[0],
-            json!({ "name": "php-fpm", "count": 2, "cpu_percent": 25.0, "memory_bytes": 200 })
+            Tally {
+                name: "php-fpm".to_string(),
+                count: 2,
+                cpu_percent: 25.0,
+                memory_bytes: 200,
+            }
         );
-        assert_eq!(top[1]["name"], "postgres");
-        assert_eq!(top[2]["name"], "chrome");
+        assert_eq!(top[1].name, "postgres");
+        assert_eq!(top[2].name, "chrome");
         assert_eq!(top.len(), 3);
     }
 
@@ -972,26 +980,18 @@ mod tests {
             .collect();
         // Idle, but the biggest.
         processes.push(using("cache", 0.0, 10_000));
-        let names: Vec<Value> = top(processes)
+        let names: Vec<String> = top(processes)
             .into_iter()
-            .map(|program| program["name"].clone())
+            .map(|program| program.name)
             .collect();
-        assert_eq!(
-            names,
-            json!(["a", "b", "c", "d", "e", "cache"])
-                .as_array()
-                .unwrap()
-                .clone()
-        );
+        assert_eq!(names, ["a", "b", "c", "d", "e", "cache"]);
     }
 
     #[test]
     fn the_top_processes_are_this_hosts_own() {
-        let mut collector = TopProcessCollector::new(ProcessTable::shared(false).unwrap());
-        let output = collector.collect().unwrap();
-        let top = output.as_array().unwrap();
-        assert!(!top.is_empty() && top.len() <= 2 * TOP, "{output}");
-        assert!(top.iter().all(|program| program["memory_bytes"].is_u64()));
+        let table = ProcessTable::shared(false).unwrap();
+        let top = top(ProcessTable::running_for(&table, 1));
+        assert!(!top.is_empty() && top.len() <= 2 * TOP, "{top:?}");
     }
 
     #[test]
@@ -1004,32 +1004,26 @@ mod tests {
     }
 
     #[test]
-    fn sensors_give_a_list_even_when_there_are_none() {
+    fn sensors_give_only_temperatures_a_host_could_have() {
         let mut collector = SensorCollector::new().unwrap();
-        assert!(collector.collect().unwrap().is_array());
+        let sensors = collector.measure();
+        assert!(sensors.iter().all(|(_, celsius)| is_plausible(*celsius)));
     }
 
+    /// Sensors without a temperature, or with one no host could have, aren't read.
     #[test]
     fn sensor_entries_have_a_series_for_each_sensor() {
         let collector = SensorCollector::new().unwrap();
-        let output = json!([
-            { "label": "CPU", "celsius": 45.5 },
-            { "label": "Battery" },
-            // One without a label can't be told from the others.
-            { "celsius": 30.0 },
-        ]);
-        let entries = collector.entries(&output, time());
+        let sensors = [("CPU".to_string(), 45.5)];
+        let entries = sensor_entries(&sensors, time());
         assert_eq!(
             said(&entries),
-            [
-                ("sensor.temperature[CPU]".to_string(), json!(45.5)),
-                ("sensor.temperature[Battery]".to_string(), Value::Null),
-            ]
+            [("sensor.temperature[CPU]".to_string(), json!(45.5))]
         );
         every_metric_has_an_entry(&collector, &entries);
 
         // A host with no sensors says it has nothing.
-        let none = collector.entries(&json!([]), time());
+        let none = sensor_entries(&[], time());
         assert_eq!(
             said(&none),
             [("sensor.temperature".to_string(), Value::Null)]
@@ -1039,19 +1033,18 @@ mod tests {
 
     #[test]
     fn sensors_sharing_a_label_are_one_series_and_one_without_a_name_is_none() {
-        let collector = SensorCollector::new().unwrap();
-        let output = json!([
-            { "label": "Core", "celsius": 40.0 },
-            { "label": "Core", "celsius": 50.0 },
-            { "label": "", "celsius": 30.0 },
-        ]);
+        let sensors = [
+            ("Core".to_string(), 40.0),
+            ("Core".to_string(), 50.0),
+            (String::new(), 30.0),
+        ];
         assert_eq!(
-            said(&collector.entries(&output, time())),
+            said(&sensor_entries(&sensors, time())),
             [("sensor.temperature[Core]".to_string(), json!(40.0))]
         );
 
         // Only one with no name, so there's no series, which is said.
-        let unnamed = collector.entries(&json!([{ "label": "", "celsius": 30.0 }]), time());
+        let unnamed = sensor_entries(&[(String::new(), 30.0)], time());
         assert_eq!(
             said(&unnamed),
             [("sensor.temperature".to_string(), Value::Null)]
@@ -1061,11 +1054,22 @@ mod tests {
     #[test]
     fn process_entries_have_a_series_for_each_watched_name() {
         let collector = processes_watching(&[]);
-        let output = json!([
-            { "name": "nginx", "count": 2, "cpu_percent": 5.0, "memory_bytes": 200 },
-            { "name": "sshd", "count": 0 },
-        ]);
-        let entries = collector.entries(&output, time());
+        let tallies = [
+            Tally {
+                name: "nginx".to_string(),
+                count: 2,
+                cpu_percent: 5.0,
+                memory_bytes: 200,
+            },
+            // Nothing running is none of everything.
+            Tally {
+                name: "sshd".to_string(),
+                count: 0,
+                cpu_percent: 0.0,
+                memory_bytes: 0,
+            },
+        ];
+        let entries = process_entries(&tallies, time());
         assert_eq!(
             said(&entries),
             [
@@ -1073,14 +1077,14 @@ mod tests {
                 ("process.cpu[nginx]".to_string(), json!(5.0)),
                 ("process.memory[nginx]".to_string(), json!(200)),
                 ("process.count[sshd]".to_string(), json!(0)),
-                ("process.cpu[sshd]".to_string(), Value::Null),
-                ("process.memory[sshd]".to_string(), Value::Null),
+                ("process.cpu[sshd]".to_string(), json!(0.0)),
+                ("process.memory[sshd]".to_string(), json!(0)),
             ]
         );
         every_metric_has_an_entry(&collector, &entries);
 
         // With no names to watch, each metric says it has nothing.
-        let none = collector.entries(&json!([]), time());
+        let none = process_entries(&[], time());
         assert_eq!(
             said(&none),
             [
@@ -1095,11 +1099,21 @@ mod tests {
     #[test]
     fn top_process_entries_have_a_series_for_each_program() {
         let collector = TopProcessCollector::new(ProcessTable::shared(false).unwrap());
-        let output = json!([
-            { "name": "php-fpm", "count": 2, "cpu_percent": 25.0, "memory_bytes": 200 },
-            { "name": "postgres", "cpu_percent": 20.0 },
-        ]);
-        let entries = collector.entries(&output, time());
+        let programs = [
+            Tally {
+                name: "php-fpm".to_string(),
+                count: 2,
+                cpu_percent: 25.0,
+                memory_bytes: 200,
+            },
+            Tally {
+                name: "postgres".to_string(),
+                count: 1,
+                cpu_percent: 20.0,
+                memory_bytes: 900,
+            },
+        ];
+        let entries = top_entries(&programs, time());
         assert_eq!(
             said(&entries),
             [
@@ -1107,13 +1121,13 @@ mod tests {
                 ("top.memory[php-fpm]".to_string(), json!(200)),
                 ("top.count[php-fpm]".to_string(), json!(2)),
                 ("top.cpu[postgres]".to_string(), json!(20.0)),
-                ("top.memory[postgres]".to_string(), Value::Null),
-                ("top.count[postgres]".to_string(), Value::Null),
+                ("top.memory[postgres]".to_string(), json!(900)),
+                ("top.count[postgres]".to_string(), json!(1)),
             ]
         );
         every_metric_has_an_entry(&collector, &entries);
 
-        let none = collector.entries(&json!([]), time());
+        let none = top_entries(&[], time());
         assert_eq!(
             said(&none),
             [
@@ -1129,22 +1143,20 @@ mod tests {
     #[test]
     fn what_sensors_and_processes_really_say_becomes_entries_for_their_metrics() {
         let mut sensors = SensorCollector::new().unwrap();
-        let output = sensors.collect().unwrap();
-        every_metric_has_an_entry(&sensors, &sensors.entries(&output, time()));
+        let entries = sensors.read(time()).unwrap();
+        every_metric_has_an_entry(&sensors, &entries);
 
         let exe = std::env::current_exe().unwrap();
         let name = exe.file_name().unwrap().to_string_lossy().to_string();
         let mut watched = processes_watching(&[&name]);
-        let output = watched.collect().unwrap();
-        let entries = watched.entries(&output, time());
+        let entries = watched.read(time()).unwrap();
         every_metric_has_an_entry(&watched, &entries);
         let count = &said(&entries)[0];
         assert_eq!(count.0, format!("process.count[{name}]"));
         assert!(count.1.as_u64() >= Some(1), "{count:?}");
 
         let mut top = TopProcessCollector::new(ProcessTable::shared(false).unwrap());
-        let output = top.collect().unwrap();
-        let entries = top.entries(&output, time());
+        let entries = top.read(time()).unwrap();
         every_metric_has_an_entry(&top, &entries);
         assert!(
             said(&entries)
