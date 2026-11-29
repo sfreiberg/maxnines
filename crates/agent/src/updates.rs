@@ -106,7 +106,7 @@ fn look_entries(output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
     // package manager would have said and didn't. What was asked is still
     // known, and each system says its own numbers, so the others have nothing.
     let problem = filled(at(output, "problem")).as_str();
-    let says = numbers_of(at(output, "manager").as_str().unwrap_or_default());
+    let says = numbers_of(at(output, "manager").as_str());
     for (metric, field, uncounted) in UPDATES_FIELDS {
         // Or why this number alone couldn't be counted.
         let alone = uncounted.and_then(|uncounted| filled(at(output, uncounted)).as_str());
@@ -138,10 +138,15 @@ const UPDATES_NUMBERS: [&str; 5] = [
     "updates.lists_age",
 ];
 
-/// The numbers a package manager is asked for, by what its row calls it. One
-/// that isn't known, as when the first look never finished, could say any of
-/// them, so what went wrong is the error of them all.
-fn numbers_of(manager: &str) -> &'static [&'static str] {
+/// The numbers a package manager is asked for, by what its row calls it. With no
+/// row to say what was asked, as when the first look never finished, it could be
+/// any of them, so what went wrong is the error of them all. A system whose
+/// package manager isn't known has a row that says so, and is only known to have
+/// updates to count.
+fn numbers_of(manager: Option<&str>) -> &'static [&'static str] {
+    let Some(manager) = manager else {
+        return &UPDATES_NUMBERS;
+    };
     match manager {
         "apt" | "dnf" | "yum" | "zypper" | "windows_update" => &[
             "updates.pending",
@@ -161,7 +166,7 @@ fn numbers_of(manager: &str) -> &'static [&'static str] {
             "updates.lists_age",
         ],
         "softwareupdate" => &["updates.pending", "updates.lists_age"],
-        _ => &UPDATES_NUMBERS,
+        _ => &["updates.pending"],
     }
 }
 
@@ -1068,8 +1073,28 @@ mod tests {
         }
         assert_eq!(errors("pkg"), [pending, vulnerable, reboot, lists]);
         assert_eq!(errors("softwareupdate"), [pending, lists]);
-        // A distribution whose package manager isn't known could say any of them.
-        assert_eq!(errors(""), [pending, security, vulnerable, reboot, lists]);
+        // A distribution whose package manager isn't known is only known to have
+        // updates to count, which its row says every time.
+        assert_eq!(errors(""), [pending]);
+        assert_eq!(Found::problem("", "no").to_value()["manager"], "");
+    }
+
+    /// The look before said this system's package manager isn't known, which is
+    /// still so, where a first look that never finished has said nothing.
+    #[test]
+    fn a_look_that_did_not_finish_where_the_manager_is_not_known_is_one_error() {
+        let known = Found::problem("", "Updates aren't read on this system");
+        let mut collector = UpdatesCollector {
+            background: Background::missing(known.to_value(), Missed::OutOfTime),
+        };
+        let read = read_once(&mut collector);
+        every_metric_has_an_entry(&collector, &read);
+        let failed: Vec<&str> = read
+            .iter()
+            .filter(|entry| matches!(entry.reading, Reading::Error(_)))
+            .map(|entry| entry.metric.as_str())
+            .collect();
+        assert_eq!(failed, ["updates.pending"]);
     }
 
     /// Nothing is known yet, not even what would be asked, so no number can be
@@ -1138,8 +1163,8 @@ mod tests {
         let why = format!("Updates couldn't be counted: {FAILED_UNEXPECTEDLY}");
         for entry in &read {
             // pacman has no count of security updates or vulnerable packages.
-            let said = numbers_of("pacman").contains(&entry.metric.as_str());
-            assert_eq!(numbers_of("pacman").len(), 3);
+            let said = numbers_of(Some("pacman")).contains(&entry.metric.as_str());
+            assert_eq!(numbers_of(Some("pacman")).len(), 3);
             let failed = entry.reading == Reading::Error(why.clone());
             assert_eq!(failed, said, "{}", entry.metric);
             // What was known isn't said again as if it were read now.

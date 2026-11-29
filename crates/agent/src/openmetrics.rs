@@ -19,7 +19,7 @@ use maxnines_checks::openmetrics::{
     MAX_SERIES, Page, TIMED_OUT, TIMEOUT, Totals, without_new_totals,
 };
 use maxnines_collectors::descriptions::OPENMETRICS;
-use maxnines_collectors::entries::{Entries, at, filled, under};
+use maxnines_collectors::entries::{Entries, at, filled, owners};
 use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::{check_metrics_pages, is_page_name};
@@ -216,28 +216,9 @@ impl Collector for OpenMetricsCollector {
     /// page's: the page, then the line, labels and all.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
         let mut entries = Entries::at(time).described(&OPENMETRICS);
-        let rows = rows_of(output);
-        // The page whose lines the rows that follow are.
-        let mut page = None;
-        for (index, row) in rows.iter().enumerate() {
-            let name = row.get("name").and_then(Value::as_str);
-            if row.get("up").is_none() {
-                match line_of(page, row) {
-                    // The running total as the page gave it, not its change.
-                    Some((page, line)) if is_total(row) => {
-                        entries.read("openmetrics.total", &[page, line], at(row, "change_total"));
-                    }
-                    Some((page, line)) => {
-                        entries.read("openmetrics.value", &[page, line], at(row, "value"));
-                    }
-                    None => {}
-                }
-                continue;
-            }
-            // One without a name can't be told from the others, and nor can its
-            // lines.
-            page = name;
-            let Some(name) = name else { continue };
+        // A line's row is named by its page and the line, joined by a space.
+        for page in owners(rows_of(output), "up", ' ') {
+            let (name, row) = (page.name, page.item);
             // A page that didn't answer is a value of whether it's up, and why is
             // the error of everything it would have said, which the page's own
             // series speaks for. One that answered says each of its lines, or that
@@ -245,29 +226,26 @@ impl Collector for OpenMetricsCollector {
             entries.read("openmetrics.up", &[name], at(row, "up"));
             let why = filled(at(row, "error")).as_str();
             entries.read_or("openmetrics.dropped", &[name], at(row, "dropped"), why);
-            let lines = || {
-                let rest = rows[index + 1..].iter();
-                rest.take_while(|row| row.get("up").is_none())
-                    .filter(|row| line_of(page, row).is_some())
-            };
             for (metric, total) in [("openmetrics.value", false), ("openmetrics.total", true)] {
+                let has_lines = page.under.iter().any(|(_, row)| is_total(row) == total);
                 match why {
                     Some(why) => entries.error(metric, &[name], why),
-                    None if lines().any(|row| is_total(row) == total) => {}
+                    None if has_lines => {}
                     None => entries.nothing(metric, &[name]),
+                }
+            }
+            for (line, row) in page.under {
+                match is_total(row) {
+                    // The running total as the page gave it, not its change.
+                    true => {
+                        entries.read("openmetrics.total", &[name, line], at(row, "change_total"));
+                    }
+                    false => entries.read("openmetrics.value", &[name, line], at(row, "value")),
                 }
             }
         }
         entries.done()
     }
-}
-
-/// The page a line's row belongs to and the line, from the row's name, which is the
-/// two joined by a space: the page is the one whose own row came before it. Nothing
-/// for a row that isn't under that page's name.
-fn line_of<'a>(page: Option<&'a str>, row: &'a Value) -> Option<(&'a str, &'a str)> {
-    let page = page?;
-    Some((page, under(row.get("name")?.as_str()?, page, ' ')?))
 }
 
 /// Whether a line's row is a running total's rather than a level's.

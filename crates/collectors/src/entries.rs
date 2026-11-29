@@ -235,11 +235,56 @@ pub fn named<'a>(rows: &'a [Value], key: &'a str) -> impl Iterator<Item = (&'a s
 /// What a name adds to the one it's under, `jobs` for `app.jobs` under `app` where
 /// a dot joins them, or nothing for a name that isn't under it. The name it's under
 /// is taken off whole rather than the name split where the two join, as either part
-/// can hold what joins them.
+/// can hold what joins them. A name that adds only spaces adds nothing, as that
+/// couldn't name a series.
 pub fn under<'a>(name: &'a str, owner: &str, joint: char) -> Option<&'a str> {
     name.strip_prefix(owner)?
         .strip_prefix(joint)
-        .filter(|added| !added.is_empty())
+        .filter(|added| !added.trim().is_empty())
+}
+
+/// An item of a list that the items after it come under, such as a plugin's own
+/// item, which its values follow.
+#[derive(Debug, PartialEq)]
+pub struct Owner<'a> {
+    /// What its `name` field says.
+    pub name: &'a str,
+    pub item: &'a Value,
+    /// Each item under it, in order, with what the item's name adds to its own,
+    /// which is what the item's series is named by under the owner's.
+    pub under: Vec<(&'a str, &'a Value)>,
+}
+
+/// Each owner in a list, with the items under it. An owner's item is one with
+/// the field `owns`, and the items under it are those between it and the next
+/// owner's whose `name` is its own, then `joint`, then more, as [`under`] says.
+/// Any other item there is nobody's. An owner without a name can't be told from
+/// the others, and nor can what follows it, so both are left out, as is whatever
+/// comes before the first owner.
+pub fn owners<'a>(items: &'a [Value], owns: &str, joint: char) -> Vec<Owner<'a>> {
+    let mut owners: Vec<Owner<'a>> = Vec::new();
+    // Whether the newest owner's item said what it's called, so it's the last
+    // of these.
+    let mut named = false;
+    for item in items {
+        let name = item.get("name").and_then(Value::as_str);
+        if item.get(owns).is_some() {
+            named = name.is_some();
+            owners.extend(name.map(|name| Owner {
+                name,
+                item,
+                under: Vec::new(),
+            }));
+            continue;
+        }
+        let Some(owner) = owners.last_mut().filter(|_| named) else {
+            continue;
+        };
+        if let Some(added) = name.and_then(|name| under(name, owner.name, joint)) {
+            owner.under.push((added, item));
+        }
+    }
+    owners
 }
 
 /// What's there, or null for text that's empty, which is how output whose texts are
@@ -671,11 +716,65 @@ mod tests {
         for (name, owner) in [
             ("app", "app"),
             ("app.", "app"),
+            // Only spaces couldn't name a series.
+            ("app. ", "app"),
             ("apple.jobs", "app"),
             ("jobs", "app"),
         ] {
             assert_eq!(under(name, owner, '.'), None, "{name}");
         }
+    }
+
+    #[test]
+    fn each_owner_has_the_items_under_its_name_until_the_next() {
+        let items = [
+            // Before any owner, so nobody's.
+            json!({ "name": "app.early", "value": 0 }),
+            json!({ "name": "app", "ok": 1 }),
+            json!({ "name": "app.jobs", "value": 1 }),
+            // Not under its name, which doesn't end what is.
+            json!({ "name": "other.jobs", "value": 2 }),
+            json!({ "value": 3 }),
+            json!({ "name": "app. ", "value": 4 }),
+            json!({ "name": "app.v2.waiting", "value": 5 }),
+            // One with nothing under it.
+            json!({ "name": "idle", "ok": 0 }),
+            // One without a name, and what follows it, which isn't the one
+            // before's.
+            json!({ "ok": 1 }),
+            json!({ "name": "idle.jobs", "value": 6 }),
+            json!({ "name": "app.v2", "ok": 1 }),
+            json!({ "name": "app.v2.waiting", "value": 7 }),
+        ];
+        assert_eq!(
+            owners(&items, "ok", '.'),
+            [
+                Owner {
+                    name: "app",
+                    item: &items[1],
+                    under: vec![("jobs", &items[2]), ("v2.waiting", &items[6])],
+                },
+                Owner {
+                    name: "idle",
+                    item: &items[7],
+                    under: Vec::new(),
+                },
+                Owner {
+                    name: "app.v2",
+                    item: &items[10],
+                    under: vec![("waiting", &items[11])],
+                },
+            ]
+        );
+        assert_eq!(owners(&[], "ok", '.'), []);
+        // Whatever joins the names, and whatever only an owner has.
+        let rows = [
+            json!({ "name": "node", "up": 1 }),
+            json!({ "name": "node queue{a=\"b c\"}", "value": 1 }),
+        ];
+        let pages = owners(&rows, "up", ' ');
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].under, [("queue{a=\"b c\"}", &rows[1])]);
     }
 
     #[test]

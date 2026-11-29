@@ -110,14 +110,18 @@ impl Collector for SmartCollector {
         // A drive that can't be read is named by its device, and keeps the series
         // it was last read as, which is the one that has nothing now. Unless this
         // look read that series: the same drive under another device, which is
-        // what's said of it, and what couldn't be read is only its old device.
+        // what's said of it, and what couldn't be read is only its old device. Two
+        // devices that can't be read can both have last been read as one drive,
+        // and a series has one entry, so only the first keeps it and the other is
+        // its device too.
         let last = |drive| filled(at(drive, "series")).as_str();
-        let read: HashSet<&str> = named(rows, "name")
+        // The series spoken for: each drive that was read, then each one kept.
+        let mut taken: HashSet<&str> = named(rows, "name")
             .filter(|(_, drive)| last(drive).is_none())
             .map(|(name, _)| name)
             .collect();
         let named = named(rows, "name").map(|(name, drive)| {
-            let series = last(drive).filter(|series| !read.contains(series));
+            let series = last(drive).filter(|series| taken.insert(series));
             (series.unwrap_or(name), drive)
         });
         for (name, drive) in named {
@@ -846,6 +850,53 @@ mod tests {
             format!("smart.healthy[{nvme}]"),
             json!({ "error": "it stopped answering" })
         )));
+    }
+
+    /// The drive moved to a new device and then stopped answering while its old
+    /// device was still listed, so both devices were last read as the one drive.
+    /// A series has one entry, so the second would be left out.
+    #[test]
+    fn two_devices_last_read_as_one_drive_are_not_one_series() {
+        let collector = asking_nothing();
+        let mut known = Known::default();
+        let nvme = "Samsung SSD 980 PRO 1TB S5GXNF0R654321B";
+        let unreadable = |device: &str| Drive::Unreadable {
+            device: device.into(),
+            error: format!("{device} stopped answering"),
+        };
+        known.publish(Ok(Round::Drives(vec![parse_drive(
+            "/dev/nvme0",
+            NVME.as_bytes(),
+        )])));
+        known.publish(Ok(Round::Drives(vec![
+            unreadable("/dev/nvme0"),
+            parse_drive("/dev/nvme1", NVME.as_bytes()),
+        ])));
+        let output = known.publish(Ok(Round::Drives(vec![
+            unreadable("/dev/nvme0"),
+            unreadable("/dev/nvme1"),
+        ])));
+        assert_eq!(output[0]["series"], nvme);
+        assert_eq!(output[1]["series"], nvme);
+
+        let entries = collector.entries(&output, time());
+        every_metric_has_an_entry(&collector, &entries);
+        let said = said(&entries);
+        assert_eq!(said.len(), SMART_METRICS.len() * 2);
+        for (name, value) in [
+            (
+                format!("smart.healthy[{nvme}]"),
+                json!({ "error": "/dev/nvme0 stopped answering" }),
+            ),
+            (format!("smart.device[{nvme}]"), json!("/dev/nvme0")),
+            (
+                "smart.healthy[/dev/nvme1]".to_string(),
+                json!({ "error": "/dev/nvme1 stopped answering" }),
+            ),
+            ("smart.device[/dev/nvme1]".to_string(), json!("/dev/nvme1")),
+        ] {
+            assert!(said.contains(&(name.clone(), value)), "{name}: {said:?}");
+        }
     }
 
     /// What was known stays for the host's page, but it isn't a reading of the

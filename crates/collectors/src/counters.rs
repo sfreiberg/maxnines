@@ -187,16 +187,19 @@ impl Collector for CounterCollector {
         let mut entries = Entries::at(time).described(&COUNTER_DESCRIPTIONS);
         let items = output.as_array().map(Vec::as_slice).unwrap_or_default();
         let named = || named(items, "name");
-        // The wildcard paths, which are what the other items can be instances of.
+        // The wildcard paths that were read, which are what the other items can be
+        // instances of. One that failed has an error for everything under it, which
+        // a value read in the same look can't be under.
         let wildcards: Vec<&str> = named()
             .filter(|(name, item)| item.get("ok").is_some() && name.contains("(*)"))
+            .filter(|(_, item)| filled(at(item, "error")).is_null())
             .map(|(name, _)| name)
             .collect();
         for (name, item) in named() {
             let value = at(item, "value");
             // An instance of a wildcard path, which says nothing of whether the
             // path works. A path configured on its own can be one too, when a
-            // wildcard path covers it.
+            // wildcard path that was read covers it.
             let of = wildcards
                 .iter()
                 .filter_map(|path| Some((*path, instance_of(path, name)?)));
@@ -569,6 +572,54 @@ mod tests {
             );
             every_metric_has_an_entry(&collector, &none);
         }
+    }
+
+    /// The wildcard path's error speaks for everything under it, so what was read of
+    /// a path configured on its own is said under that path alone.
+    #[test]
+    fn a_path_under_a_wildcard_that_failed_is_said_under_its_own_path_only() {
+        let collector = CounterCollector::new(Vec::new());
+        let wildcard = r"\Process(*)\Threads".to_string();
+        let own = r"\Process(_Total)\Threads".to_string();
+        let read = Reading::Values {
+            values: vec![(own.clone(), 4.0)],
+            dropped: 0,
+        };
+        let readings = [
+            (wildcard.clone(), Reading::Failed(NOT_READ)),
+            (own.clone(), read.clone()),
+        ];
+        let entries = collector.entries(&output(&readings), time());
+        let of = |name: &str| name.to_string();
+        assert_eq!(
+            said(&entries),
+            [
+                (of(r"counter.ok[\Process(*)\Threads]"), json!(false)),
+                (
+                    of(r"counter.value[\Process(*)\Threads]"),
+                    json!({ "error": NOT_READ })
+                ),
+                (
+                    of(r"counter.dropped[\Process(*)\Threads]"),
+                    json!({ "error": NOT_READ })
+                ),
+                (of(r"counter.ok[\Process(_Total)\Threads]"), json!(true)),
+                (of(r"counter.value[\Process(_Total)\Threads]"), json!(4.0)),
+            ]
+        );
+        every_metric_has_an_entry(&collector, &entries);
+
+        // One that's waiting for its second look was read, so it's as any other
+        // that works.
+        let readings = [(wildcard, Reading::Waiting), (own, read)];
+        let entries = collector.entries(&output(&readings), time());
+        assert!(
+            said(&entries).contains(&(
+                of(r"counter.value[\Process(*)\Threads, _Total]"),
+                json!(4.0)
+            )),
+            "{entries:?}"
+        );
     }
 
     #[test]

@@ -89,7 +89,9 @@ impl Collector for RaidCollector {
     /// series the same look read. Then it's the error of what's known to be
     /// missing, which is the rest of each pool `zpool list` named when `zpool
     /// status` couldn't be asked, and otherwise of a series named by what was
-    /// asked, as the problem's row is, which is never an array's name.
+    /// asked, as the problem's row is, which is never an array's name. Pools that
+    /// couldn't be listed are missing what every array has as well as what only
+    /// ZFS says, as a pool is an array too.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
         let Some(rows) = output.as_array() else {
             return Vec::new();
@@ -123,13 +125,15 @@ impl Collector for RaidCollector {
             let unread = unread_of(row);
             let asked = [at(row, "name").as_str().unwrap_or_default()];
             let series = |some_read: bool| if some_read { &asked[..] } else { &[] };
-            if unread != Some(Unread::Pools.as_str()) {
+            // Said of each pool above, when it's why they have no more.
+            let said = any_pool && unread == Some(Unread::Pools.as_str());
+            // A pool is an array too, so pools that couldn't be asked about are
+            // missing what every array has as well as what only ZFS says.
+            if !said {
                 for metric in ARRAY_METRICS {
                     entries.error(metric, series(any_read), problem);
                 }
             }
-            // Said of each pool above, when it's why they have no more.
-            let said = any_pool && unread == Some(Unread::Pools.as_str());
             if unread != Some(Unread::Arrays.as_str()) && !said {
                 for metric in ZFS_METRICS {
                     entries.error(metric, series(any_pool), problem);
@@ -1479,19 +1483,42 @@ mod tests {
         };
         let entries = collector.entries(&found.to_value(), time());
         every_metric_has_an_entry(&collector, &entries);
+        no_error_covers_what_was_read(&entries);
         let read = said(&entries);
-        assert_eq!(read.len(), RAID_METRICS.len());
+        let why = json!({ "error": "zpool couldn't be run" });
+        assert_eq!(read.len(), RAID_METRICS.len() + ARRAY_METRICS.len());
         assert!(read.contains(&("raid.degraded[/dev/md0]".to_string(), json!(true))));
         for metric in ZFS_METRICS {
             assert!(
-                read.contains(&(
-                    metric.to_string(),
-                    json!({ "error": "zpool couldn't be run" })
-                )),
+                read.contains(&(metric.to_string(), why.clone())),
                 "{metric}: {read:?}"
             );
         }
-        assert!(read.iter().all(|(name, _)| !name.contains("zpool")));
+        // A pool has what every array has too, which md's array was read for, so
+        // it's the error of a series named by what was asked.
+        for metric in ARRAY_METRICS {
+            assert!(
+                read.contains(&(format!("{metric}[/usr/sbin/zpool]"), why.clone())),
+                "{metric}: {read:?}"
+            );
+        }
+
+        // With no arrays read either, a pool could have been any series of both.
+        let found = Found {
+            arrays: Vec::new(),
+            problems: vec![(
+                "/usr/sbin/zpool",
+                Unread::Pools,
+                "zpool couldn't be run".into(),
+            )],
+        };
+        let entries = collector.entries(&found.to_value(), time());
+        every_metric_has_an_entry(&collector, &entries);
+        assert_eq!(entries.len(), RAID_METRICS.len());
+        for (name, value) in said(&entries) {
+            assert_eq!(value, why, "{name}");
+            assert!(!name.contains('['), "{name}");
+        }
 
         // What isn't ZFS couldn't be asked, on a host with no pools.
         let found = Found {

@@ -21,7 +21,7 @@ use crate::custom::{Failure, run_command};
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use maxnines_collectors::descriptions::COMMAND;
-use maxnines_collectors::entries::{Entries, at, filled, under};
+use maxnines_collectors::entries::{Entries, at, filled, owners};
 use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::is_custom_metric_name;
@@ -163,21 +163,9 @@ impl Collector for CommandCollector {
     /// series under the plugin's: the plugin, then the value's label.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
         let mut entries = Entries::at(time).described(&COMMAND);
-        let items = rows_of(output);
-        // The plugin whose values the items that follow are.
-        let mut plugin = None;
-        for (index, item) in items.iter().enumerate() {
-            let name = item.get("name").and_then(Value::as_str);
-            if item.get("status").is_none() {
-                if let Some((plugin, label)) = value_of(plugin, name) {
-                    entries.read("command.value", &[plugin, label], at(item, "value"));
-                }
-                continue;
-            }
-            // One without a name can't be told from the others, and nor can its
-            // values.
-            plugin = name;
-            let Some(name) = name else { continue };
+        // A value's item is named by its plugin and its label, joined by a dot.
+        for plugin in owners(rows_of(output), "status", '.') {
+            let (name, item) = (plugin.name, plugin.item);
             // One that couldn't be run is unknown, which is a status like any
             // other, and its message says why.
             entries.read("command.status", &[name], at(item, "status"));
@@ -186,28 +174,17 @@ impl Collector for CommandCollector {
             // Why it couldn't be run is the error of the values it didn't give,
             // which the plugin's own series speaks for. One that ran says each of
             // its values, or that it has none, so the error ends either way.
-            let next = items
-                .get(index + 1)
-                .filter(|next| next.get("status").is_none());
-            let has_values = next.is_some_and(|next| {
-                value_of(plugin, next.get("name").and_then(Value::as_str)).is_some()
-            });
             match filled(at(item, "error")).as_str() {
                 Some(why) => entries.error("command.value", &[name], why),
-                None if has_values => {}
+                None if !plugin.under.is_empty() => {}
                 None => entries.nothing("command.value", &[name]),
+            }
+            for (label, value) in plugin.under {
+                entries.read("command.value", &[name, label], at(value, "value"));
             }
         }
         entries.done()
     }
-}
-
-/// The plugin a value's item belongs to and the value's label, from the item's
-/// name, which is the two joined by a dot: the plugin is the one whose own item
-/// came before it. Nothing for an item that isn't under that plugin's name.
-fn value_of<'a>(plugin: Option<&'a str>, name: Option<&'a str>) -> Option<(&'a str, &'a str)> {
-    let plugin = plugin?;
-    Some((plugin, under(name?, plugin, '.')?))
 }
 
 /// How a plugin's run went.
@@ -608,6 +585,40 @@ mod tests {
         );
         every_metric_has_an_entry(&collector, &entries);
         each_is_for_a_series(&entries);
+    }
+
+    /// A label that's only spaces couldn't name a series, so it has no entry, and
+    /// a plugin with no other value says it has none: an error from before on the
+    /// plugin's own series still ends.
+    #[test]
+    fn a_value_with_a_blank_label_is_not_one_of_the_plugins_values() {
+        let collector = running_nothing();
+        let of = |name: &str| name.to_string();
+        let (_, values) = parse_output("LOAD OK | ' '=1");
+        assert_eq!(values, BTreeMap::from([(" ".to_string(), 1.0)]));
+        let worked = |values| Outcome {
+            status: OK,
+            message: "LOAD OK".to_string(),
+            values,
+            failed: false,
+        };
+        let output = Value::Array(worked(values).report("load"));
+        assert_eq!(
+            said(&collector.entries(&output, time())),
+            [
+                (of("command.status[load]"), json!(0)),
+                (of("command.ok[load]"), json!(true)),
+                (of("command.message[load]"), json!("LOAD OK")),
+                (of("command.value[load]"), Value::Null),
+            ]
+        );
+        // Beside one that can, the plugin says nothing of its values itself.
+        let values = BTreeMap::from([(" ".to_string(), 1.0), ("load1".to_string(), 0.5)]);
+        let output = Value::Array(worked(values).report("load"));
+        assert_eq!(
+            said(&collector.entries(&output, time()))[3..],
+            [(of("command.value[load, load1]"), json!(0.5))]
+        );
     }
 
     #[test]

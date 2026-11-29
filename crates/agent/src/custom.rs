@@ -17,7 +17,7 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use maxnines_collectors::descriptions::CUSTOM;
-use maxnines_collectors::entries::{Entries, at, filled, under};
+use maxnines_collectors::entries::{Entries, at, filled, owners};
 use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::is_custom_metric_name;
@@ -163,49 +163,27 @@ impl Collector for CustomCollector {
     /// which is a series under the command's: the command, then the value's name.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
         let mut entries = Entries::at(time).described(&CUSTOM);
-        let items = rows_of(output);
-        // The command whose values the items that follow are.
-        let mut command = None;
-        for (index, item) in items.iter().enumerate() {
-            let name = item.get("name").and_then(Value::as_str);
+        // One of several values is named by its command and its own name, joined
+        // by a dot, and says nothing of whether the command worked.
+        for command in owners(rows_of(output), "ok", '.') {
+            let (name, item) = (command.name, command.item);
             let value = at(item, "value");
-            // One of a command's several values, which says nothing of whether the
-            // command worked.
-            if item.get("ok").is_none() {
-                if let Some((command, label)) = value_of(command, name) {
-                    entries.read("custom.value", &[command, label], value);
-                }
-                continue;
-            }
-            // One without a name can't be told from the others, and nor can its
-            // values.
-            command = name;
-            let Some(name) = name else { continue };
             // A command that failed is a value of whether it worked, and why is the
             // error of the values it didn't give, which the command's own series
             // speaks for. One that worked says its value, or each of several, or
             // that it has none, so the error ends either way.
             entries.read("custom.ok", &[name], at(item, "ok"));
-            let next = items.get(index + 1).filter(|next| next.get("ok").is_none());
-            let has_values = next.is_some_and(|next| {
-                value_of(command, next.get("name").and_then(Value::as_str)).is_some()
-            });
             match filled(at(item, "error")).as_str() {
                 Some(why) if value.is_null() => entries.error("custom.value", &[name], why),
-                _ if value.is_null() && has_values => {}
+                _ if value.is_null() && !command.under.is_empty() => {}
                 _ => entries.read("custom.value", &[name], value),
+            }
+            for (label, item) in command.under {
+                entries.read("custom.value", &[name, label], at(item, "value"));
             }
         }
         entries.done()
     }
-}
-
-/// The command a value's item belongs to and the value's name under it, from the
-/// item's name, which is the two joined by a dot: the command is the one whose own
-/// item came before it. Nothing for an item that isn't under that command's name.
-fn value_of<'a>(command: Option<&'a str>, name: Option<&'a str>) -> Option<(&'a str, &'a str)> {
-    let command = command?;
-    Some((command, under(name?, command, '.')?))
 }
 
 /// What a command printed.
@@ -603,6 +581,36 @@ mod tests {
             ]
         );
         every_metric_has_an_entry(&collector, &entries);
+    }
+
+    /// A name that adds only spaces to the command's couldn't name a series, so it
+    /// has no entry, and a command with no other value says it has none: an error
+    /// from before on the command's own series still ends.
+    #[test]
+    fn a_value_with_a_blank_name_is_not_one_of_the_commands_values() {
+        let collector = running_nothing();
+        let of = |name: &str| name.to_string();
+        let output = json!([{ "name": "app", "ok": 1 }, { "name": "app. ", "value": 1.0 }]);
+        assert_eq!(
+            said(&collector.entries(&output, time())),
+            [
+                (of("custom.ok[app]"), json!(true)),
+                (of("custom.value[app]"), Value::Null),
+            ]
+        );
+        // Beside one that can, the command says nothing of its values itself.
+        let output = json!([
+            { "name": "app", "ok": 1 },
+            { "name": "app. ", "value": 1.0 },
+            { "name": "app.jobs", "value": 3.0 },
+        ]);
+        assert_eq!(
+            said(&collector.entries(&output, time())),
+            [
+                (of("custom.ok[app]"), json!(true)),
+                (of("custom.value[app, jobs]"), json!(3.0)),
+            ]
+        );
     }
 
     #[test]
