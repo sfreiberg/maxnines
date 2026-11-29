@@ -5,6 +5,11 @@
 //! from each time they were read together. What's asked of the metric is then
 //! answered from those values just as a store answers it from a stored metric's.
 //!
+//! Over a range long enough to be read from what's rolled up, there are no
+//! readings to work values out from, only what each input came to over each span.
+//! The metric is worked out from those, which [`rolled_cell`] says exactly how, so
+//! its average is the CEL of its inputs' averages and its peaks are approximate.
+//!
 //! A reader of a store goes inside a [`WorkedOutReader`], which answers for these
 //! metrics and leaves every other to the store.
 
@@ -23,7 +28,7 @@ use serde_json::Value;
 use super::rollups::RATE_LEAD;
 use super::{
     Current, LatestPoint, LatestQuery, MetricsReader, PointsQuery, StoreStats, StoredMetric,
-    StoredPoint,
+    StoredPoints,
 };
 use crate::calculations::{Calculation, CalculationQuery, SMALLEST_STEP};
 use crate::metrics::{
@@ -152,19 +157,24 @@ impl<'a> Worked<'a> {
         }
     }
 
-    /// Stored readings gathered into what each series' inputs were read as at
-    /// each time. A metric can be an input under more than one name.
-    fn gathered(&self, points: Vec<StoredPoint>) -> BTreeMap<SeriesKey, Readings> {
+    /// What a store handed over, each as its series, its time, its metric and what
+    /// the metric was then, gathered into what each series' inputs were at each
+    /// time. A metric can be an input under more than one name.
+    fn gathered<T: Copy>(
+        &self,
+        points: impl IntoIterator<Item = (SeriesKey, Timestamp, String, T)>,
+    ) -> BTreeMap<SeriesKey, BTreeMap<Timestamp, Vec<Option<T>>>> {
         let inputs = &self.described.inputs;
-        let mut gathered: BTreeMap<SeriesKey, Readings> = BTreeMap::new();
-        for point in points {
-            let readings = gathered.entry((point.host_id, point.series)).or_default();
-            let read = readings
-                .entry(point.time)
+        let mut gathered: BTreeMap<SeriesKey, BTreeMap<Timestamp, Vec<Option<T>>>> =
+            BTreeMap::new();
+        for (series, time, metric, was) in points {
+            let at_each = gathered.entry(series).or_default();
+            let then = at_each
+                .entry(time)
                 .or_insert_with(|| vec![None; inputs.len()]);
             for (index, input) in inputs.iter().enumerate() {
-                if input.metric == point.metric {
-                    read[index] = Some(point.value);
+                if input.metric == metric {
+                    then[index] = Some(was);
                 }
             }
         }
@@ -172,22 +182,86 @@ impl<'a> Worked<'a> {
     }
 }
 
+/// What a store kept of one input over one rolled-up span.
+#[derive(Debug, Clone, Copy)]
+struct RolledInput {
+    low: f64,
+    high: f64,
+    mean: f64,
+    samples: u64,
+}
+
+/// What a metric came to over a span that's read rolled up, from what a store kept
+/// of each of its inputs over that span, as nothing is kept for the metric itself.
+///
+/// - Its average is its CEL worked out from the inputs' averages.
+/// - Its lowest and highest are the lowest and highest of up to three values: that
+///   average, the CEL worked out from every input's lowest, and the CEL worked out
+///   from every input's highest. One of the last two that can't be worked out,
+///   as when it divides by nothing, is left out.
+/// - A running total's lowest, highest and average are those of its rate each
+///   second, which the CEL's `rate(x)` gives back, and a yes or no's are 0 if it
+///   was ever no, 1 if it was ever yes, and halfway between the two.
+/// - There's no value for a span whose average can't be worked out.
+///
+/// So the average is that of the inputs' averages, not of the values there would
+/// have been, and a peak is approximate: the inputs needn't have been at their
+/// lowest or highest together, and the CEL needn't be at its highest where they
+/// are. When spans are put together into a longer one, each counts for as many
+/// readings as the input with the fewest had, a yes or no's not being counted.
+fn rolled_cell(
+    value: &ReadValue,
+    time: Timestamp,
+    inputs: &[Option<RolledInput>],
+    span: TimeDelta,
+    facts: &CelValue,
+) -> Option<Cell> {
+    let secs = span.as_seconds_f64();
+    let worked_out = |part: fn(&RolledInput) -> f64| {
+        let came_to: Vec<Option<f64>> = inputs
+            .iter()
+            .map(|input| input.as_ref().map(part))
+            .collect();
+        let value = value.spanning(&came_to, secs, facts);
+        value.filter(|value| value.abs() <= LARGEST_VALUE)
+    };
+    let mean = worked_out(|input| input.mean)?;
+    let ends = [
+        worked_out(|input| input.low),
+        worked_out(|input| input.high),
+    ];
+    let ends = ends.into_iter().flatten();
+    let (low, high) = ends.fold((mean, mean), |(low, high), end| {
+        (low.min(end), high.max(end))
+    });
+    let counted = inputs.iter().flatten().map(|input| input.samples);
+    let readings = counted.filter(|samples| *samples > 0).min().unwrap_or(1) as f64;
+    Some(Cell {
+        time,
+        low,
+        high,
+        summed: mean * readings,
+        samples: readings,
+    })
+}
+
 impl WorkedOutReader {
     pub fn new(stored: Arc<dyn MetricsReader>, facts: Arc<dyn HostFacts>) -> Self {
         Self { stored, facts }
     }
 
-    /// The facts of the hosts whose series these are, ready for CEL, if the
-    /// metric's CEL reads any.
-    fn facts_for<T>(
+    /// The facts of the hosts these series are of, ready for CEL, if the metric's
+    /// CEL reads any.
+    fn facts_for<'s>(
         &self,
         value: &ReadValue,
-        series: &BTreeMap<SeriesKey, T>,
+        series: impl Iterator<Item = &'s SeriesKey>,
     ) -> Result<HashMap<String, CelValue>> {
         if !value.reads_facts() {
             return Ok(HashMap::new());
         }
-        let mut hosts: Vec<&str> = series.keys().map(|(host, _)| host.as_str()).collect();
+        let mut hosts: Vec<&str> = series.map(|(host, _)| host.as_str()).collect();
+        hosts.sort_unstable();
         hosts.dedup();
         let facts = self.facts.current(&hosts)?;
         Ok(facts
@@ -196,36 +270,69 @@ impl WorkedOutReader {
             .collect())
     }
 
-    /// Each value of a metric between two times, for `hosts` or for every host,
-    /// by series and in order of time, each as a cell of its own. Nothing at all
-    /// if none of its inputs has a reading stored there, which is how things are
-    /// for a host that hasn't said anything as entries.
+    /// What a metric was between two times, for `hosts` or for every host, by
+    /// series and in order of time: a cell for each value worked out from a
+    /// reading of its inputs, and, where a chart of this `step` is read from
+    /// what's rolled up, a cell for each rolled-up span before those, as
+    /// [`rolled_cell`] works it out. Nothing at all if nothing is stored there for
+    /// any of its inputs, which is how things are for a host that has only sent
+    /// collectors' output, and told apart from no values so that's read instead.
     fn cells(
         &self,
         worked: &Worked,
         hosts: Option<&[&str]>,
         (from, to): (Timestamp, Timestamp),
+        step: Option<TimeDelta>,
     ) -> Result<Option<BTreeMap<SeriesKey, Vec<Cell>>>> {
-        let points = self.stored.points(&PointsQuery {
+        let stored = self.stored.points(&PointsQuery {
             metrics: &worked.stored_as(),
             hosts,
-            from: from - worked.lead(),
+            from,
             to,
+            lead: worked.lead(),
+            step,
         })?;
-        if points.is_empty() {
+        if stored.read.is_empty() && stored.rolled.is_empty() {
             return Ok(None);
         }
         let Some(value) = &worked.value else {
             return Ok(Some(BTreeMap::new()));
         };
-        let gathered = worked.gathered(points);
-        let facts = self.facts_for(value, &gathered)?;
-        let mut cells = BTreeMap::new();
-        for (series, readings) in gathered {
-            let facts = facts.get(&series.0).unwrap_or(&CelValue::Null);
-            let values = value.over(&readings, facts).into_iter();
+        let rolled = worked.gathered(stored.rolled.into_iter().map(|point| {
+            let came_to = RolledInput {
+                low: point.low,
+                high: point.high,
+                mean: point.mean,
+                samples: point.samples,
+            };
+            let series = (point.host_id, point.series);
+            (series, point.time, point.metric, came_to)
+        }));
+        let read: BTreeMap<SeriesKey, Readings> =
+            worked.gathered(stored.read.into_iter().map(|point| {
+                let series = (point.host_id, point.series);
+                (series, point.time, point.metric, point.value)
+            }));
+        let facts = self.facts_for(value, rolled.keys().chain(read.keys()))?;
+        let facts_about = |series: &SeriesKey| facts.get(&series.0).unwrap_or(&CelValue::Null);
+
+        // What's rolled up is all before the readings, so each series stays in
+        // order of time.
+        let mut cells: BTreeMap<SeriesKey, Vec<Cell>> = BTreeMap::new();
+        for (series, spans) in rolled {
+            let facts = facts_about(&series);
+            let came_to = spans
+                .into_iter()
+                .filter_map(|(time, inputs)| rolled_cell(value, time, &inputs, stored.span, facts));
+            let came_to: Vec<Cell> = came_to.collect();
+            if !came_to.is_empty() {
+                cells.insert(series, came_to);
+            }
+        }
+        for (series, readings) in read {
+            let values = value.over(&readings, facts_about(&series)).into_iter();
             let usable = values
-                .filter(|(time, value)| *time >= from && value.abs() <= LARGEST_VALUE)
+                .filter(|(time, value)| *time >= stored.read_from && value.abs() <= LARGEST_VALUE)
                 .map(|(time, value)| Cell {
                     time,
                     low: value,
@@ -235,7 +342,7 @@ impl WorkedOutReader {
                 });
             let usable: Vec<Cell> = usable.collect();
             if !usable.is_empty() {
-                cells.insert(series, usable);
+                cells.entry(series).or_default().extend(usable);
             }
         }
         Ok(Some(cells))
@@ -246,7 +353,9 @@ impl WorkedOutReader {
     /// which are all of them when they're read together. The reading before is
     /// the one the store kept with each latest reading, at the latest time any of
     /// them has one for, so a total whose own was read at another time has no
-    /// change. Nothing at all if no input has a latest reading.
+    /// change. Nothing at all if no input has a latest reading, which is how things
+    /// are when hosts have only sent collectors' output, and told apart from no
+    /// values so that's read instead.
     fn newest_of(&self, worked: &Worked, until: Timestamp) -> Result<Option<Vec<NewestReading>>> {
         let latest = self.stored.latest_points(&LatestQuery {
             metrics: &worked.stored_as(),
@@ -264,7 +373,7 @@ impl WorkedOutReader {
             let series = (point.host_id.clone(), point.series.clone());
             gathered.entry(series).or_default().push(point);
         }
-        let facts = self.facts_for(value, &gathered)?;
+        let facts = self.facts_for(value, gathered.keys())?;
         let inputs = &worked.described.inputs;
         let mut newest = Vec::new();
         for ((host_id, series), points) in gathered {
@@ -486,7 +595,12 @@ impl MetricsReader for WorkedOutReader {
         };
         let range = query.range;
         let hosts = [query.host_id];
-        match self.cells(&worked, Some(&hosts), (range.from, range.to))? {
+        match self.cells(
+            &worked,
+            Some(&hosts),
+            (range.from, range.to),
+            Some(range.step),
+        )? {
             Some(cells) => Ok(charted(
                 cells,
                 range.step,
@@ -537,7 +651,7 @@ impl MetricsReader for WorkedOutReader {
         };
         // Both ends count, and every time is a whole millisecond.
         let span = (since, until + TimeDelta::milliseconds(1));
-        let Some(cells) = self.cells(&worked, None, span)? else {
+        let Some(cells) = self.cells(&worked, None, span, None)? else {
             // What the server worked out as collectors' output arrived is stored
             // under the metric's own name, and read as any metric is.
             return self.stored.trends(metric, since, until);
@@ -563,7 +677,7 @@ impl MetricsReader for WorkedOutReader {
         let range = query.range;
         let step = range.step.max(SMALLEST_STEP);
         let hosts: Vec<&str> = query.members.iter().map(|m| m.host_id.as_str()).collect();
-        match self.cells(&worked, Some(&hosts), (range.from, range.to))? {
+        match self.cells(&worked, Some(&hosts), (range.from, range.to), Some(step))? {
             Some(cells) => Ok(combined(&cells, query, step, worked.flag)),
             // What the server worked out as collectors' output arrived is stored
             // under the metric's own name, and read as any metric is.
@@ -579,7 +693,7 @@ impl MetricsReader for WorkedOutReader {
         self.stored.stored_metrics(host_id)
     }
 
-    fn points(&self, query: &PointsQuery) -> Result<Vec<StoredPoint>> {
+    fn points(&self, query: &PointsQuery) -> Result<StoredPoints> {
         self.stored.points(query)
     }
 

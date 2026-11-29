@@ -35,7 +35,7 @@ use super::shared::{
 };
 use super::{
     CollectorStats, Current, LatestPoint, LatestQuery, MetricsReader, NewSample, PointsQuery, Said,
-    Store, StoreStats, StoredMetric, StoredPoint, can_store,
+    Store, StoreStats, StoredMetric, StoredPoints, can_store,
 };
 use crate::calculations::{Calculation, CalculationQuery, SMALLEST_STEP, numbered};
 use crate::catalog::SharedCatalog;
@@ -1887,8 +1887,8 @@ impl MetricsReader for ClickHouseReader {
         entry_reads::stored_metrics(&self.client, host_id)
     }
 
-    fn points(&self, query: &PointsQuery) -> Result<Vec<StoredPoint>> {
-        entry_reads::points(&self.client, query)
+    fn points(&self, query: &PointsQuery) -> Result<StoredPoints> {
+        entry_reads::points(&self.client, query, &self.retention)
     }
 
     fn latest_points(&self, query: &LatestQuery) -> Result<Vec<LatestPoint>> {

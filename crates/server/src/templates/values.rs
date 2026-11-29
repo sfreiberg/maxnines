@@ -208,6 +208,26 @@ impl ReadValue {
         }
         values
     }
+
+    /// The metric's value over a span of `secs` seconds, from what each input came
+    /// to over it rather than from a reading of each, which is all there is once
+    /// readings are rolled up. A running total came to a rate each second, and its
+    /// CEL is given what it changed by over the span at that rate, so `rate(x)` is
+    /// the rate again. Nothing if it can't be worked out.
+    pub fn spanning(&self, came_to: &[Option<f64>], secs: f64, facts: &CelValue) -> Option<f64> {
+        let mut numbers = Map::new();
+        for (index, (name, total)) in self.inputs.iter().enumerate() {
+            let Some(came_to) = came_to.get(index).copied().flatten() else {
+                continue;
+            };
+            let number = match total {
+                false => came_to,
+                true => came_to * secs,
+            };
+            numbers.insert(name.clone(), json!(number));
+        }
+        evaluate(&self.expr, &numbers, facts, Some(secs))
+    }
 }
 
 /// A host's facts, in their natural shape, as a `value` metric's CEL reads them
@@ -800,5 +820,22 @@ mod tests {
         // A host with no such fact has no value.
         assert_eq!(read(&cpu, &rows, &json!({})), []);
         assert_eq!(read(&cpu, &rows, &Value::Null), []);
+    }
+
+    #[test]
+    fn a_value_is_worked_out_over_a_span_from_what_its_inputs_came_to() {
+        let facts = facts_of(&Value::Null);
+        // Over five minutes, 8 hits and 2 reads a second, with 3 connected.
+        let came_to = [Some(8.0), Some(2.0), None, Some(3.0)];
+        let cache_hit = read_value("rate(hits) / (rate(hits) + rate(reads)) * 100", &THROUGHPUT);
+        assert_eq!(cache_hit.spanning(&came_to, 300.0, &facts), Some(80.0));
+        // A total by itself is what it changed by over the span.
+        let hits = read_value("hits", &THROUGHPUT);
+        assert_eq!(hits.spanning(&came_to, 300.0, &facts), Some(2400.0));
+        let doubled = read_value("backends * 2", &THROUGHPUT);
+        assert_eq!(doubled.spanning(&came_to, 300.0, &facts), Some(6.0));
+        // Nothing was kept of commits.
+        let per_sec = read_value("rate(commits)", &THROUGHPUT);
+        assert_eq!(per_sec.spanning(&came_to, 300.0, &facts), None);
     }
 }

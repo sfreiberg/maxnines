@@ -8,15 +8,15 @@ use chrono::TimeDelta;
 use duckdb::{Connection, params};
 
 use super::super::entries::{Kind, is_clock};
-use super::super::rollups::{RATE_LEAD, Tier};
+use super::super::rollups::{FIVE_MINUTES, HOUR, RATE_LEAD, Retention, Tier, tier_for};
 use super::super::{
-    CollectorStats, Current, CurrentValue, LatestPoint, LatestQuery, PointsQuery, StoredMetric,
-    StoredPoint,
+    CollectorStats, Current, CurrentValue, LatestPoint, LatestQuery, PointsQuery, RolledPoint,
+    StoredMetric, StoredPoint, StoredPoints,
 };
 use super::{LARGEST_VALUE, bucket_of, interval_literal, timestamp, timestamp_literal};
 use crate::calculations::{Calculation, CalculationQuery};
 use crate::metrics::{LastSample, Metric, NewestReading, StoredKind};
-use crate::times::Timestamp;
+use crate::times::{self, Timestamp};
 
 /// How a metric's readings become the numbers a chart or a condition is given.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -472,37 +472,100 @@ pub(super) fn latest_points(
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Each reading of metrics between two times, as it was stored, with a yes or no
-/// as 1 or 0, in order of host, series, time and then metric.
-pub(super) fn points(connection: &Connection, query: &PointsQuery) -> Result<Vec<StoredPoint>> {
+/// What metrics were between two times, as stored, with a yes or no as 1 or 0:
+/// each reading, or, for a step that a chart of a stored metric would read rolled
+/// up, what each rolled-up span came to as far as hours are rolled up, and each
+/// reading after that. Each list is in order of host, series, time and then metric.
+pub(super) fn points(
+    connection: &Connection,
+    query: &PointsQuery,
+    retention: &Retention,
+) -> Result<StoredPoints> {
+    let mut stored = StoredPoints::none(query.from);
     let Some(metrics) = numbers_of(connection, query.metrics)? else {
-        return Ok(Vec::new());
+        return Ok(stored);
     };
-    let readings = |table: &str, value: &str| {
+    let chosen = chosen(
+        &format!("metric_id IN ({metrics})"),
+        &of_hosts(query.hosts),
+        "",
+    );
+    // Rows of `series_id`, `time` and whatever else, each with its host's ID, its
+    // metric's name and its series' name before the rest.
+    let named = |rows: &str, rest: &str| {
         format!(
-            "SELECT s.series_id, s.time, {value} AS v FROM {table} s
-             WHERE s.metric_id IN ({metrics}) AND s.series_id IN (SELECT id FROM chosen)
-               AND s.time >= {FROM} AND s.time < {TO}"
+            "WITH chosen AS ({chosen})
+             SELECT h.host_id, m.name, c.series, r.time, {rest}
+             FROM ({rows}) r
+             JOIN chosen c ON c.id = r.series_id
+             JOIN entry_metrics m ON m.id = c.metric_id
+             JOIN hosts h ON h.number = c.host_number
+             ORDER BY h.host_id, c.series, r.time, m.name"
         )
     };
-    let sql = format!(
-        "WITH chosen AS ({chosen})
-         SELECT h.host_id, m.name, c.series, r.time, r.v
-         FROM ({numbers} UNION ALL {flags}) r
-         JOIN chosen c ON c.id = r.series_id
-         JOIN entry_metrics m ON m.id = c.metric_id
-         JOIN hosts h ON h.number = c.host_number
-         ORDER BY h.host_id, c.series, r.time, m.name",
-        chosen = chosen(
-            &format!("metric_id IN ({metrics})"),
-            &of_hosts(query.hosts),
-            "",
-        ),
-        numbers = readings("entry_all_numbers", "s.value"),
-        flags = readings("entry_all_flags", "CASE WHEN s.value THEN 1.0 ELSE 0.0 END"),
+    let within = format!(
+        "metric_id IN ({metrics}) AND series_id IN (SELECT id FROM chosen)
+         AND time >= {FROM} AND time < {TO}"
     );
-    let mut statement = connection.prepare(&sql)?;
-    let rows = statement.query_map([timestamp(query.from), timestamp(query.to)], |row| {
+
+    let tier = query.step.map_or(Tier::Full, |step| {
+        tier_for(step, query.from, times::now(), retention)
+    });
+    let done: Option<Timestamp> = connection.query_row(
+        "SELECT max(done_until) FROM entry_rollup_progress",
+        [],
+        |row| row.get(0),
+    )?;
+    let rolled = match (tier, done) {
+        (Tier::Full, _) | (_, None) => None,
+        (Tier::FiveMinutes, Some(done)) => Some(("five_minute", FIVE_MINUTES, done)),
+        (Tier::Hour, Some(done)) => Some(("hour", HOUR, done)),
+    };
+    if let Some((tier, span, done)) = rolled {
+        stored.read_from = query.from.max(done);
+        stored.span = span;
+        let spans = format!(
+            "SELECT series_id, time, low, high, summed / samples AS mean, samples
+             FROM entry_rollups_{tier} WHERE {within}
+             UNION ALL
+             SELECT series_id, time, low, high, (low + high) / 2, 0::BIGINT
+             FROM (
+                 SELECT series_id, time,
+                        CASE WHEN ever_false THEN 0.0 ELSE 1.0 END AS low,
+                        CASE WHEN ever_true THEN 1.0 ELSE 0.0 END AS high
+                 FROM entry_flag_rollups_{tier} WHERE {within}
+             )"
+        );
+        let mut statement =
+            connection.prepare(&named(&spans, "r.low, r.high, r.mean, r.samples"))?;
+        let span = [timestamp(query.from), timestamp(query.to.min(done))];
+        let rows = statement.query_map(span, |row| {
+            Ok(RolledPoint {
+                host_id: row.get(0)?,
+                metric: row.get(1)?,
+                series: row.get(2)?,
+                time: row.get(3)?,
+                low: row.get(4)?,
+                high: row.get(5)?,
+                mean: row.get(6)?,
+                samples: row.get(7)?,
+            })
+        })?;
+        stored.rolled = rows.collect::<Result<_, _>>()?;
+    }
+
+    let readings = format!(
+        "SELECT series_id, time, value AS v FROM entry_all_numbers WHERE {within}
+         UNION ALL
+         SELECT series_id, time, CASE WHEN value THEN 1.0 ELSE 0.0 END
+         FROM entry_all_flags WHERE {within}"
+    );
+    let mut statement = connection.prepare(&named(&readings, "r.v"))?;
+    let span = [
+        timestamp(stored.read_from - query.lead),
+        timestamp(query.to),
+    ];
+    let rows = statement.query_map(span, |row| {
         Ok(StoredPoint {
             host_id: row.get(0)?,
             metric: row.get(1)?,
@@ -511,7 +574,8 @@ pub(super) fn points(connection: &Connection, query: &PointsQuery) -> Result<Vec
             value: row.get(4)?,
         })
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    stored.read = rows.collect::<Result<_, _>>()?;
+    Ok(stored)
 }
 
 /// Text written into SQL, for a metric's name, which an agent may have chosen.

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::store::worked_out::{HostFacts, WorkedOutReader};
-use crate::store::{MetricsReader, PointsQuery, StoredPoint};
+use crate::store::{MetricsReader, PointsQuery, RolledPoint, StoredPoint};
 use crate::templates::values::read_values;
 
 /// Readings of these metrics in the first hour of 1970, for `hosts` or for all.
@@ -30,8 +30,13 @@ fn points_between(
         hosts,
         from: ms(from_ms),
         to: ms(to_ms),
+        lead: TimeDelta::zero(),
+        step: None,
     };
-    store.reader().unwrap().points(&query).unwrap()
+    let stored = store.reader().unwrap().points(&query).unwrap();
+    // Every reading was asked for, so nothing is read rolled up.
+    assert_eq!((stored.read_from, stored.rolled.len()), (ms(from_ms), 0));
+    stored.read
 }
 
 fn point(host: &str, metric: &str, series: &str, time_ms: i64, value: f64) -> StoredPoint {
@@ -112,6 +117,26 @@ fn stored_readings_are_only_those_of_the_hosts_and_the_time_asked_for() {
     // No hosts is none of them, which isn't every one.
     assert_eq!(points(&store, &["pg.hits"], Some(&[])), []);
     assert_eq!(points(&store, &["pg.hits"], None).len(), 9);
+
+    // Readings from a while before are handed over too when that's asked for, to
+    // work out what a running total changed by.
+    let query = PointsQuery {
+        metrics: &["pg.hits"],
+        hosts: Some(&["a"]),
+        from: ms(3000),
+        to: ms(HOUR_MS),
+        lead: TimeDelta::seconds(1),
+        step: None,
+    };
+    let stored = store.reader().unwrap().points(&query).unwrap();
+    assert_eq!(
+        stored.read,
+        [
+            point("a", "pg.hits", "main, shop", 2000, 2.0),
+            point("a", "pg.hits", "main, shop", 3000, 3.0),
+        ]
+    );
+    assert_eq!(stored.read_from, ms(3000));
 }
 
 #[test]
@@ -735,5 +760,174 @@ fn the_highest_worked_out_lines_are_kept_and_a_moment_still_filling_is_left_out(
     assert_eq!(
         reader.calculate(&query).unwrap(),
         calculate(&store, &cpu(), Calculation::Avg, &each, false)
+    );
+}
+
+/// A database's cache every 15 seconds from `start`, as running totals: 8 blocks
+/// a second found in memory, and as many read from disk as `reads` says for each
+/// reading in turn.
+fn cache_from(
+    store: &mut TestStore,
+    start: Timestamp,
+    readings: i32,
+    reads: impl Fn(i32) -> u64,
+) {
+    let (mut found, mut read) = (1000_u64, 500_u64);
+    let entries = (0..readings).flat_map(|index| {
+        found += 8 * 15;
+        read += reads(index) * 15;
+        let time = start + FIFTEEN_SECONDS * index;
+        [
+            entry_at("pg.hits", &["main", "shop"], time, number(&found.to_string())),
+            entry_at("pg.reads", &["main", "shop"], time, number(&read.to_string())),
+        ]
+    });
+    say(store, "a", entries.collect());
+}
+
+/// Has a store's catalog say that the cache's totals are running totals, as a
+/// template says of its own, so they're rolled up as rates.
+fn describe_cache(store: &mut TestStore) {
+    let labels = ["instance", "database"];
+    describe(store, &[&total("pg.hits", &labels), &total("pg.reads", &labels)]);
+}
+
+/// A chart of host `a`, at a step chosen rather than worked out from the range.
+fn chart_at(
+    reader: &WorkedOutReader,
+    metric: &Metric,
+    (from, to): (Timestamp, Timestamp),
+    step: TimeDelta,
+) -> SeriesResult {
+    let query = SeriesQuery {
+        host_id: "a",
+        metric,
+        range: TimeRange { from, to, step },
+        max_series: 8,
+        only: None,
+    };
+    reader.series(&query).unwrap()
+}
+
+#[test]
+fn a_value_is_worked_out_from_what_its_inputs_came_to_once_they_are_rolled_up() {
+    let mut store = with_retention(retention(2, 4, None));
+    describe_cache(&mut store);
+    let start = hours_ago(72);
+    // 2 blocks a second read from disk, but for 5 minutes of 8 a second, from
+    // half past the first hour.
+    let reads = |index| if (120..140).contains(&index) { 8 } else { 2 };
+    cache_from(&mut store, start, 480, reads);
+
+    settle(&mut store, crate::times::now());
+
+    // The readings themselves are gone, as they're older than two days, and
+    // what's kept of each total is how fast it was changing.
+    assert!(held(&store).numbers.is_empty());
+    let query = PointsQuery {
+        metrics: &["pg.hits"],
+        hosts: Some(&["a"]),
+        from: start + HOUR,
+        to: start + HOUR * 2,
+        lead: TimeDelta::zero(),
+        step: Some(HOUR),
+    };
+    let stored = store.reader().unwrap().points(&query).unwrap();
+    let second_hour = RolledPoint {
+        host_id: "a".to_string(),
+        metric: "pg.hits".to_string(),
+        series: "main, shop".to_string(),
+        time: start + HOUR,
+        low: 8.0,
+        high: 8.0,
+        mean: 8.0,
+        samples: 240,
+    };
+    assert_eq!((stored.rolled, stored.span), (vec![second_hour], HOUR));
+    assert!(stored.read.is_empty() && stored.read_from >= start + HOUR * 2);
+
+    let reader = working_out(&store, Value::Null);
+    let hours = chart_at(&reader, &cache_hit(), (start, start + HOUR * 2), HOUR);
+    assert_eq!(names(&hours), ["main, shop"]);
+    let points = &hours.series[0].points;
+    assert_eq!(points.len(), 2);
+    // An hour's average is worked out from its inputs' averages. The first reading
+    // has no rate, so 239 do, of which 20 were of 8 a second.
+    let read = (219.0 * 2.0 + 20.0 * 8.0) / 239.0;
+    let average = 8.0 / (8.0 + read) * 100.0;
+    assert!((points[0].avg - average).abs() < 1e-9, "{points:?}");
+    // Its lowest is worked out from its inputs' highests, here, and its highest
+    // from their lowests.
+    assert_eq!((points[0].min, points[0].max), (50.0, 80.0));
+    assert_eq!(low_avg_high(&hours.series[0])[1], (80.0, 80.0, 80.0));
+
+    // Every 5 minutes is still kept, so a close look finds when it happened.
+    let spans = chart_at(&reader, &cache_hit(), (start, start + HOUR), MINUTE * 5);
+    let points = &spans.series[0].points;
+    assert_eq!(points.len(), 12);
+    let dips: Vec<_> = points.iter().filter(|point| point.avg != 80.0).collect();
+    assert_eq!(dips.len(), 1, "{points:?}");
+    assert_eq!(
+        (dips[0].time, dips[0].min, dips[0].avg, dips[0].max),
+        (start + MINUTE * 30, 50.0, 50.0, 50.0)
+    );
+
+    // Hosts are combined from what was rolled up too.
+    let mut query = combining(&cache_hit(), Calculation::Max, &[("a", "all")], false);
+    query.range = TimeRange {
+        from: start,
+        to: start + HOUR * 2,
+        step: HOUR,
+    };
+    let combined = reader.calculate(&query).unwrap();
+    assert_eq!(names(&combined), ["all"]);
+    assert_eq!(combined.series[0].points[1].avg, 80.0);
+    assert!((combined.series[0].points[0].avg - average).abs() < 1e-9);
+
+    // The latest reading is still the latest, long after it was read.
+    let newest = newest_from(&reader, &cache_hit());
+    let last = (start + HOUR * 2 - FIFTEEN_SECONDS).timestamp_millis();
+    assert_eq!(values(&newest), [("a", "main, shop", last, 80.0)]);
+}
+
+#[test]
+fn the_newest_hour_of_a_worked_out_metric_is_charted_before_it_is_rolled_up() {
+    let mut store = with_retention(Retention::KEEP_EVERYTHING);
+    describe_cache(&mut store);
+    let start = hours_ago(2);
+    // 2 blocks a second read from disk for an hour, then 8, then none.
+    cache_from(&mut store, start, 520, |index| [2, 8, 0][(index / 240) as usize]);
+
+    // The two finished hours are rolled up, and the current one can't be yet. Its
+    // first reading has the last of the hour before to have changed from.
+    settle(&mut store, start + HOUR * 2 + MINUTE * 30);
+
+    let reader = working_out(&store, Value::Null);
+    let chart = chart_at(&reader, &cache_hit(), (start, start + HOUR * 3), HOUR);
+    assert_eq!(averages(&chart.series[0]), [80.0, 50.0, 100.0]);
+}
+
+#[test]
+fn a_worked_out_yes_or_no_is_still_always_yes_always_no_or_both_once_rolled_up() {
+    let mut store = with_retention(retention(2, 4, None));
+    let start = hours_ago(72);
+    let entries = (0..36).map(|index| {
+        let time = start + MINUTE * 5 * index;
+        // Healthy for the first hour, not for the second, and not once in the third.
+        let healthy = index < 12 || (index >= 24 && index != 30);
+        entry_at("mongo._health", &["main", "db2"], time, flag(healthy))
+    });
+    say(&mut store, "a", entries.collect());
+
+    settle(&mut store, crate::times::now());
+
+    assert!(held(&store).flags.is_empty());
+    let reader = working_out(&store, Value::Null);
+    let healthy = yes_or_no(worked_out(MONGO, "mongo.healthy", &["instance", "member"]));
+    let hours = chart_at(&reader, &healthy, (start, start + HOUR * 3), HOUR);
+    assert_eq!(names(&hours), ["main, db2"]);
+    assert_eq!(
+        low_avg_high(&hours.series[0]),
+        [(1.0, 1.0, 1.0), (0.0, 0.0, 0.0), (0.0, 0.5, 1.0)]
     );
 }

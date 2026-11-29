@@ -19,7 +19,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use maxnines_protocol::Sample;
 use maxnines_protocol::entries::{Entry, Reading};
 use serde::Serialize;
@@ -186,10 +186,12 @@ pub trait MetricsReader: Send + Sync {
     /// total is the total, and a yes or no is 1 or 0. It's what a metric that's
     /// worked out from others when it's read is worked out from, so the metrics are
     /// asked for by name alone, whatever describes them or doesn't. Text has no
-    /// numbers, so it has no readings here. In order of host, series, time and then
-    /// metric. A store that keeps no entries has none.
-    fn points(&self, _query: &PointsQuery) -> Result<Vec<StoredPoint>> {
-        Ok(Vec::new())
+    /// numbers, so it has no readings here. Where a chart of a stored metric would
+    /// be read from what's rolled up, these are too: what each span came to, up to
+    /// where the readings take over. Each list is in order of host, series, time
+    /// and then metric. A store that keeps no entries has none.
+    fn points(&self, query: &PointsQuery) -> Result<StoredPoints> {
+        Ok(StoredPoints::none(query.from))
     }
 
     /// What each series of these metrics was last read as, across every host, as
@@ -239,10 +241,43 @@ pub struct PointsQuery<'a> {
     pub metrics: &'a [&'a str],
     /// The hosts to read them for, or nothing for every host.
     pub hosts: Option<&'a [&'a str]>,
-    /// Readings from this moment on,
+    /// What they were from this moment on,
     pub from: Timestamp,
     /// and before this one.
     pub to: Timestamp,
+    /// How far before the first of the readings to hand over readings from as
+    /// well, as what a running total changed by needs the reading before it.
+    pub lead: TimeDelta,
+    /// The step of the chart they're for, when what's rolled up can be read in
+    /// place of the readings, as it is for a chart of that step of a stored
+    /// metric. With none, every reading is handed over.
+    pub step: Option<TimeDelta>,
+}
+
+/// What stored metrics were over a span of time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredPoints {
+    /// Each reading from `read_from` on, and from the lead before it.
+    pub read: Vec<StoredPoint>,
+    /// Where the readings take over from what's rolled up, which is the start of
+    /// what was asked for when nothing is read rolled up.
+    pub read_from: Timestamp,
+    /// What each rolled-up span before `read_from` came to.
+    pub rolled: Vec<RolledPoint>,
+    /// How long each rolled-up span is.
+    pub span: TimeDelta,
+}
+
+impl StoredPoints {
+    /// Nothing stored, from `from` on.
+    pub fn none(from: Timestamp) -> Self {
+        Self {
+            read: Vec::new(),
+            read_from: from,
+            rolled: Vec::new(),
+            span: TimeDelta::zero(),
+        }
+    }
 }
 
 /// One reading of one series, as it was stored.
@@ -255,6 +290,26 @@ pub struct StoredPoint {
     /// When it was read.
     pub time: Timestamp,
     pub value: f64,
+}
+
+/// What one series came to over one rolled-up span, as a store keeps it. A metric
+/// the catalog called a running total when the span was rolled up is its rate each
+/// second, not the total. A yes or no is lowest at 0 if it was ever no and highest
+/// at 1 if it was ever yes, with its mean halfway between, and how many readings
+/// it had isn't kept.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RolledPoint {
+    pub host_id: String,
+    pub metric: String,
+    /// The series' name, as [`crate::metrics::series_name`] writes it.
+    pub series: String,
+    /// When the span starts.
+    pub time: Timestamp,
+    pub low: f64,
+    pub high: f64,
+    pub mean: f64,
+    /// How many readings it's of, or 0 for a yes or no.
+    pub samples: u64,
 }
 
 /// What a series was last read as.
