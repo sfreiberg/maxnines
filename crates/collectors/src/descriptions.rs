@@ -7,7 +7,7 @@
 //! collectors that aren't: the GPU's, which is only built for macOS, and those in
 //! the agent, which a server doesn't have. Each of those uses its table from here.
 
-use maxnines_protocol::descriptions::{Description, Unit};
+use maxnines_protocol::descriptions::{Description, Unit, all_per_item};
 
 use crate::{counters, host, time_sync};
 
@@ -304,14 +304,14 @@ pub const UPDATES: [Description; 7] = [
 ];
 
 /// A watched service's metrics.
-pub const SERVICE: [Description; 2] = [
+pub const SERVICE: [Description; 2] = all_per_item([
     Description::new("service.running", "Services running", Unit::YesOrNo)
         .labels(&["service"])
         .described("Whether it's running"),
     Description::new("service.state", "Service state", Unit::Text)
         .labels(&["service"])
         .described("The service manager's own word for its state"),
-];
+]);
 
 /// A container's metrics, each with a series for every container.
 pub const CONTAINER: [Description; 15] = [
@@ -377,7 +377,7 @@ pub const CONTAINER: [Description; 15] = [
 ];
 
 /// A watched path's metrics.
-pub const FILE: [Description; 5] = [
+pub const FILE: [Description; 5] = all_per_item([
     Description::new("file.exists", "File exists", Unit::YesOrNo)
         .labels(&["path"])
         .described("Whether it's there"),
@@ -391,11 +391,11 @@ pub const FILE: [Description; 5] = [
     Description::new("file.entries", "Folder entries", Unit::Number)
         .labels(&["path"])
         .described("How many files and folders are directly in a folder"),
-];
+]);
 
 /// A check command's metrics. A value's series is the command, then the value's
 /// label in its performance data.
-pub const COMMAND: [Description; 4] = [
+pub const COMMAND: [Description; 4] = all_per_item([
     Description::new("command.status", "Check command status", Unit::Number)
         .labels(&["command"])
         .described("How the plugin exited: 0 OK, 1 warning, 2 critical, 3 unknown"),
@@ -406,20 +406,20 @@ pub const COMMAND: [Description; 4] = [
     Description::new("command.value", "Check command values", Unit::Number)
         .labels(&["command", "value"])
         .described("Each value of the plugin's performance data"),
-];
+]);
 
 /// A custom metric's metrics. A value's series is the custom metric, then the
 /// value's name for a command that gives several.
-pub const CUSTOM: [Description; 2] = [
+pub const CUSTOM: [Description; 2] = all_per_item([
     Description::new("custom.ok", "Custom metric working", Unit::YesOrNo)
         .labels(&["metric"])
         .described("Whether its command worked"),
     Description::new("custom.value", "Custom metrics", Unit::Number).labels(&["metric", "value"]),
-];
+]);
 
 /// An OpenMetrics page's metrics. A line's series is the page, then the line,
 /// labels and all.
-pub const OPENMETRICS: [Description; 4] = [
+pub const OPENMETRICS: [Description; 4] = all_per_item([
     Description::new("openmetrics.up", "OpenMetrics page up", Unit::YesOrNo).labels(&["page"]),
     Description::new(
         "openmetrics.dropped",
@@ -434,10 +434,10 @@ pub const OPENMETRICS: [Description; 4] = [
         .labels(&["page", "line"])
         .total()
         .described("Each of the page's running totals, as the page gave it"),
-];
+]);
 
 /// An Apache status page's metrics.
-pub const APACHE: [Description; 10] = [
+pub const APACHE: [Description; 10] = all_per_item([
     Description::new("apache.up", "Apache status page up", Unit::YesOrNo)
         .labels(&["page"])
         .described("Whether the status page answered"),
@@ -477,10 +477,10 @@ pub const APACHE: [Description; 10] = [
     Description::new("apache.uptime", "Apache uptime", Unit::Seconds)
         .labels(&["page"])
         .described("How long since Apache started"),
-];
+]);
 
 /// An nginx status page's metrics.
-pub const NGINX: [Description; 8] = [
+pub const NGINX: [Description; 8] = all_per_item([
     Description::new("nginx.up", "nginx status page up", Unit::YesOrNo)
         .labels(&["page"])
         .described("Whether the status page answered"),
@@ -508,10 +508,10 @@ pub const NGINX: [Description; 8] = [
     Description::new("nginx.waiting", "nginx connections waiting", Unit::Number)
         .labels(&["page"])
         .described("Idle connections kept open for the client's next request"),
-];
+]);
 
 /// A PHP-FPM status page's metrics.
-pub const PHP_FPM: [Description; 9] = [
+pub const PHP_FPM: [Description; 9] = all_per_item([
     Description::new("php_fpm.up", "PHP-FPM status page up", Unit::YesOrNo)
         .labels(&["page"])
         .described("Whether the status page answered"),
@@ -571,7 +571,7 @@ pub const PHP_FPM: [Description; 9] = [
     Description::new("php_fpm.uptime", "PHP-FPM uptime", Unit::Seconds)
         .labels(&["page"])
         .described("How long since the pool started"),
-];
+]);
 
 /// Each collector's table, by the collector's name.
 const TABLES: [(&str, &[Description]); 25] = [
@@ -626,6 +626,40 @@ mod tests {
     #[test]
     fn every_description_is_one_a_server_can_show_and_no_metric_has_two() {
         well_described(all());
+    }
+
+    /// A collector that reads each of its items on its own does for every one of
+    /// its metrics, and the item is the first part of each one's series, under one
+    /// name. Which collectors those are is checked against how the agent runs them,
+    /// in the agent.
+    #[test]
+    fn a_collector_reads_all_its_metrics_an_item_at_a_time_or_none() {
+        let mut apart = Vec::new();
+        for (name, table) in by_collector() {
+            let marked = table.iter().filter(|one| one.per_item).count();
+            assert!(marked == 0 || marked == table.len(), "{name}");
+            if marked == 0 {
+                continue;
+            }
+            apart.push(name);
+            let item = table[0].labels[0];
+            for description in table {
+                assert_eq!(description.labels[0], item, "{}", description.name);
+            }
+        }
+        assert_eq!(
+            apart,
+            [
+                "services",
+                "files",
+                "commands",
+                "custom",
+                "openmetrics",
+                "apache",
+                "nginx",
+                "php_fpm"
+            ]
+        );
     }
 
     /// Each table is under the name of a collector a config rule can name, or the

@@ -43,6 +43,12 @@ pub struct Description {
     /// entry can have fewer, as an error or a nothing that speaks for every series
     /// under its own does.
     pub labels: &'static [&'static str],
+    /// Whether it's read an item at a time: the first part of its series is
+    /// something it was told to read, such as a check or a page, and each of those
+    /// is read on its own, apart from the others. So a reading of one says nothing
+    /// of the others' series, where a reading of any other metric is of every
+    /// series it has.
+    pub per_item: bool,
     /// A line more about it, where the title doesn't say enough.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<&'static str>,
@@ -57,6 +63,7 @@ impl Description {
             unit,
             total: false,
             labels: &[],
+            per_item: false,
             description: None,
         }
     }
@@ -73,11 +80,30 @@ impl Description {
         self
     }
 
+    /// As read an item at a time, the item being the first part of its series.
+    pub const fn per_item(mut self) -> Self {
+        self.per_item = true;
+        self
+    }
+
     /// With a line more about it.
     pub const fn described(mut self, description: &'static str) -> Self {
         self.description = Some(description);
         self
     }
+}
+
+/// A table of descriptions with each read an item at a time, as every metric of
+/// a collector that reads each of its items on its own is.
+pub const fn all_per_item<const METRICS: usize>(
+    mut descriptions: [Description; METRICS],
+) -> [Description; METRICS] {
+    let mut at = 0;
+    while at < METRICS {
+        descriptions[at] = descriptions[at].per_item();
+        at += 1;
+    }
+    descriptions
 }
 
 /// The names of a table of descriptions, in its order.
@@ -125,18 +151,31 @@ mod tests {
     }
 
     #[test]
+    fn a_metric_is_read_an_item_at_a_time_only_if_it_says_so() {
+        const CHECKS: [Description; 2] = all_per_item([
+            Description::new("check.up", "Checks passing", Unit::YesOrNo).labels(&["check"]),
+            Description::new("check.dns", "DNS lookup time", Unit::Seconds).labels(&["check"]),
+        ]);
+        assert!(CHECKS.iter().all(|description| description.per_item));
+        assert_eq!(CHECKS[1].name, "check.dns");
+        assert_eq!(CHECKS[1].labels, ["check"]);
+        assert!(TABLE.iter().all(|description| !description.per_item));
+        assert!(TABLE[1].per_item().per_item);
+    }
+
+    #[test]
     fn a_description_is_sent_with_its_unit_in_words_and_no_empty_description() {
         assert_eq!(
             serde_json::to_value(TABLE).unwrap(),
             json!([
                 {
                     "name": "disk.read", "title": "Disk reads", "unit": "bytes",
-                    "total": true, "labels": ["mount"],
+                    "total": true, "labels": ["mount"], "per_item": false,
                     "description": "What was read since the disk appeared.",
                 },
                 {
                     "name": "host.booted_at", "title": "Booted at", "unit": "time",
-                    "total": false, "labels": [],
+                    "total": false, "labels": [], "per_item": false,
                 },
             ])
         );

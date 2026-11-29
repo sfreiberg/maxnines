@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use maxnines_collectors::entries::{Entries, template_metric as metric};
-use maxnines_protocol::descriptions::{Description, Unit, names_of};
+use maxnines_protocol::descriptions::{Description, Unit, all_per_item, names_of};
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::templates::work::{QueryWork, TemplateWork};
 use serde_json::{Value, json};
@@ -30,7 +30,7 @@ pub const UP: &str = "up";
 
 /// What the account a database is read with may do beyond reading, each a yes or a
 /// no for the database.
-pub const ACCOUNT_DESCRIPTIONS: [Description; 5] = [
+pub const ACCOUNT_DESCRIPTIONS: [Description; 5] = all_per_item([
     Description::new(
         "database_account.overprivileged",
         "Database account can do more than read",
@@ -69,7 +69,7 @@ pub const ACCOUNT_DESCRIPTIONS: [Description; 5] = [
         "Whether it may read or write the database server's own files, or run programs \
          there",
     ),
-];
+]);
 
 pub const ACCOUNT_METRICS: [&str; 5] = names_of(&ACCOUNT_DESCRIPTIONS);
 

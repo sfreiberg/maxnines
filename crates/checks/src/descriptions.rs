@@ -2,7 +2,7 @@
 //! to read. A template's own metrics aren't among them, as the template describes
 //! those.
 
-use maxnines_protocol::descriptions::{Description, Unit};
+use maxnines_protocol::descriptions::{Description, Unit, all_per_item};
 
 use maxnines_protocol::templates::work::ACCOUNTS;
 
@@ -10,7 +10,7 @@ use crate::templates::entries::ACCOUNT_DESCRIPTIONS;
 
 /// A check's metrics, each with a series for every check. A check has the ones its
 /// kind reads.
-pub const CHECK: [Description; 41] = [
+pub const CHECK: [Description; 41] = all_per_item([
     Description::new("check.up", "Checks passing", Unit::YesOrNo).labels(&["check"]),
     Description::new("check.kind", "Check kind", Unit::Text)
         .labels(&["check"])
@@ -103,7 +103,7 @@ pub const CHECK: [Description; 41] = [
         Unit::Percent,
     )
     .labels(&["check"]),
-];
+]);
 
 /// The collector checks' results are from.
 pub const CHECKS: &str = "checks";
@@ -132,6 +132,21 @@ mod tests {
     #[test]
     fn every_description_is_one_a_server_can_show_and_no_metric_has_two() {
         well_described(all());
+    }
+
+    /// Each check runs on its own, and each database's account is read by the
+    /// task that reads that database, so every metric here is read an item at a
+    /// time, the item being the check or the database.
+    #[test]
+    fn every_metric_here_is_read_an_item_at_a_time() {
+        for (description, item) in CHECK
+            .iter()
+            .map(|description| (description, "check"))
+            .chain(ACCOUNT_DESCRIPTIONS.iter().map(|one| (one, "database")))
+        {
+            assert!(description.per_item, "{}", description.name);
+            assert_eq!(description.labels[0], item, "{}", description.name);
+        }
     }
 
     /// Every collector a config rule can name has its metrics described, here or

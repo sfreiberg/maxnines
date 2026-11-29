@@ -467,8 +467,8 @@ pub mod testing {
     }
 
     /// Descriptions a server can show: every name is a metric's, none is there
-    /// twice, each has a title, no label is empty or named twice, and only a number
-    /// is a running total.
+    /// twice, each has a title, no label is empty or named twice, only a number
+    /// is a running total, and one read an item at a time has a label for the item.
     pub fn well_described<'a>(descriptions: impl IntoIterator<Item = &'a Description>) {
         let mut names = HashSet::new();
         for description in descriptions {
@@ -490,6 +490,11 @@ pub mod testing {
             }
             let counted = matches!(description.unit, Unit::Number | Unit::Bytes | Unit::Seconds);
             assert!(counted || !description.total, "{name}");
+            // The item one is read by is the first part of its series.
+            assert!(
+                !description.per_item || !description.labels.is_empty(),
+                "{name}"
+            );
         }
         assert!(!names.is_empty());
     }

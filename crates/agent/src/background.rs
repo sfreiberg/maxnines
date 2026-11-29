@@ -624,6 +624,62 @@ mod tests {
 
     const SHORT: Duration = Duration::from_millis(5);
 
+    /// A collector's metrics say they're read an item at a time exactly when it
+    /// gives each of its items a round of its own here, with `repeat_one`, rather
+    /// than one round for everything. Found from the collectors' own source, so
+    /// one that changes how it runs, or a new one, can't be left saying otherwise.
+    #[test]
+    fn the_collectors_that_run_each_item_on_its_own_are_those_whose_metrics_say_so() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // Each database's account is read by the task that reads that database,
+        // in `maxnines_checks`, which nothing here runs.
+        let mut apart = vec![maxnines_protocol::templates::work::ACCOUNTS];
+        let mut together = Vec::new();
+        for file in std::fs::read_dir(&folder).unwrap() {
+            let path = file.unwrap().path();
+            let name = path.file_stem().unwrap().to_str().unwrap().to_string();
+            if name == "background" || path.extension().is_none_or(|kind| kind != "rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            let each = source.contains("background.repeat_one(");
+            let all = ["background.repeat(", "background.repeat_from("]
+                .iter()
+                .any(|call| source.contains(call));
+            if !each && !all {
+                continue;
+            }
+            assert!(each != all, "{name} runs its items both ways");
+            let collectors: Vec<&str> = match name.as_str() {
+                "status_pages" => vec!["apache", "nginx", "php_fpm"],
+                "system_collector" => vec!["system"],
+                name => {
+                    let known = maxnines_protocol::COLLECTORS.iter();
+                    let found: Vec<&str> = known.filter(|one| **one == name).copied().collect();
+                    assert_eq!(found.len(), 1, "{name} isn't a collector's name");
+                    found
+                }
+            };
+            match each {
+                true => apart.extend(collectors),
+                false => together.extend(collectors),
+            }
+        }
+        assert!(apart.contains(&"checks") && together.contains(&"raid"));
+
+        let tables = maxnines_collectors::descriptions::by_collector()
+            .chain(maxnines_checks::descriptions::by_collector());
+        let mut seen = 0;
+        for (collector, table) in tables {
+            let marked = table.iter().filter(|one| one.per_item).count();
+            assert!(marked == 0 || marked == table.len(), "{collector}");
+            assert_eq!(marked > 0, apart.contains(&collector), "{collector}");
+            seen += usize::from(apart.contains(&collector) || together.contains(&collector));
+        }
+        // Every collector found above has a table that was looked at.
+        assert_eq!(seen, apart.len() + together.len());
+    }
+
     fn wait_until(condition: impl Fn() -> bool) {
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while !condition() {
