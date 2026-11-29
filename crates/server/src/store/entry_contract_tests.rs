@@ -535,7 +535,7 @@ fn a_value_of_another_kind_than_its_metrics_is_skipped() {
         vec![
             entry("check.up", &["site"], 1000, flag(true)),
             entry("check.latency", &["site"], 1000, number("0.25")),
-            entry("check.status", &["site"], 1000, text("200 OK")),
+            entry("check.error", &["site"], 1000, text("200 OK")),
         ],
     );
     let before = held(&store);
@@ -546,7 +546,7 @@ fn a_value_of_another_kind_than_its_metrics_is_skipped() {
         vec![
             entry("check.up", &["site"], 2000, number("1")),
             entry("check.latency", &["site"], 2000, text("fast")),
-            entry("check.status", &["site"], 2000, flag(true)),
+            entry("check.error", &["site"], 2000, flag(true)),
             entry("check.up", &["other"], 2000, text("yes")),
             entry("cpu.usage", &[], 2000, number("3.5")),
         ],
@@ -559,6 +559,55 @@ fn a_value_of_another_kind_than_its_metrics_is_skipped() {
     assert_eq!(held.texts, before.texts);
     assert_eq!(held.latest.len(), before.latest.len() + 1);
     assert_eq!(held.kinds.len(), before.kinds.len() + 1);
+}
+
+/// A metric that's described is never the kind its first value happened to be.
+/// A value of another kind than its description says is left out from the start,
+/// so it can't have every right one after it refused, and one nothing describes
+/// is whatever it's first sent as.
+#[test]
+fn a_described_metric_is_the_kind_it_is_described_as_whatever_is_sent_first() {
+    let mut store = in_memory();
+    say(
+        &mut store,
+        "a",
+        vec![
+            // A yes or no, a number and text, each sent first as something else.
+            entry("check.up", &["site"], 1000, number("1")),
+            entry("cpu.usage", &[], 1000, text("busy")),
+            entry("smart.model", &["disk0"], 1000, flag(true)),
+            entry("myapp.ready", &[], 1000, number("1")),
+        ],
+    );
+    let held_first = held(&store);
+    assert_eq!(held_first.kinds, kinds(&[("myapp.ready", "int")]));
+    assert_eq!(held_first.numbers, [of("a", "myapp.ready", &[], 1000, 1.0)]);
+    assert!(held_first.flags.is_empty() && held_first.texts.is_empty());
+    assert_eq!(held_first.latest.len(), 1);
+
+    say(
+        &mut store,
+        "a",
+        vec![
+            entry("check.up", &["site"], 2000, flag(true)),
+            entry("cpu.usage", &[], 2000, number("12.5")),
+            entry("smart.model", &["disk0"], 2000, text("Samsung SSD 990")),
+            entry("myapp.ready", &[], 2000, flag(true)),
+        ],
+    );
+    let held = held(&store);
+    assert_eq!(
+        held.kinds,
+        kinds(&[
+            ("check.up", "flag"),
+            ("cpu.usage", "float"),
+            ("myapp.ready", "int"),
+            ("smart.model", "text"),
+        ])
+    );
+    assert_eq!(held.flags, [of("a", "check.up", &["site"], 2000, true)]);
+    assert_eq!(held.numbers.len(), 2);
+    assert_eq!(held.texts.len(), 1);
 }
 
 #[test]
@@ -588,7 +637,7 @@ fn text_is_only_saved_when_it_changes() {
 #[test]
 fn text_its_run_has_nothing_to_say_for_has_stopped_rather_than_stuck() {
     let mut store = in_memory();
-    let said_at = |time_ms, reading| vec![entry("check.status", &["site"], time_ms, reading)];
+    let said_at = |time_ms, reading| vec![entry("check.error", &["site"], time_ms, reading)];
     say(&mut store, "a", said_at(1000, text("refused")));
     say(&mut store, "a", said_at(2000, Reading::Nothing));
     say(&mut store, "a", said_at(3000, Reading::Nothing));
@@ -625,7 +674,7 @@ fn names_and_text_that_are_too_long_are_limited() {
             entry("disk.used_bytes", &[&long], 1000, number("1")),
             entry("disk.used_bytes", &["/", &long], 1000, flag(true)),
             entry("disk.used_bytes", &[&fits], 1000, number("1")),
-            entry("check.status", &["site"], 1000, text(&"é".repeat(MAX_TEXT_BYTES))),
+            entry("check.error", &["site"], 1000, text(&"é".repeat(MAX_TEXT_BYTES))),
         ],
     );
 
@@ -729,7 +778,7 @@ fn nothing_is_forgotten_across_a_restart() {
 #[test]
 fn text_that_stopped_stays_stopped_across_a_restart() {
     let mut store = in_memory();
-    let said_at = |time_ms, reading| vec![entry("check.status", &["site"], time_ms, reading)];
+    let said_at = |time_ms, reading| vec![entry("check.error", &["site"], time_ms, reading)];
     say(&mut store, "a", said_at(1000, text("refused")));
     say(&mut store, "a", said_at(2000, Reading::Nothing));
 

@@ -12,9 +12,10 @@ use maxnines_protocol::entries::Entry;
 use tracing::warn;
 
 use super::super::can_store;
-use super::super::entries::{Arrival, Kept, Kind, Latest, Value, kept};
+use super::super::entries::{Arrival, Kept, Kind, Latest, Value, described_kind, kept};
 use super::super::shared::MAX_SERIES_PER_HOST;
 use super::timestamp;
+use crate::catalog::Catalog;
 use crate::times::Timestamp;
 
 /// Where a batch's changes to the latest readings wait to be made in one go. It's
@@ -53,6 +54,7 @@ pub(super) struct Memory {
     /// Hosts and metrics already warned about, so a noisy one doesn't fill the log.
     over_limit: HashSet<i32>,
     mismatched: HashSet<i32>,
+    misdescribed: HashSet<String>,
 }
 
 /// The latest reading of a series, as its row holds it.
@@ -243,13 +245,31 @@ impl Memory {
 
     /// Turns a host's entries into rows. Each has a time of its own, and one no
     /// store can keep is refused outright, as a sample's is.
-    pub(super) fn add(&mut self, host: i32, entries: &[Entry], rows: &mut Rows) -> Result<()> {
+    pub(super) fn add(
+        &mut self,
+        host: i32,
+        entries: &[Entry],
+        rows: &mut Rows,
+        catalog: &Catalog,
+    ) -> Result<()> {
         for entry in entries {
             let time = entry.time;
             anyhow::ensure!(can_store(time), "an entry's time is out of range");
             let Some(kept) = kept(entry) else {
                 continue;
             };
+            if let Kept::Value(kind, _) = kept
+                && !kind.fits(described_kind(catalog, &entry.metric))
+            {
+                if self.misdescribed.insert(entry.metric.clone()) {
+                    warn!(
+                        metric = entry.metric,
+                        sent = kind.as_str(),
+                        "a value isn't the kind its metric is described as, ignoring it"
+                    );
+                }
+                continue;
+            }
             let value = match kept {
                 Kept::Value(_, value) => Some(value),
                 Kept::Nothing => None,

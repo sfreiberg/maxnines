@@ -38,7 +38,7 @@ use super::{
     Store, StoreStats, StoredMetric, StoredPoints, can_store,
 };
 use crate::calculations::{Calculation, CalculationQuery, SMALLEST_STEP, numbered};
-use crate::catalog::SharedCatalog;
+use crate::catalog::{Catalog, SharedCatalog};
 use crate::metrics::{
     Labelled, LastSample, Metric, NewestReading, Point, Reading, Series, SeriesQuery, SeriesResult,
     Source, Trend,
@@ -473,7 +473,7 @@ impl Memory {
         true
     }
 
-    fn add_sample(&mut self, new: &NewSample, rows: &mut Rows) -> Result<()> {
+    fn add_sample(&mut self, new: &NewSample, rows: &mut Rows, catalog: &Catalog) -> Result<()> {
         let time = new.time;
         anyhow::ensure!(can_store(time), "a sample's time is out of range");
         let host = new.host_id.as_str();
@@ -481,7 +481,10 @@ impl Memory {
             Said::Collected(metrics) => metrics,
             Said::Entries(entries) => {
                 // The newest of what the host said is when it last reported.
-                if let Some(time) = self.entries.add(host, entries, &mut rows.entries)? {
+                let added = self
+                    .entries
+                    .add(host, entries, &mut rows.entries, catalog)?;
+                if let Some(time) = added {
                     rows.reports.push(ReportRow {
                         time,
                         host_id: host.to_string(),
@@ -1146,9 +1149,10 @@ impl Store for ClickHouseStore {
     }
 
     fn write(&mut self, samples: &[NewSample]) -> Result<()> {
+        let catalog = self.catalog.get();
         let mut rows = Rows::default();
         for new in samples {
-            if let Err(error) = self.memory.add_sample(new, &mut rows) {
+            if let Err(error) = self.memory.add_sample(new, &mut rows, &catalog) {
                 self.memory.take_back(rows);
                 return Err(error);
             }

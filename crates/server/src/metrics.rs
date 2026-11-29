@@ -2539,7 +2539,9 @@ pub fn raw(name: &str, kind: Option<StoredKind>) -> Option<Metric> {
 
 /// The metrics named here in code, as they're read, each stored as its
 /// description says, and with them every metric that's only described, after the
-/// last of its collector's that's named here.
+/// last of its collector's that's named here. The two are only put together
+/// until what's named here goes with collectors' output, which it says how to
+/// read: every metric is then made from its description alone.
 pub fn built_in() -> &'static [Arc<Metric>] {
     static BUILT_IN: LazyLock<Vec<Arc<Metric>>> = LazyLock::new(|| {
         let described: HashMap<&str, &Description> = by_collector()

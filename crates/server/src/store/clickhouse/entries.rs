@@ -15,9 +15,10 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::super::can_store;
-use super::super::entries::{Arrival, Kept, Kind, Latest, Value, is_clock, kept};
+use super::super::entries::{Arrival, Kept, Kind, Latest, Value, described_kind, is_clock, kept};
 use super::super::shared::MAX_SERIES_PER_HOST;
 use super::ClickHouseStore;
+use crate::catalog::Catalog;
 use crate::times::Timestamp;
 
 #[derive(Row, Serialize, Deserialize)]
@@ -152,6 +153,7 @@ pub(super) struct Memory {
     /// Hosts and metrics already warned about, so a noisy one doesn't fill the log.
     over_limit: HashSet<String>,
     mismatched: HashSet<String>,
+    misdescribed: HashSet<String>,
 }
 
 impl Memory {
@@ -262,6 +264,7 @@ impl Memory {
         host: &str,
         entries: &[Entry],
         rows: &mut Rows,
+        catalog: &Catalog,
     ) -> Result<Option<Timestamp>> {
         let mut reported = None;
         for entry in entries {
@@ -270,6 +273,18 @@ impl Memory {
             let Some(kept) = kept(entry) else {
                 continue;
             };
+            if let Kept::Value(kind, _) = kept
+                && !kind.fits(described_kind(catalog, &entry.metric))
+            {
+                if self.misdescribed.insert(entry.metric.clone()) {
+                    warn!(
+                        metric = entry.metric,
+                        sent = kind.as_str(),
+                        "a value isn't the kind its metric is described as, ignoring it"
+                    );
+                }
+                continue;
+            }
             let value = match kept {
                 Kept::Value(kind, value) => {
                     if !self.allows(&entry.metric, kind, rows) {
@@ -656,7 +671,7 @@ mod tests {
             vec![
                 entry("network.received_bytes", &["eth0"], 1000, number("50")),
                 entry("service.state", &["nginx"], 1000, text("active")),
-                entry("check.status", &["site"], 1000, text("refused")),
+                entry("check.error", &["site"], 1000, text("refused")),
             ]
         };
         let batch = || {
@@ -664,7 +679,7 @@ mod tests {
                 entry("network.received_bytes", &["eth0"], 5000, number("100.5")),
                 entry("network.received_bytes", &["eth0"], 500, number("20")),
                 entry("service.state", &["nginx"], 5000, text("failed")),
-                entry("check.status", &["site"], 5000, Reading::Nothing),
+                entry("check.error", &["site"], 5000, Reading::Nothing),
                 entry("check.up", &["site"], 5000, flag(true)),
             ];
             [said("a", 5000, later), said("b", 5000, earlier())]

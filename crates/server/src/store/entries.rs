@@ -7,6 +7,7 @@ use maxnines_protocol::entries::{Entry, EntryValue, Reading};
 
 use super::CollectorStats;
 use super::shared::{MAX_NAME_BYTES, shortened};
+use crate::catalog::Catalog;
 use crate::metrics::StoredKind;
 use crate::times::Timestamp;
 
@@ -60,6 +61,28 @@ impl Kind {
             _ if self == other => Some(self),
             _ => None,
         }
+    }
+}
+
+/// What a metric's description says its stored values are, where it says. It
+/// doesn't for a metric nothing describes, nor for a template's column of a type
+/// only the database knows, and what a metric that's worked out when it's read is
+/// described as is what it's worked out to be, not what's stored under its name.
+pub fn described_kind(catalog: &Catalog, metric: &str) -> Option<StoredKind> {
+    let stored = catalog.described(metric)?.stored.as_ref()?;
+    match stored.worked_out {
+        Some(_) => None,
+        None => stored.kind,
+    }
+}
+
+impl Kind {
+    /// Whether a value of this kind is one a metric described this way holds. A
+    /// described metric is never the kind its first value happened to be: a
+    /// value of another kind is left out from the start, so one wrong value
+    /// can't have every right one after it refused.
+    pub fn fits(self, described: Option<StoredKind>) -> bool {
+        described.is_none_or(|described| self.stored() == described)
     }
 }
 
@@ -280,6 +303,26 @@ mod tests {
             panic!("text is kept");
         };
         assert_eq!(cut.len(), super::super::shared::MAX_TEXT_BYTES);
+    }
+
+    #[test]
+    fn a_described_metric_takes_only_the_kind_it_is_described_as() {
+        let catalog = Catalog::built_in();
+        let flag = described_kind(&catalog, "check.up");
+        assert_eq!(flag, Some(StoredKind::Flag));
+        assert!(Kind::Flag.fits(flag));
+        assert!(!Kind::Int.fits(flag) && !Kind::Text.fits(flag));
+        let number = described_kind(&catalog, "cpu.usage");
+        assert!(Kind::Int.fits(number) && Kind::Float.fits(number));
+        assert!(!Kind::Flag.fits(number));
+        assert_eq!(
+            described_kind(&catalog, "smart.model"),
+            Some(StoredKind::Text)
+        );
+        // What nothing describes is whatever it's first sent as.
+        let unknown = described_kind(&catalog, "myapp.depth");
+        assert_eq!(unknown, None);
+        assert!(Kind::Text.fits(unknown) && Kind::Flag.fits(unknown));
     }
 
     #[test]

@@ -28,7 +28,7 @@ use super::{
     Store, StoreStats, StoredMetric, StoredPoints, can_store,
 };
 use crate::calculations::{Calculation, CalculationQuery, SMALLEST_STEP, numbered};
-use crate::catalog::SharedCatalog;
+use crate::catalog::{Catalog, SharedCatalog};
 use crate::metrics::{
     Labelled, LastSample, Metric, NewestReading, Point, Reading, Series, SeriesQuery, SeriesResult,
     Source, Trend,
@@ -259,13 +259,15 @@ impl Names {
         Some(id)
     }
 
-    fn add_sample(&mut self, new: &NewSample, rows: &mut Rows) -> Result<()> {
+    fn add_sample(&mut self, new: &NewSample, rows: &mut Rows, catalog: &Catalog) -> Result<()> {
         let time = new.time;
         anyhow::ensure!(can_store(time), "a sample's time is out of range");
         let host = self.host(&new.host_id, rows);
         let metrics = match &new.said {
             Said::Collected(metrics) => metrics,
-            Said::Entries(entries) => return self.entries.add(host, entries, &mut rows.entries),
+            Said::Entries(entries) => {
+                return self.entries.add(host, entries, &mut rows.entries, catalog);
+            }
         };
         for (name, output) in metrics {
             if name.len() > MAX_NAME_BYTES {
@@ -588,9 +590,10 @@ impl DuckDbStore {
             self.names = Some(names);
         }
         let names = self.names.as_mut().context("loading metric names")?;
+        let catalog = self.catalog.get();
         let mut rows = Rows::default();
         for new in samples {
-            names.add_sample(new, &mut rows)?;
+            names.add_sample(new, &mut rows, &catalog)?;
         }
         let late = self.late_hours(&rows);
         let late_entries = self
