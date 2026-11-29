@@ -47,6 +47,9 @@ struct Found {
     entries: u64,
     #[serde(with = "millis::option")]
     done: Option<Timestamp>,
+    /// The kinds stored for the metric: none before its first value, and two for
+    /// a number that's had a fraction.
+    kinds: Vec<String>,
 }
 
 /// The name of a series whose values are the array `parts`, as
@@ -79,17 +82,20 @@ impl Read {
         // The table is sorted by metric and then host, so this reads next to nothing.
         let sql = format!(
             "SELECT count() AS entries,
-                    (SELECT maxOrNull(done_until) FROM entry_rollup_progress) AS done
+                    (SELECT maxOrNull(done_until) FROM entry_rollup_progress) AS done,
+                    (SELECT groupUniqArray(kind) FROM entry_metrics WHERE metric = {name}) AS kinds
              FROM (SELECT 1 FROM entry_latest WHERE metric = {name} {host} LIMIT 1)"
         );
         let found: Found = wait(client.query_raw(&sql).fetch_one())?;
         if found.entries == 0 {
             return Ok(None);
         }
-        let values = match stored.kind {
-            StoredKind::Flag => Values::Flags,
-            StoredKind::Number if stored.total => Values::Rates,
-            StoredKind::Number | StoredKind::Text => Values::Numbers,
+        // What its description says its values are, or else what its first was.
+        let first = || kind_of(&found.kinds).map(Kind::stored);
+        let values = match stored.kind.or_else(first) {
+            Some(StoredKind::Flag) => Values::Flags,
+            Some(StoredKind::Number) if stored.total => Values::Rates,
+            Some(StoredKind::Number | StoredKind::Text) | None => Values::Numbers,
         };
         Ok(Some(Self {
             metric: name,
@@ -569,9 +575,15 @@ pub(super) fn current(client: &Client, host: &str, metrics: &[&Metric]) -> Resul
     Ok(current)
 }
 
+/// What a metric's values are from the kinds stored for it, once it's had a value.
+/// A number that's had a fraction has two kinds stored, which are both numbers.
+fn kind_of(kinds: &[String]) -> Option<Kind> {
+    let kinds = kinds.iter().filter_map(|kind| Kind::parse(kind));
+    kinds.reduce(|known, kind| known.with(kind).unwrap_or(known))
+}
+
 /// The metrics a host has sent entries for, in order of name, each with what its
-/// values are once it's had one. A number that's had a fraction has two kinds
-/// stored, which are both numbers.
+/// values are once it's had one.
 pub(super) fn stored_metrics(client: &Client, host: &str) -> Result<Vec<StoredMetric>> {
     let sql = format!(
         "SELECT stored.metric AS name, groupUniqArray(kinds.kind) AS kinds
@@ -584,13 +596,9 @@ pub(super) fn stored_metrics(client: &Client, host: &str) -> Result<Vec<StoredMe
     let rows: Vec<StoredRow> = wait(client.query_raw(&sql).fetch_all())?;
     Ok(rows
         .into_iter()
-        .map(|row| {
-            let kinds = row.kinds.iter().filter_map(|kind| Kind::parse(kind));
-            let kind = kinds.reduce(|known, kind| known.with(kind).unwrap_or(known));
-            StoredMetric {
-                name: row.name,
-                kind: kind.map(Kind::stored),
-            }
+        .map(|row| StoredMetric {
+            name: row.name,
+            kind: kind_of(&row.kinds).map(Kind::stored),
         })
         .collect())
 }

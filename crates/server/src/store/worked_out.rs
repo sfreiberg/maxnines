@@ -132,7 +132,7 @@ impl<'a> Worked<'a> {
         Some(Self {
             value: ReadValue::of(described),
             described,
-            flag: stored.kind == StoredKind::Flag,
+            flag: stored.kind == Some(StoredKind::Flag),
             per_item: stored.per_item,
         })
     }

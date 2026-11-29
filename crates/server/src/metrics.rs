@@ -11,6 +11,7 @@ use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta};
+use maxnines_protocol::descriptions::{Description, Unit as Said};
 use maxnines_protocol::entries::split_metric;
 use maxnines_protocol::templates::work::ACCOUNTS;
 use serde::Serialize;
@@ -62,6 +63,19 @@ pub enum Unit {
     Bytes,
     Seconds,
     Celsius,
+    /// True or false.
+    YesOrNo,
+    Text,
+    /// A moment, which is kept as text.
+    Time,
+}
+
+impl Unit {
+    /// Whether a metric in this unit has numbers, so it can be charted, combined
+    /// across hosts and compared in a condition. Text has none.
+    pub fn has_numbers(self) -> bool {
+        !matches!(self, Self::Text | Self::Time)
+    }
 }
 
 /// How a number is read from a collector's output.
@@ -92,6 +106,9 @@ pub enum Source {
     Entries(Reading),
     /// A template's metric: one stored number, with a series for each set of labels.
     Labelled(Labelled),
+    /// Nothing, for a metric that isn't in collectors' output: it's only read from
+    /// what was said as entries, as its description says it's stored.
+    Unsent,
 }
 
 /// How a template's metric is stored: by its key, under the template's collector,
@@ -203,7 +220,10 @@ pub struct Stored {
     /// A running total, which is stored as the total and read as how fast it's
     /// changing each second.
     pub total: bool,
-    pub kind: StoredKind,
+    /// What its values are, or nothing where only the store knows, which keeps
+    /// what kind each metric's first value was: a template's column whose type
+    /// only the database knows, and a metric nothing describes.
+    pub kind: Option<StoredKind>,
     /// Whether it's read an item at a time, the item being the first part of its
     /// series, so that a reading of one says nothing of the others.
     pub per_item: bool,
@@ -2403,39 +2423,147 @@ pub const METRICS: &[StaticMetric] = &[
     },
 ];
 
-/// The metrics named here in code, as they're read.
+/// Each collector that describes metrics, by its name, with what it says of them:
+/// those in the crates the server shares with agents, and the server's own, which
+/// are described beside what reads them here. A template describes its own.
+pub fn by_collector() -> impl Iterator<Item = (&'static str, &'static [Description])> {
+    let own: [(&str, &[Description]); 3] = [
+        (
+            crate::server_stats::COLLECTOR,
+            &crate::server_stats::DESCRIPTIONS,
+        ),
+        (crate::unifi::COLLECTOR, &crate::unifi::DESCRIPTIONS),
+        (crate::clock::COLLECTOR, &crate::clock::DESCRIPTIONS),
+    ];
+    maxnines_collectors::descriptions::by_collector()
+        .chain(maxnines_checks::descriptions::by_collector())
+        .chain(own)
+}
+
+/// What a store has to know of a metric, as its description says it.
+fn stored_as(description: &Description) -> Stored {
+    let labels = description.labels.iter();
+    Stored {
+        labels: labels.map(|label| (*label).to_string()).collect(),
+        total: description.total,
+        kind: Some(match description.unit {
+            Said::YesOrNo => StoredKind::Flag,
+            Said::Text | Said::Time => StoredKind::Text,
+            _ => StoredKind::Number,
+        }),
+        per_item: description.per_item,
+        worked_out: None,
+    }
+}
+
+/// A metric that's only described, as it's read: nothing here names it, so it
+/// isn't in collectors' output.
+fn described_only(collector: &str, description: &Description) -> Metric {
+    // A running total is shown as how fast it's changing.
+    let unit = match (description.unit, description.total) {
+        (Said::Bytes, true) => Unit::BytesPerSecond,
+        (Said::Number, true) => Unit::PerSecond,
+        (Said::Percent, _) => Unit::Percent,
+        (Said::Number, _) => Unit::Number,
+        (Said::Bytes, _) => Unit::Bytes,
+        (Said::BytesPerSecond, _) => Unit::BytesPerSecond,
+        (Said::PerSecond, _) => Unit::PerSecond,
+        (Said::Seconds, _) => Unit::Seconds,
+        (Said::Celsius, _) => Unit::Celsius,
+        (Said::YesOrNo, _) => Unit::YesOrNo,
+        (Said::Text, _) => Unit::Text,
+        (Said::Time, _) => Unit::Time,
+    };
+    Metric {
+        name: description.name.to_string(),
+        title: description.title.to_string(),
+        unit,
+        collector: collector.to_string(),
+        description: description.description.map(str::to_string),
+        template: None,
+        kind: match unit {
+            Unit::Seconds => Kind::Seconds,
+            Unit::YesOrNo => Kind::Flag,
+            Unit::Text | Unit::Time => Kind::Unknown,
+            _ => Kind::Number,
+        },
+        source: Source::Unsent,
+        // A yes or no, or text, is what something is now, which a chart of it
+        // says little of.
+        chart: match unit {
+            Unit::YesOrNo | Unit::Text | Unit::Time => ShowChart::Never,
+            _ => ShowChart::WithData,
+        },
+        stored: Some(stored_as(description)),
+    }
+}
+
+/// The metrics named here in code, as they're read, each stored as its
+/// description says, and with them every metric that's only described, after the
+/// last of its collector's that's named here.
 pub fn built_in() -> &'static [Arc<Metric>] {
     static BUILT_IN: LazyLock<Vec<Arc<Metric>>> = LazyLock::new(|| {
-        METRICS
+        let described: HashMap<&str, &Description> = by_collector()
+            .flat_map(|(_, table)| table)
+            .map(|description| (description.name, description))
+            .collect();
+        let mut metrics: Vec<Metric> = METRICS
             .iter()
-            .map(|metric| Arc::new(metric.into()))
-            .collect()
+            .map(|named| {
+                let mut metric = Metric::from(named);
+                metric.stored = described.get(named.name).map(|one| stored_as(one));
+                metric
+            })
+            .collect();
+        for (collector, table) in by_collector() {
+            for description in table {
+                if METRICS.iter().any(|named| named.name == description.name) {
+                    continue;
+                }
+                let after = metrics
+                    .iter()
+                    .rposition(|metric| metric.collector == collector)
+                    .map_or(metrics.len(), |last| last + 1);
+                metrics.insert(after, described_only(collector, description));
+            }
+        }
+        metrics.into_iter().map(Arc::new).collect()
     });
     &BUILT_IN
 }
 
-/// What the metrics named here in code start with, `cpu` for `cpu.usage`. No
-/// template with metrics of its own can have one as its key, as its metrics would be
-/// named among them.
+/// What the metrics named or described in code start with, `cpu` for `cpu.usage`.
+/// No template with metrics of its own can have one as its key, as its metrics
+/// would be named among them.
 pub fn prefixes() -> &'static BTreeSet<&'static str> {
     static PREFIXES: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
-        METRICS
-            .iter()
-            .filter_map(|metric| split_metric(metric.name))
+        let named = METRICS.iter().map(|metric| metric.name);
+        let described = by_collector()
+            .flat_map(|(_, table)| table)
+            .map(|description| description.name);
+        named
+            .chain(described)
+            .filter_map(split_metric)
             .map(|(prefix, _)| prefix)
             .collect()
     });
     &PREFIXES
 }
 
-/// One of the metrics named here in code, which is all this finds: what a
+/// One of the metrics named or described in code, which is all this finds: what a
 /// template adds is only in a [`crate::catalog::Catalog`].
 pub fn find(name: &str) -> Option<Arc<Metric>> {
     static BY_NAME: LazyLock<HashMap<&'static str, Arc<Metric>>> = LazyLock::new(|| {
-        METRICS
-            .iter()
-            .zip(built_in())
-            .map(|(metric, read)| (metric.name, read.clone()))
+        let named = METRICS.iter().map(|metric| metric.name);
+        let described = by_collector()
+            .flat_map(|(_, table)| table)
+            .map(|description| description.name);
+        named
+            .chain(described)
+            .filter_map(|name| {
+                let metric = built_in().iter().find(|metric| metric.name == name)?;
+                Some((name, metric.clone()))
+            })
             .collect()
     });
     BY_NAME.get(name).cloned()
@@ -2450,6 +2578,30 @@ impl Metric {
         }
     }
 
+    /// What each part of a series is, as its description says, for a metric that's
+    /// only read from what was said as entries.
+    fn described_labels(&self) -> &[String] {
+        match &self.stored {
+            Some(stored) => &stored.labels,
+            None => &[],
+        }
+    }
+
+    /// Whether it has numbers, so it can be charted, combined across hosts and
+    /// compared in a condition, which text can't.
+    pub fn has_numbers(&self) -> bool {
+        let text = |stored: &Stored| stored.kind == Some(StoredKind::Text);
+        self.unit.has_numbers() && !self.stored.as_ref().is_some_and(text)
+    }
+
+    /// Whether it's only there for a template's other metrics to be worked out
+    /// from, as one whose name's last part starts with `_` is. It's stored, and
+    /// nothing lists it.
+    pub fn is_hidden(&self) -> bool {
+        let last = self.name.rsplit('.').next();
+        last.is_some_and(|last| last.starts_with('_'))
+    }
+
     /// Whether it has one value for a host whatever series is looked at, rather
     /// than a series for each disk, database or such.
     pub fn is_single(&self) -> bool {
@@ -2457,13 +2609,16 @@ impl Metric {
             Source::Fields(_) => true,
             Source::Labelled(labelled) => labelled.labels.is_empty(),
             Source::Items { .. } | Source::Entries(_) => false,
+            Source::Unsent => self.described_labels().is_empty(),
         }
     }
 
-    /// The labels of a template's metric, or none for any other.
+    /// The labels of a template's metric, or of one that's only read from what
+    /// was said as entries, and none for any other.
     pub fn labels(&self) -> &[String] {
         match &self.source {
             Source::Labelled(labelled) => &labelled.labels,
+            Source::Unsent => self.described_labels(),
             _ => &[],
         }
     }
@@ -2486,6 +2641,7 @@ impl Metric {
             Source::Fields(fields) => fields.len() == 1,
             Source::Labelled(labelled) => labelled.labels.is_empty(),
             Source::Items { .. } | Source::Entries(_) => false,
+            Source::Unsent => self.described_labels().is_empty(),
         }
     }
 
@@ -2496,7 +2652,7 @@ impl Metric {
         match &self.source {
             Source::Items { name, .. } => Some(name),
             Source::Entries(_) => Some(""),
-            Source::Fields(_) | Source::Labelled(_) => None,
+            Source::Fields(_) | Source::Labelled(_) | Source::Unsent => None,
         }
     }
 
@@ -2507,6 +2663,7 @@ impl Metric {
             Source::Fields(fields) => fields.iter().any(|(_, reading)| rate(reading)),
             Source::Items { reading, .. } | Source::Entries(reading) => rate(reading),
             Source::Labelled(labelled) => labelled.total,
+            Source::Unsent => self.stored.as_ref().is_some_and(|stored| stored.total),
         }
     }
 
@@ -2521,6 +2678,7 @@ impl Metric {
             Source::Fields(fields) => fields.iter().flat_map(|(_, one)| read(one)).collect(),
             Source::Items { reading, .. } | Source::Entries(reading) => read(reading),
             Source::Labelled(labelled) => vec![labelled.field.as_str()],
+            Source::Unsent => Vec::new(),
         };
         paths
             .into_iter()
@@ -2929,16 +3087,12 @@ mod tests {
 
     #[test]
     fn every_metric_has_a_unique_name_and_can_be_found() {
-        assert_eq!(built_in().len(), METRICS.len());
+        assert!(built_in().len() > METRICS.len());
         for metric in built_in() {
             assert_eq!(find(&metric.name).as_ref(), Some(metric));
         }
         assert_eq!(find("cpu.nonsense"), None);
     }
-
-    /// The collectors only the server has, so nothing it shares with agents
-    /// describes their metrics.
-    const SERVER_ONLY: [&str; 3] = ["server", "unifi", crate::clock::COLLECTOR];
 
     /// Whether a metric is shown as how fast a count changes.
     fn is_rate(source: &Source) -> bool {
@@ -2946,71 +3100,53 @@ mod tests {
         match source {
             Source::Fields(fields) => fields.iter().any(|(_, reading)| rate(reading)),
             Source::Items { reading, .. } | Source::Entries(reading) => rate(reading),
-            Source::Labelled(_) => false,
+            Source::Labelled(_) | Source::Unsent => false,
         }
     }
 
-    /// What a collector sends for a metric shown here in this unit: the count
-    /// itself for one shown as its rate, which is a running total.
-    fn sent(unit: Unit, rate: bool) -> maxnines_protocol::descriptions::Unit {
-        use maxnines_protocol::descriptions::Unit as Sent;
+    /// What's said for a metric shown here in this unit: the count itself for one
+    /// shown as its rate, which is a running total.
+    fn sent(unit: Unit, rate: bool) -> Said {
         match unit {
-            Unit::Percent => Sent::Percent,
-            Unit::Number => Sent::Number,
-            Unit::BytesPerSecond if rate => Sent::Bytes,
-            Unit::BytesPerSecond => Sent::BytesPerSecond,
-            Unit::PerSecond if rate => Sent::Number,
-            Unit::PerSecond => Sent::PerSecond,
-            Unit::Bytes => Sent::Bytes,
-            Unit::Seconds => Sent::Seconds,
-            Unit::Celsius => Sent::Celsius,
+            Unit::Percent => Said::Percent,
+            Unit::Number => Said::Number,
+            Unit::BytesPerSecond if rate => Said::Bytes,
+            Unit::BytesPerSecond => Said::BytesPerSecond,
+            Unit::PerSecond if rate => Said::Number,
+            Unit::PerSecond => Said::PerSecond,
+            Unit::Bytes => Said::Bytes,
+            Unit::Seconds => Said::Seconds,
+            Unit::Celsius => Said::Celsius,
+            Unit::YesOrNo => Said::YesOrNo,
+            Unit::Text => Said::Text,
+            Unit::Time => Said::Time,
         }
     }
 
-    /// Every metric named here that an agent sends is one its collector describes,
-    /// in the crates the server shares with agents, and the two say the same of
-    /// it: its title, what's sent for it, whether that's a running total, and
-    /// whether it has one series or several. So the descriptions can take over
-    /// from what's named here with nothing changing but what's listed.
+    /// Every metric named here is one that what reads it describes, in the crates
+    /// the server shares with agents or beside the server's own readers, and the
+    /// two say the same of it: its title, what's said for it, whether that's a
+    /// running total, and whether it has one series or several. So the
+    /// descriptions can take over from what's named here with nothing changing but
+    /// what's listed.
     #[test]
-    fn every_metric_an_agent_sends_is_described_by_its_collector_the_same_way() {
-        use maxnines_protocol::descriptions::Unit as Sent;
-
-        let described: HashMap<&str, &maxnines_protocol::descriptions::Description> =
-            maxnines_collectors::descriptions::all()
-                .chain(maxnines_checks::descriptions::all())
-                .map(|description| (description.name, description))
-                .collect();
-        // Which collector each is described as being read by.
-        let read_by: HashMap<&str, &str> = maxnines_collectors::descriptions::by_collector()
-            .chain(maxnines_checks::descriptions::by_collector())
-            .flat_map(|(collector, table)| table.iter().map(move |one| (one.name, collector)))
+    fn every_metric_named_here_is_described_the_same_way_by_what_reads_it() {
+        let described: HashMap<&str, (&str, &Description)> = by_collector()
+            .flat_map(|(collector, table)| table.iter().map(move |one| (collector, one)))
+            .map(|(collector, description)| (description.name, (collector, description)))
             .collect();
-        // Nothing shared describes what only the server reads.
-        for name in described.keys() {
-            let prefix = split_metric(name).map(|(prefix, _)| prefix);
-            assert!(
-                !prefix.is_some_and(|prefix| SERVER_ONLY.contains(&prefix)),
-                "{name}"
-            );
-        }
-        let mut compared = 0;
         for metric in METRICS {
-            if SERVER_ONLY.contains(&metric.collector) {
-                continue;
-            }
             let name = metric.name;
-            let description = described
+            let (collector, description) = described
                 .get(name)
-                .unwrap_or_else(|| panic!("no collector describes {name}"));
-            compared += 1;
-            assert_eq!(read_by[name], metric.collector, "{name}");
+                .unwrap_or_else(|| panic!("nothing describes {name}"));
+            assert_eq!(*collector, metric.collector, "{name}");
             assert_eq!(description.title, metric.title, "{name}");
             let rate = is_rate(&metric.source);
             assert_eq!(description.total, rate, "{name}");
             // A yes or a no is stored here as 1 or 0, so it's named as a number.
             let unit = match description.unit {
-                Sent::YesOrNo => Sent::Number,
+                Said::YesOrNo => Said::Number,
                 unit => unit,
             };
             assert_eq!(unit, sent(metric.unit, rate), "{name}");
@@ -3020,14 +3156,121 @@ mod tests {
             };
             assert_eq!(!description.labels.is_empty(), several, "{name}");
         }
-        // So a slip in what's left out can't leave nothing compared: it's every
-        // metric an agent sends.
-        let sent = METRICS
+    }
+
+    /// What the server describes itself is as well described as what the
+    /// collectors do: each metric once, under its collector's name.
+    #[test]
+    fn the_servers_own_descriptions_are_ones_it_can_show() {
+        let mut seen = BTreeSet::new();
+        for (collector, table) in by_collector() {
+            for description in table {
+                let name = description.name;
+                assert!(seen.insert(name), "{name} is described twice");
+                assert!(split_metric(name).is_some(), "{name}");
+                assert!(!description.title.is_empty(), "{name}");
+            }
+            let own = [
+                crate::server_stats::COLLECTOR,
+                crate::unifi::COLLECTOR,
+                crate::clock::COLLECTOR,
+            ];
+            if own.contains(&collector) {
+                for description in table {
+                    let prefix = split_metric(description.name).map(|(prefix, _)| prefix);
+                    assert_eq!(prefix, Some(collector), "{}", description.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_described_metric_is_listed_once_with_its_collectors_others() {
+        let listed: Vec<&str> = built_in().iter().map(|m| m.name.as_str()).collect();
+        let once: BTreeSet<&str> = listed.iter().copied().collect();
+        assert_eq!(once.len(), listed.len());
+        for (collector, table) in by_collector() {
+            for description in table {
+                let metric = find(description.name).unwrap();
+                assert_eq!(metric.collector, collector, "{}", metric.name);
+                let stored = metric.stored.as_ref().unwrap();
+                assert_eq!(stored.labels, description.labels, "{}", metric.name);
+                assert_eq!(stored.total, description.total, "{}", metric.name);
+                assert_eq!(stored.per_item, description.per_item, "{}", metric.name);
+                assert!(stored.kind.is_some() && stored.worked_out.is_none());
+            }
+        }
+        // One that's only described comes after another of its collector's,
+        // unless nothing of that collector's is named here.
+        for (at, metric) in built_in().iter().enumerate() {
+            if metric.source != Source::Unsent {
+                continue;
+            }
+            let named = METRICS.iter().any(|one| one.collector == metric.collector);
+            let before = &built_in()[at - 1];
+            assert!(
+                !named || before.collector == metric.collector,
+                "{}",
+                metric.name
+            );
+        }
+        // What's named here comes first and in its own order.
+        let named: Vec<&str> = METRICS.iter().map(|metric| metric.name).collect();
+        let kept: Vec<&str> = listed
             .iter()
-            .filter(|metric| !SERVER_ONLY.contains(&metric.collector))
-            .count();
-        assert_eq!(compared, sent);
-        assert!(compared > 0);
+            .copied()
+            .filter(|name| named.contains(name))
+            .collect();
+        assert_eq!(kept, named);
+    }
+
+    #[test]
+    fn a_metric_that_is_only_described_is_read_as_its_description_says() {
+        // Text has no numbers, so it's listed but never charted or compared.
+        let model = find("smart.model").unwrap();
+        assert_eq!(model.title, "Drive model");
+        assert_eq!((model.unit, model.kind), (Unit::Text, Kind::Unknown));
+        assert_eq!(model.source, Source::Unsent);
+        assert_eq!(model.chart, ShowChart::Never);
+        assert_eq!(model.labels(), ["drive"]);
+        assert!(!model.has_numbers() && !model.is_single() && !model.named_by_title());
+        assert_eq!(model.stored.as_ref().unwrap().kind, Some(StoredKind::Text));
+        let booted = find("host.booted_at").unwrap();
+        assert_eq!(booted.unit, Unit::Time);
+        assert!(!booted.has_numbers());
+
+        // A yes or no.
+        let valid = find("check.cert_valid").unwrap();
+        assert_eq!((valid.unit, valid.kind), (Unit::YesOrNo, Kind::Flag));
+        assert_eq!(valid.stored.as_ref().unwrap().kind, Some(StoredKind::Flag));
+        assert!(valid.stored.as_ref().unwrap().per_item);
+        assert!(valid.has_numbers());
+        assert_eq!(valid.format(1.0), "yes");
+
+        // A number, with one series, which goes by the metric's title.
+        let total = find("memory.total").unwrap();
+        assert_eq!((total.unit, total.kind), (Unit::Bytes, Kind::Number));
+        assert_eq!(total.chart, ShowChart::WithData);
+        assert!(total.is_single() && total.named_by_title() && total.has_numbers());
+        assert!(total.fixed_series().is_empty() && total.fields().is_empty());
+        assert!(!total.is_rate() && total.item_name().is_none());
+
+        // One named here is stored as its description says too, and still read
+        // from collectors' output as it was.
+        let up = find("check.up").unwrap();
+        assert_eq!(up.unit, Unit::Number);
+        assert_ne!(up.source, Source::Unsent);
+        assert_eq!(up.stored.as_ref().unwrap().kind, Some(StoredKind::Flag));
+        let received = find("network.received").unwrap();
+        assert!(received.stored.as_ref().unwrap().total && received.is_rate());
+    }
+
+    #[test]
+    fn what_built_in_metrics_start_with_covers_what_is_only_described() {
+        for prefix in ["cpu", "smart", "server", "unifi", "clock", "check", "file"] {
+            assert!(prefixes().contains(prefix), "{prefix}");
+        }
+        assert!(!prefixes().contains("postgres"));
     }
 
     #[test]

@@ -310,8 +310,7 @@ struct MetricOption {
 /// The unit goes on the label, as a calculation's value is compared in it.
 fn metric_options(catalog: &Catalog) -> Vec<MetricOption> {
     catalog
-        .all()
-        .iter()
+        .numbers()
         .map(|metric| MetricOption {
             name: metric.name.clone(),
             label: match metric.unit {
@@ -322,6 +321,8 @@ fn metric_options(catalog: &Catalog) -> Vec<MetricOption> {
                 Unit::Bytes => format!("{} (bytes)", metric.title),
                 Unit::Seconds => format!("{} (seconds)", metric.title),
                 Unit::Celsius => format!("{} (°C)", metric.title),
+                Unit::YesOrNo => format!("{} (yes is 1, no is 0)", metric.title),
+                Unit::Text | Unit::Time => metric.title.to_string(),
             },
         })
         .collect()

@@ -438,7 +438,8 @@ impl Axis {
 
         let (floor, ceiling) = match unit {
             Unit::Percent => (0.0, 100.0),
-            Unit::Number => (0.0, 1.0),
+            // A yes or no is drawn as 1 or 0, and text has nothing to draw.
+            Unit::Number | Unit::YesOrNo | Unit::Text | Unit::Time => (0.0, 1.0),
             Unit::BytesPerSecond => (0.0, 1000.0),
             Unit::Bytes => (0.0, KIB),
             Unit::PerSecond | Unit::Seconds => (0.0, 10.0),
@@ -839,6 +840,8 @@ fn format_other(unit: Unit, value: f64, decimals: usize) -> String {
         Unit::Seconds => format_age(value, decimals),
         Unit::Celsius => format!("{}°C", trimmed(value, decimals)),
         Unit::Percent | Unit::Number | Unit::BytesPerSecond => trimmed(value, decimals),
+        // A yes or no as it's drawn: 1, 0, or between them where it was both.
+        Unit::YesOrNo | Unit::Text | Unit::Time => trimmed(value, decimals),
     }
 }
 

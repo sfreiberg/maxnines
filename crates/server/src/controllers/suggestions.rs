@@ -202,8 +202,7 @@ fn variable(variable: Variable) -> NameSuggestion {
 pub fn suggestions(catalog: &Catalog, facts: Vec<String>) -> Suggestions {
     Suggestions {
         metrics: catalog
-            .all()
-            .iter()
+            .numbers()
             .map(|metric| MetricSuggestion {
                 name: metric.name.clone(),
                 title: metric.title.clone(),

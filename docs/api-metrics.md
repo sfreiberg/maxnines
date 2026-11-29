@@ -4,11 +4,18 @@
 
 `GET /api/v1/metrics`
 
-Everything that can be charted or alerted on, for use in `{metric}` above and in
+Every metric there is, for use in `{metric}` above and in
 [alert rules](api-alert-rules.md): the metrics MaxNines has built in, then those of
 every [template](templates.md) that's on, by their full names, such as `myapp.lag`.
 One of a template's has the template's `key` as `template`, and the `description` the
-template gives it; for a built-in one both are `null`.
+template gives it. A built-in one has a `template` of `null`, and a `description`
+only where the title doesn't say enough.
+
+`unit` is what the metric's values are: `percent`, `number`, `bytes`,
+`bytes_per_second`, `per_second`, `seconds`, `celsius`, `yes_or_no`, `text` or `time`.
+A metric that's `text` or `time` has no numbers, so it can't be charted, combined
+across hosts or compared in an alert rule: it says what something is now, such as a
+drive's model.
 
 A metric's name is two or more parts joined by dots, each of lowercase letters,
 digits and underscores, starting with a letter, and up to 255 characters in all.

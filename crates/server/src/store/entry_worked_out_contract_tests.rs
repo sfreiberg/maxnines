@@ -193,7 +193,7 @@ fn worked_out(template: &str, name: &str, labels: &[&str]) -> Metric {
 
 /// The same metric, working out to a yes or no.
 fn yes_or_no(mut metric: Metric) -> Metric {
-    metric.stored.as_mut().unwrap().kind = StoredKind::Flag;
+    metric.stored.as_mut().unwrap().kind = Some(StoredKind::Flag);
     metric
 }
 

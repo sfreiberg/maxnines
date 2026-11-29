@@ -143,8 +143,10 @@ impl Question {
         group_by: &str,
         filter: &str,
     ) -> Result<Self, String> {
+        // Text has no numbers to combine, so it isn't on the list.
         let metric = catalog
             .find(metric)
+            .filter(|metric| metric.has_numbers())
             .cloned()
             .ok_or("Choose a metric from the list.")?;
         let calculation = Calculation::parse(calculation).ok_or("Choose how to combine values.")?;
@@ -349,6 +351,8 @@ mod tests {
             Question::new(&Catalog::built_in(), "cpu.usage", "avg", "host", "os=linux").is_ok()
         );
         assert!(Question::new(&Catalog::built_in(), "nope", "avg", "host", "").is_err());
+        assert!(Question::new(&Catalog::built_in(), "smart.model", "avg", "host", "").is_err());
+        assert!(Question::new(&Catalog::built_in(), "memory.total", "avg", "host", "").is_ok());
         assert!(Question::new(&Catalog::built_in(), "cpu.usage", "median", "host", "").is_err());
         assert!(Question::new(&Catalog::built_in(), "cpu.usage", "avg", "colour", "").is_err());
         assert!(

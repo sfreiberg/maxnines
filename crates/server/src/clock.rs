@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use chrono::TimeDelta;
 use maxnines_protocol::Sample;
+use maxnines_protocol::descriptions::{Description, Unit};
 use serde_json::json;
 use tokio::time::Instant;
 
@@ -24,6 +25,15 @@ use crate::times::Timestamp;
 /// What the readings are saved as. No agent has a collector of this name, so these
 /// are the only samples under an agent's host that the agent didn't send.
 pub const COLLECTOR: &str = "clock";
+
+/// What the readings are, described here as a collector describes its metrics, as
+/// nothing an agent has reads them.
+pub const DESCRIPTIONS: [Description; 1] = [Description::new(
+    "clock.difference",
+    "Clock difference from the server",
+    Unit::Seconds,
+)
+.described("How far the host's clock is from the server's, whichever is ahead")];
 
 /// How often each connected agent is asked. Clocks drift slowly.
 pub const ASK_EVERY: Duration = Duration::from_secs(60);

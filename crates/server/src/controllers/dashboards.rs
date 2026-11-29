@@ -278,8 +278,7 @@ fn widget_form(
 ) -> Response {
     let catalog = state.catalog();
     let metrics: Vec<Choice> = catalog
-        .all()
-        .iter()
+        .numbers()
         .map(|metric| Choice {
             value: &metric.name,
             label: &metric.title,

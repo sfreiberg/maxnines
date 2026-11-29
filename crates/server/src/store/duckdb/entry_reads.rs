@@ -56,24 +56,26 @@ impl Read {
             return Ok(None);
         };
         let found = connection.query_row(
-            "SELECT m.id, (SELECT max(done_until) FROM entry_rollup_progress)
+            "SELECT m.id, (SELECT max(done_until) FROM entry_rollup_progress), m.kind
              FROM entry_metrics m
              WHERE m.name = $1 AND ($2::INTEGER IS NULL OR EXISTS (
                  SELECT 1 FROM entry_series s
                  WHERE s.metric_id = m.id AND s.host_number = $2::INTEGER
              ))",
             params![metric.name, host],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, Option<String>>(2)?)),
         );
-        let (id, done) = match found {
+        let (id, done, kind) = match found {
             Ok(found) => found,
             Err(duckdb::Error::QueryReturnedNoRows) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let values = match stored.kind {
-            StoredKind::Flag => Values::Flags,
-            StoredKind::Number if stored.total => Values::Rates,
-            StoredKind::Number | StoredKind::Text => Values::Numbers,
+        // What its description says its values are, or else what its first was.
+        let first = || kind.as_deref().and_then(Kind::parse).map(Kind::stored);
+        let values = match stored.kind.or_else(first) {
+            Some(StoredKind::Flag) => Values::Flags,
+            Some(StoredKind::Number) if stored.total => Values::Rates,
+            Some(StoredKind::Number | StoredKind::Text) | None => Values::Numbers,
         };
         Ok(Some(Self {
             id,

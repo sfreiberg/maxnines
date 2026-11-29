@@ -943,13 +943,8 @@ fn stored_values(
     scope: &Scope,
 ) -> Result<String> {
     let Some(id) = metric_id(connection, &metric.collector, path)? else {
-        // Nothing has reported it yet. This still takes the query's parameters.
-        return Ok(format!(
-            "SELECT NULL::VARCHAR AS host_id, NULL::TIMESTAMP AS time,
-                    NULL::VARCHAR AS series, NULL::DOUBLE AS v
-             FROM all_samples s WHERE false AND {}",
-            scope.time
-        ));
+        // Nothing has reported it yet.
+        return Ok(no_values(scope));
     };
     let (name, label) = match naming {
         Naming::Fixed(name) => (format!("'{name}'"), String::new()),
@@ -971,6 +966,17 @@ fn stored_values(
          WHERE s.metric_id = {id} {host} AND {time}",
         time = scope.time,
     ))
+}
+
+/// No rows at all, in the shape [`stored_values`] gives them. This still takes the
+/// query's parameters.
+fn no_values(scope: &Scope) -> String {
+    format!(
+        "SELECT NULL::VARCHAR AS host_id, NULL::TIMESTAMP AS time,
+                NULL::VARCHAR AS series, NULL::DOUBLE AS v
+         FROM all_samples s WHERE false AND {}",
+        scope.time
+    )
 }
 
 fn reading_values(
@@ -1021,6 +1027,8 @@ fn readings(connection: &Connection, metric: &Metric, scope: &Scope) -> Result<S
         Source::Labelled(Labelled { field, labels, .. }) => {
             stored_values(connection, metric, field, &Naming::Labels(labels), scope)
         }
+        // It isn't in collectors' output.
+        Source::Unsent => Ok(no_values(scope)),
     }
 }
 
@@ -1033,6 +1041,7 @@ fn is_rate(source: &Source) -> bool {
             matches!(reading, Reading::Rate(_))
         }
         Source::Labelled(labelled) => labelled.total,
+        Source::Unsent => false,
     }
 }
 

@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use chrono::TimeDelta;
 use maxnines_collectors::{Collector, WARMUP, host};
 use maxnines_protocol::Sample;
+use maxnines_protocol::descriptions::{Description, Unit};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sysinfo::{
@@ -78,6 +79,31 @@ impl ServerStatus {
             .unwrap_or_else(PoisonError::into_inner)
     }
 }
+
+/// What the server's own numbers are kept under.
+pub const COLLECTOR: &str = "server";
+
+/// The server's own numbers, described here as a collector describes its
+/// metrics, as nothing an agent has reads them.
+pub const DESCRIPTIONS: [Description; 11] = [
+    Description::new("server.metrics", "Metrics per second", Unit::Number)
+        .total()
+        .described("Readings stored"),
+    Description::new("server.memory", "Server memory", Unit::Bytes),
+    Description::new("server.cpu", "Server CPU", Unit::Percent),
+    Description::new("server.samples", "Samples per second", Unit::Number)
+        .labels(&["result"])
+        .total()
+        .described("Samples stored, and those that couldn't be"),
+    Description::new("server.write_queue", "Write queue", Unit::Number)
+        .described("Samples waiting to be stored"),
+    Description::new("server.write_time", "Slowest write", Unit::Seconds),
+    Description::new("server.series", "Series stored", Unit::Number),
+    Description::new("server.hosts", "Hosts", Unit::Number).labels(&["state"]),
+    Description::new("server.alerts", "Open alerts", Unit::Number),
+    Description::new("server.database_size", "Database size", Unit::Bytes).labels(&["database"]),
+    Description::new("server.open_files", "Server open files", Unit::Number),
+];
 
 /// How often the server records its own numbers, as agents do by default.
 const RECORD_EVERY: Duration = Duration::from_secs(15);
@@ -220,7 +246,7 @@ fn slowest_write_secs(writes: &WriteCounts) -> f64 {
 
 pub async fn record_once(state: &AppState, recorded: &mut Recorded) {
     let mut metrics = read_host(recorded).await;
-    metrics.insert("server".to_string(), own_numbers(state, recorded).await);
+    metrics.insert(COLLECTOR.to_string(), own_numbers(state, recorded).await);
     let sample = Sample {
         time: times::now(),
         metrics,

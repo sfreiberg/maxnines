@@ -1310,6 +1310,11 @@ fn readings(metric: &Metric, scope: &str) -> String {
             series = Naming::Labels(labels).expression(),
             name = quoted(&stored_name(metric, field)),
         ),
+        // It isn't in collectors' output.
+        Source::Unsent => {
+            "SELECT host_id, time AS t, '' AS series, value AS v FROM samples WHERE false"
+                .to_string()
+        }
     }
 }
 
@@ -1322,6 +1327,7 @@ fn is_rate(source: &Source) -> bool {
             matches!(reading, Reading::Rate(_))
         }
         Source::Labelled(labelled) => labelled.total,
+        Source::Unsent => false,
     }
 }
 

@@ -34,7 +34,7 @@ fn described(name: &str, labels: &[&str], kind: StoredKind) -> Metric {
         stored: Some(Stored {
             labels,
             total: false,
-            kind,
+            kind: Some(kind),
             per_item: false,
             worked_out: None,
         }),
@@ -420,6 +420,64 @@ fn a_metric_without_numbers_has_nothing_to_chart() {
     let wrong = numbers("service.running", &["service"]);
     assert_eq!(chart(&store, "a", &wrong), SeriesResult::default());
     assert!(newest(&store, &wrong).is_empty());
+}
+
+/// A template's column whose type only the database knows, and a metric nothing
+/// describes, are read as whatever their first value was, which the store kept.
+#[test]
+fn a_metric_whose_kind_nothing_says_is_read_as_what_it_was_first_stored_as() {
+    let mut store = in_memory();
+    let answers = [(1000, true), (2000, false), (16_000, true)];
+    for (time_ms, up) in answers {
+        say(&mut store, "a", vec![entry("shop.open", &["main"], time_ms, flag(up))]);
+    }
+    for (time_ms, value) in [(1000, "4"), (2000, "8")] {
+        say(&mut store, "a", vec![entry("shop.queue", &["main"], time_ms, number(value))]);
+    }
+    say(&mut store, "a", vec![entry("shop.note", &["main"], 1000, text("busy"))]);
+    let unknown = |name: &str| {
+        let mut metric = numbers(name, &["instance"]);
+        metric.stored.as_mut().unwrap().kind = None;
+        metric
+    };
+
+    // A yes or no isn't averaged, whoever says it's one.
+    let open = chart(&store, "a", &unknown("shop.open"));
+    assert_eq!(names(&open), ["main"]);
+    assert_eq!(low_avg_high(&open.series[0]), [(0.0, 0.5, 1.0), (1.0, 1.0, 1.0)]);
+    assert_eq!(
+        values(&newest(&store, &unknown("shop.open"))),
+        [("a", "main", 16_000, 1.0)]
+    );
+    let queue = chart(&store, "a", &unknown("shop.queue"));
+    assert_eq!(low_avg_high(&queue.series[0]), [(4.0, 6.0, 8.0)]);
+    // Text has nothing to chart, and nor has a metric with no value yet.
+    assert_eq!(chart(&store, "a", &unknown("shop.note")), SeriesResult::default());
+    say(&mut store, "a", vec![entry("shop.idle", &["main"], 1000, Reading::Nothing)]);
+    assert_eq!(chart(&store, "a", &unknown("shop.idle")), SeriesResult::default());
+}
+
+/// A metric that isn't in collectors' output has nothing until entries say it,
+/// whatever is asked of it.
+#[test]
+fn a_metric_that_is_only_said_as_entries_has_nothing_until_it_is_said() {
+    let mut store = in_memory();
+    collected(&mut store, "a", 1000, 10.0);
+    let mut metric = numbers("cpu.busy", &[]);
+    metric.source = Source::Unsent;
+
+    assert_eq!(chart(&store, "a", &metric), SeriesResult::default());
+    assert!(newest(&store, &metric).is_empty());
+    assert!(trends(&store, &metric, 0, HOUR_MS).is_empty());
+    let everyone = [("a", "All")];
+    let sum = calculate(&store, &metric, Calculation::Sum, &everyone, false);
+    assert_eq!(sum, SeriesResult::default());
+
+    say(&mut store, "a", vec![entry("cpu.busy", &[], 2000, number("7"))]);
+    let result = chart(&store, "a", &metric);
+    assert_eq!(names(&result), [""]);
+    assert_eq!(averages(&result.series[0]), [7.0]);
+    assert_eq!(values(&newest(&store, &metric)), [("a", "", 2000, 7.0)]);
 }
 
 #[test]

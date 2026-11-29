@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 
 use anyhow::Result;
 use maxnines_checks::unifi::{self, Device};
+use maxnines_protocol::descriptions::{Description, Unit};
 use serde_json::{Value, json};
 use tracing::warn;
 
@@ -27,6 +28,33 @@ use crate::times;
 
 /// What a device's samples are kept under.
 pub const COLLECTOR: &str = "unifi";
+
+/// What's kept of a device, described here as a collector describes its metrics,
+/// as nothing an agent has reads them.
+pub const DESCRIPTIONS: [Description; 9] = [
+    Description::new("unifi.up", "UniFi device up", Unit::YesOrNo)
+        .described("Whether the console says the device is connected"),
+    Description::new("unifi.uptime", "UniFi device uptime", Unit::Seconds),
+    Description::new("unifi.cpu", "UniFi device CPU usage", Unit::Percent),
+    Description::new("unifi.memory", "UniFi device memory usage", Unit::Percent),
+    Description::new("unifi.load", "UniFi device load average", Unit::Number).labels(&["period"]),
+    Description::new(
+        "unifi.uplink_received",
+        "UniFi uplink received",
+        Unit::BytesPerSecond,
+    ),
+    Description::new(
+        "unifi.uplink_sent",
+        "UniFi uplink sent",
+        Unit::BytesPerSecond,
+    ),
+    Description::new("unifi.clients", "UniFi clients connected", Unit::Number),
+    Description::new(
+        "unifi.firmware_update",
+        "UniFi firmware update available",
+        Unit::YesOrNo,
+    ),
+];
 
 /// Reads a UniFi check's console, keeps what it found of each device, and gives the
 /// check's own result.

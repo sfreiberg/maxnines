@@ -1,5 +1,5 @@
-//! Every metric there is to read: the ones named in code, in [`crate::metrics`], and
-//! those of each template, which change as templates do.
+//! Every metric there is to read: the ones named or described in code, which
+//! [`crate::metrics`] has, and those of each template, which change as templates do.
 //!
 //! [`crate::models::Database`] keeps the catalog, and makes it again whenever a
 //! template is saved, imported, turned on or off or deleted, so nothing needs a
@@ -118,6 +118,12 @@ impl Catalog {
         &self.metrics
     }
 
+    /// The metrics there are to choose from for a chart, a calculation or a
+    /// condition, in the catalog's order: those with numbers, which text hasn't.
+    pub fn numbers(&self) -> impl Iterator<Item = &Arc<Metric>> {
+        self.metrics.iter().filter(|metric| metric.has_numbers())
+    }
+
     /// A metric that's read, by its full name.
     pub fn find(&self, name: &str) -> Option<&Arc<Metric>> {
         self.by_name.get(name)
@@ -154,5 +160,37 @@ impl SharedCatalog {
 
     pub fn set(&self, catalog: Catalog) {
         *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(catalog);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names<'a>(metrics: impl Iterator<Item = &'a Arc<Metric>>) -> Vec<&'a str> {
+        metrics.map(|metric| metric.name.as_str()).collect()
+    }
+
+    #[test]
+    fn what_is_only_described_is_listed_and_text_is_not_there_to_choose() {
+        let catalog = Catalog::built_in();
+        let all = names(catalog.all().iter());
+        let numbers = names(catalog.numbers());
+        // Named in code, and only described: a number, a yes or no, and text.
+        for name in ["cpu.usage", "memory.total", "check.cert_valid"] {
+            assert!(all.contains(&name) && numbers.contains(&name), "{name}");
+        }
+        for name in ["smart.model", "service.state", "host.booted_at"] {
+            assert!(all.contains(&name), "{name}");
+            assert!(!numbers.contains(&name), "{name}");
+            assert!(catalog.find(name).is_some(), "{name}");
+        }
+        // In the catalog's order.
+        let kept: Vec<&str> = all
+            .iter()
+            .copied()
+            .filter(|name| numbers.contains(name))
+            .collect();
+        assert_eq!(kept, numbers);
     }
 }

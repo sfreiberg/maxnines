@@ -4263,10 +4263,27 @@ async fn the_metrics_api_lists_what_can_be_asked_for() {
         .await;
 
     let catalog = json_body(&response);
+    let catalog = catalog.as_array().unwrap();
+    assert_eq!(catalog.len(), crate::metrics::built_in().len());
+    // What's only described by what reads it is listed with the rest, text too.
+    let model = catalog
+        .iter()
+        .find(|metric| metric["name"] == "smart.model");
     assert_eq!(
-        catalog.as_array().unwrap().len(),
-        crate::metrics::METRICS.len()
+        model,
+        Some(&json!({
+            "name": "smart.model",
+            "title": "Drive model",
+            "unit": "text",
+            "collector": "smart",
+            "description": null,
+            "template": null,
+        }))
     );
+    let valid = catalog
+        .iter()
+        .find(|metric| metric["name"] == "check.cert_valid");
+    assert_eq!(valid.unwrap()["unit"], "yes_or_no");
     // One that's built in has nothing a template says of it.
     assert_eq!(
         catalog[0],
