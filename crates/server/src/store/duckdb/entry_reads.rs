@@ -1,0 +1,336 @@
+//! Reading what was said as entries from DuckDB, for a metric whose description
+//! says how it's stored. A running total is kept as the total and read here as how
+//! fast it was changing, a yes or no is never averaged, and what's newest comes from
+//! the table of latest readings rather than from every reading there is.
+
+use anyhow::Result;
+use chrono::TimeDelta;
+use duckdb::{Connection, params};
+
+use super::super::rollups::RATE_LEAD;
+use super::{LARGEST_VALUE, bucket_of, interval_literal, timestamp};
+use crate::calculations::{Calculation, CalculationQuery};
+use crate::metrics::{Metric, NewestReading, StoredKind};
+use crate::times::Timestamp;
+
+/// How a metric's readings become the numbers a chart or a condition is given.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Values {
+    /// As they were sent. Text has no numbers, so reading it this way finds none.
+    Numbers,
+    /// A running total, as its change each second since the reading before.
+    Rates,
+    /// Yes as 1 and no as 0.
+    Flags,
+}
+
+/// A metric the entry tables hold, and how to read it.
+pub(super) struct Read {
+    id: i32,
+    values: Values,
+    /// Whether each run covers only the series under one first value.
+    per_item: bool,
+}
+
+/// Parameters every reading of a span of time takes: from and to.
+const FROM: &str = "$1::TIMESTAMP";
+const TO: &str = "$2::TIMESTAMP";
+
+impl Read {
+    /// How to read a metric from the entry tables, when its description says how
+    /// it's stored and there are entries for it: from `host`, or from any host at
+    /// all. Otherwise there's nothing, and it's read from collectors' output.
+    pub(super) fn of(
+        connection: &Connection,
+        metric: &Metric,
+        host: Option<i32>,
+    ) -> Result<Option<Self>> {
+        let Some(stored) = &metric.stored else {
+            return Ok(None);
+        };
+        let found = connection.query_row(
+            "SELECT m.id FROM entry_metrics m
+             WHERE m.name = $1 AND ($2::INTEGER IS NULL OR EXISTS (
+                 SELECT 1 FROM entry_series s
+                 WHERE s.metric_id = m.id AND s.host_number = $2::INTEGER
+             ))",
+            params![metric.name, host],
+            |row| row.get(0),
+        );
+        let id = match found {
+            Ok(id) => id,
+            Err(duckdb::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let values = match stored.kind {
+            StoredKind::Flag => Values::Flags,
+            StoredKind::Number if stored.total => Values::Rates,
+            StoredKind::Number | StoredKind::Text => Values::Numbers,
+        };
+        Ok(Some(Self {
+            id,
+            values,
+            per_item: stored.per_item,
+        }))
+    }
+
+    /// The metric's series as `id`, `host_number`, `series` and `item`: each one's
+    /// name, which is its values as [`crate::metrics::series_name`] writes them,
+    /// and the first of its values, if it has any. `only` is SQL that narrows them
+    /// down, and is always worked out here.
+    fn chosen(&self, only: &str) -> String {
+        format!(
+            r"SELECT se.id, se.host_number, coalesce(named.series, '') AS series,
+                     named.item
+              FROM entry_series se
+              LEFT JOIN (
+                  SELECT v.series_id,
+                         string_agg(
+                             replace(replace(v.value, '\', '\\'), ',', '\,'), ', '
+                             ORDER BY v.position
+                         ) AS series,
+                         min(v.value) FILTER (WHERE v.position = 0) AS item
+                  FROM entry_series_values v
+                  JOIN entry_series of_metric ON of_metric.id = v.series_id
+                  WHERE of_metric.metric_id = {id}
+                  GROUP BY v.series_id
+              ) named ON named.series_id = se.id
+              WHERE se.metric_id = {id} {only}",
+            id = self.id,
+        )
+    }
+
+    /// Each reading of the chosen series in a span of time, as `series_id`, `time`
+    /// and `v`, with a running total made a rate. A rate needs the reading before
+    /// it, so a series' first is `NULL`, and a total that went backwards started
+    /// again, which is no change. `time` is SQL for the span, over `s.time`.
+    fn computed(&self, time: &str) -> String {
+        let (table, value) = match self.values {
+            Values::Numbers | Values::Rates => ("entry_all_numbers", "s.value"),
+            Values::Flags => ("entry_all_flags", "CASE WHEN s.value THEN 1.0 ELSE 0.0 END"),
+        };
+        let readings = format!(
+            "SELECT s.series_id, s.time, {value} AS v FROM {table} s
+             WHERE s.metric_id = {id} AND s.series_id IN (SELECT id FROM chosen) AND {time}",
+            id = self.id,
+        );
+        if self.values != Values::Rates {
+            return readings;
+        }
+        format!(
+            "SELECT series_id, time,
+                    CASE WHEN v < lag(v) OVER reading THEN 0 ELSE v - lag(v) OVER reading END
+                        / NULLIF(epoch(time - lag(time) OVER reading), 0) AS v
+             FROM ({readings})
+             WINDOW reading AS (PARTITION BY series_id ORDER BY time)"
+        )
+    }
+
+    /// How far before a span its readings are read from, as a rate needs the
+    /// reading before it.
+    fn lead(&self) -> TimeDelta {
+        match self.values {
+            Values::Rates => RATE_LEAD,
+            Values::Numbers | Values::Flags => TimeDelta::zero(),
+        }
+    }
+
+    /// What a span of time comes to from its cells. A yes or no is never averaged:
+    /// it's 1 for a span that was always yes, 0 for one that was always no, and
+    /// halfway for one that was both.
+    fn mean(&self) -> &'static str {
+        match self.values {
+            Values::Numbers | Values::Rates => "sum(summed) / sum(samples)",
+            Values::Flags => "(min(low) + max(high)) / 2",
+        }
+    }
+
+    /// Tables named `chosen` and `cells`, the second with rows of `host_number`,
+    /// `time`, `series`, `low`, `high`, `summed` and `samples` between [`FROM`] and
+    /// [`TO`], each reading a row of its own.
+    fn cells(&self, only: &str) -> String {
+        let time = format!(
+            "s.time >= {FROM} - {lead} AND s.time < {TO}",
+            lead = interval_literal(self.lead())
+        );
+        format!(
+            "chosen AS ({chosen}),
+             cells AS (
+                 SELECT c.host_number, r.time, c.series,
+                        r.v AS low, r.v AS high, r.v AS summed, 1::BIGINT AS samples
+                 FROM ({computed}) r JOIN chosen c ON c.id = r.series_id
+                 WHERE r.time >= {FROM} AND abs(r.v) <= {LARGEST_VALUE}
+             )",
+            chosen = self.chosen(only),
+            computed = self.computed(&time),
+        )
+    }
+
+    /// One host's chart of the metric. Parameters: from, to, how many series to
+    /// keep, and the one series to read, or null for all. Rows of a series' name, a
+    /// bucket, what it comes to, its lowest and highest, and how many series there
+    /// were to choose from.
+    pub(super) fn series_sql(&self, host: i32, step: TimeDelta) -> String {
+        let only = format!(
+            "AND se.host_number = {host}
+             AND ($4::VARCHAR IS NULL OR coalesce(named.series, '') = $4::VARCHAR)"
+        );
+        // One that stayed at zero is still shown, after the busier ones, as a chart
+        // without it looks like it isn't being read.
+        format!(
+            "WITH {cells},
+             ranked AS (
+                 SELECT series,
+                        row_number() OVER (ORDER BY {mean} DESC, series) AS position,
+                        count(*) OVER () AS total
+                 FROM cells GROUP BY series
+             )
+             SELECT series, {bucket} AS bucket, {mean}, min(low), max(high), total
+             FROM cells JOIN ranked USING (series)
+             WHERE position <= $3::BIGINT
+             GROUP BY series, bucket, total
+             ORDER BY series, bucket",
+            cells = self.cells(&only),
+            mean = self.mean(),
+            bucket = bucket_of("time", step),
+        )
+    }
+
+    /// The metric combined across hosts. Parameters: from, to, and how many lines
+    /// to keep. A moment still filling up is left out, as it would look like hosts
+    /// disappearing. `members` is pairs of a host's number and the number of its
+    /// group, so nothing here comes from a request.
+    pub(super) fn calculation_sql(
+        &self,
+        query: &CalculationQuery,
+        members: &[(i32, usize)],
+        step: TimeDelta,
+    ) -> String {
+        let members: Vec<String> = members
+            .iter()
+            .map(|(host, group)| format!("({host}, {group})"))
+            .collect();
+        let line = if query.by_series {
+            "series"
+        } else {
+            "grp::VARCHAR"
+        };
+        let combined = match query.calculation {
+            Calculation::Avg => "avg(v)",
+            Calculation::Sum => "sum(v)",
+            Calculation::Min => "min(v)",
+            Calculation::Max => "max(v)",
+            Calculation::Count => "count(*)::DOUBLE",
+        };
+        format!(
+            "WITH members(host_number, grp) AS (VALUES {members}),
+             {cells},
+             per_series AS (
+                 SELECT m.grp, u.host_number, u.series,
+                        {bucket} AS bucket,
+                        {mean} AS v
+                 FROM cells u JOIN members m ON m.host_number = u.host_number
+                 GROUP BY m.grp, u.host_number, u.series, bucket
+             ),
+             combined AS (
+                 SELECT {line} AS line, bucket, {combined} AS v
+                 FROM per_series
+                 WHERE bucket + {step} <= {TO}
+                 GROUP BY line, bucket
+             ),
+             ranked AS (
+                 SELECT line,
+                        row_number() OVER (ORDER BY avg(v) DESC, line) AS position,
+                        count(*) OVER () AS total
+                 FROM combined GROUP BY line
+             )
+             SELECT line, bucket, v, total
+             FROM combined JOIN ranked USING (line)
+             WHERE position <= $3::BIGINT
+             ORDER BY line, bucket",
+            members = members.join(", "),
+            cells = self.cells("AND se.host_number IN (SELECT host_number FROM members)"),
+            mean = self.mean(),
+            bucket = bucket_of("u.time", step),
+            step = interval_literal(step),
+        )
+    }
+
+    /// Each series' newest value and the slope of the line that fits its readings
+    /// best, across every host. Parameters: since and until, both included.
+    pub(super) fn trends_sql(&self) -> String {
+        format!(
+            "WITH chosen AS ({chosen})
+             SELECT h.host_id, c.series, max(r.time), arg_max(r.v, r.time), min(r.time),
+                    count(*), regr_slope(r.v, epoch(r.time - {FROM}))
+             FROM ({computed}) r
+             JOIN chosen c ON c.id = r.series_id
+             JOIN hosts h ON h.number = c.host_number
+             WHERE abs(r.v) <= {LARGEST_VALUE}
+             GROUP BY h.host_id, c.series
+             HAVING max(r.time) > min(r.time)
+             ORDER BY h.host_id, c.series",
+            chosen = self.chosen(""),
+            computed = self.computed(&format!("s.time >= {FROM} AND s.time <= {TO}")),
+        )
+    }
+
+    /// The newest value of each series, across every host, from the table of latest
+    /// readings. However old a reading is, it's the newest there is, so nothing is
+    /// too old to count. What tells a series that's gone from one that's only quiet
+    /// is its run: every entry of a run has the same time, so the series that are
+    /// still there are the ones read at the newest time, for the host or, where the
+    /// metric is read an item at a time, for the host's item. A run with nothing to
+    /// say counts as the newest and has no value. Readings dated after `until` are
+    /// left out, as a clock that's far ahead would otherwise hide everything else.
+    pub(super) fn newest(
+        &self,
+        connection: &Connection,
+        until: Timestamp,
+    ) -> Result<Vec<NewestReading>> {
+        let value = match self.values {
+            Values::Numbers => "l.number",
+            Values::Rates => {
+                "CASE WHEN l.number < l.previous_number THEN 0
+                      ELSE l.number - l.previous_number END
+                     / NULLIF(epoch(l.time - l.previous_time), 0)"
+            }
+            Values::Flags => "CASE WHEN l.flag THEN 1.0 WHEN NOT l.flag THEN 0.0 END",
+        };
+        let sql = format!(
+            "WITH chosen AS ({chosen}),
+             current AS (
+                 SELECT c.host_number, c.series, l.time, {value} AS v
+                 FROM chosen c JOIN entry_latest l ON l.series_id = c.id
+                 WHERE l.time <= $1::TIMESTAMP
+                 QUALIFY l.time = max(l.time) OVER (PARTITION BY {run})
+             )
+             SELECT h.host_id, n.series, n.time, n.v
+             FROM current n JOIN hosts h ON h.number = n.host_number
+             WHERE abs(n.v) <= {LARGEST_VALUE}
+             ORDER BY h.host_id, n.series",
+            chosen = self.chosen(""),
+            run = self.run("c"),
+        );
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement.query_map([timestamp(until)], |row| {
+            Ok(NewestReading {
+                host_id: row.get(0)?,
+                series: row.get(1)?,
+                time: row.get(2)?,
+                value: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// What a run of the metric covers, as columns of the chosen series: a host's
+    /// every series, or the ones under one first value.
+    fn run(&self, chosen: &str) -> String {
+        if self.per_item {
+            format!("{chosen}.host_number, {chosen}.item")
+        } else {
+            format!("{chosen}.host_number")
+        }
+    }
+}

@@ -365,7 +365,7 @@ pub(super) fn write_rows(transaction: &Transaction<'_>, rows: &Rows) -> Result<(
         appender.flush()?;
     }
     if !rows.numbers.is_empty() {
-        let mut appender = transaction.appender("entry_numbers")?;
+        let mut appender = transaction.appender("entry_numbers_recent")?;
         for (time, metric, series, value) in &rows.numbers {
             let row = [
                 timestamp(*time),
@@ -378,7 +378,7 @@ pub(super) fn write_rows(transaction: &Transaction<'_>, rows: &Rows) -> Result<(
         appender.flush()?;
     }
     if !rows.flags.is_empty() {
-        let mut appender = transaction.appender("entry_flags")?;
+        let mut appender = transaction.appender("entry_flags_recent")?;
         for (time, metric, series, value) in &rows.flags {
             let row = [
                 timestamp(*time),
@@ -455,7 +455,9 @@ fn write_latest(transaction: &Transaction<'_>, rows: &Rows) -> Result<()> {
 /// another host afterwards.
 pub(super) fn delete_host(transaction: &Transaction<'_>, host: i32) -> Result<()> {
     let tables = [
+        "entry_numbers_recent",
         "entry_numbers",
+        "entry_flags_recent",
         "entry_flags",
         "entry_texts",
         "entry_latest",
@@ -488,6 +490,7 @@ mod tests {
     type TestStore = DuckDbStore;
 
     include!("../entry_contract_tests.rs");
+    include!("../entry_read_contract_tests.rs");
 
     fn in_memory() -> TestStore {
         let connection = Connection::open_in_memory().unwrap();
@@ -566,7 +569,7 @@ mod tests {
             ..HeldEntries::default()
         };
         // Each reading says its metric as well as its series, and they agree.
-        for table in ["entry_numbers", "entry_flags"] {
+        for table in ["entry_all_numbers", "entry_all_flags"] {
             let sql = format!(
                 "SELECT count(*) FROM {table} r JOIN entry_series s ON s.id = r.series_id
                  WHERE s.metric_id <> r.metric_id"
@@ -575,7 +578,7 @@ mod tests {
         }
         let numbers = rows(
             store,
-            "SELECT series_id, epoch_ms(time), value FROM entry_numbers",
+            "SELECT series_id, epoch_ms(time), value FROM entry_all_numbers",
             |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, f64>(2)?)),
         );
         for (id, time_ms, value) in numbers {
@@ -584,7 +587,7 @@ mod tests {
         }
         let flags = rows(
             store,
-            "SELECT series_id, epoch_ms(time), value FROM entry_flags",
+            "SELECT series_id, epoch_ms(time), value FROM entry_all_flags",
             |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, bool>(2)?)),
         );
         for (id, time_ms, value) in flags {
@@ -647,7 +650,7 @@ mod tests {
         let mut store = in_memory();
         store
             .connection
-            .execute_batch("DROP TABLE entry_flags")
+            .execute_batch("DROP VIEW entry_all_flags; DROP TABLE entry_flags_recent")
             .unwrap();
 
         let entries = vec![
@@ -661,7 +664,7 @@ mod tests {
         assert!(names.entries.metrics.is_empty());
         assert!(names.entries.series.is_empty());
         assert!(names.entries.latest.is_empty());
-        assert_eq!(count(&store, "SELECT count(*) FROM entry_numbers"), 0);
+        assert_eq!(count(&store, "SELECT count(*) FROM entry_all_numbers"), 0);
     }
 
     /// A new connection has to make its own table of changes before the first
@@ -722,8 +725,8 @@ mod tests {
 
         assert_eq!(held(&store), kept);
         for table in [
-            "entry_numbers",
-            "entry_flags",
+            "entry_all_numbers",
+            "entry_all_flags",
             "entry_texts",
             "entry_latest",
             "entry_series_values",

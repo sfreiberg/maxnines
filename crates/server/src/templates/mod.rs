@@ -750,6 +750,7 @@ pub fn metrics_of(template: &Template) -> Vec<(Metric, bool)> {
                     total: metric.total,
                 }),
                 chart: ShowChart::WithData,
+                stored: None,
             };
             (read, metric.on)
         })

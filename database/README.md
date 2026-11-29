@@ -859,7 +859,9 @@ erDiagram
     entry_metrics ||..o{ entry_series : "measured as"
     hosts ||..o{ entry_series : "reports"
     entry_series ||..o{ entry_series_values : "told apart by"
+    entry_series ||..o{ entry_numbers_recent : "new numbers"
     entry_series ||..o{ entry_numbers : "numbers"
+    entry_series ||..o{ entry_flags_recent : "new yes or no"
     entry_series ||..o{ entry_flags : "yes or no"
     entry_series ||..o{ entry_texts : "text"
     entry_series ||..|| entry_latest : "latest reading"
@@ -947,11 +949,23 @@ erDiagram
         int position "from 0"
         string value "like a disk's mount point"
     }
+    entry_numbers_recent {
+        timestamp time
+        int metric_id
+        bigint series_id
+        double value
+    }
     entry_numbers {
         timestamp time
         int metric_id
         bigint series_id
         double value
+    }
+    entry_flags_recent {
+        timestamp time
+        int metric_id
+        bigint series_id
+        boolean value
     }
     entry_flags {
         timestamp time
@@ -985,6 +999,11 @@ value was: a number, a yes or no kept as a real `BOOLEAN`, or text. A series is 
 metric on a host for one list of values, which `entry_series_values` keeps in
 order, as there are no names to keep them by. Numbers and yes-or-nos are kept
 every time they're read, at the time each was read, and text only when it changes.
+Like samples, new ones land in `entry_numbers_recent` and `entry_flags_recent` in
+the order they arrive, and belong in `entry_numbers` and `entry_flags` once their
+hour is over, sorted and with a reading that was sent twice kept once. The views
+`entry_all_numbers` and `entry_all_flags` are each pair together, which is what's
+read.
 `entry_latest` has one row for every series: when it was last read and what it
 was, in the column for its kind, or in none of them when its run had nothing to
 say. For a number it also keeps the one read before, which is what a running

@@ -3,7 +3,7 @@
 // `in_memory` makes an empty store, `restarted` opens a store's database again as
 // a server starting up would, `stored_entries` reads back everything its entry
 // tables hold, and `at_its_limit` leaves a host with as many series as it may have.
-// Nothing reads entries yet, so `stored_entries` is only for these tests.
+// What a store answers from entries is in `entry_read_contract_tests.rs`.
 
 use std::collections::BTreeMap;
 

@@ -188,6 +188,35 @@ pub struct Metric {
     pub source: Source,
     #[serde(skip)]
     pub chart: ShowChart,
+    /// How it's read from what was said as entries. Without it, it's only read
+    /// from collectors' output.
+    #[serde(skip)]
+    pub stored: Option<Stored>,
+}
+
+/// What a store has to know of a metric to read it from what was said as entries,
+/// which is what the metric's description says of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    /// What each part of a series is, in the order a series has them.
+    pub labels: Vec<String>,
+    /// A running total, which is stored as the total and read as how fast it's
+    /// changing each second.
+    pub total: bool,
+    pub kind: StoredKind,
+    /// Whether it's read an item at a time, the item being the first part of its
+    /// series, so that a reading of one says nothing of the others.
+    pub per_item: bool,
+}
+
+/// What a metric's values are where they're stored as they were said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredKind {
+    Number,
+    /// Yes or no, which is never averaged: a span of time was always yes, always
+    /// no, or both.
+    Flag,
+    Text,
 }
 
 impl From<&StaticMetric> for Metric {
@@ -205,6 +234,7 @@ impl From<&StaticMetric> for Metric {
             },
             source: metric.source.clone(),
             chart: metric.chart,
+            stored: None,
         }
     }
 }

@@ -135,7 +135,17 @@ CREATE TABLE entry_series_values (
 );
 
 -- Numbers as they were sent, at the time each was read. A running total is kept as
--- the total, and its rate is worked out when it's read.
+-- the total, and its rate is worked out when it's read. New ones land here in the
+-- order they arrive.
+CREATE TABLE entry_numbers_recent (
+    time      TIMESTAMP NOT NULL,
+    metric_id INTEGER   NOT NULL,
+    series_id BIGINT    NOT NULL,
+    value     DOUBLE    NOT NULL
+);
+
+-- Finished hours, sorted so that a query only reads the blocks it needs, with a
+-- reading that was sent twice kept once.
 CREATE TABLE entry_numbers (
     time      TIMESTAMP NOT NULL,
     metric_id INTEGER   NOT NULL,
@@ -143,13 +153,26 @@ CREATE TABLE entry_numbers (
     value     DOUBLE    NOT NULL
 );
 
--- Yes or no.
+CREATE VIEW entry_all_numbers AS
+    SELECT * FROM entry_numbers UNION ALL SELECT * FROM entry_numbers_recent;
+
+-- Yes or no, kept the same way: as it arrives, and then sorted.
+CREATE TABLE entry_flags_recent (
+    time      TIMESTAMP NOT NULL,
+    metric_id INTEGER   NOT NULL,
+    series_id BIGINT    NOT NULL,
+    value     BOOLEAN   NOT NULL
+);
+
 CREATE TABLE entry_flags (
     time      TIMESTAMP NOT NULL,
     metric_id INTEGER   NOT NULL,
     series_id BIGINT    NOT NULL,
     value     BOOLEAN   NOT NULL
 );
+
+CREATE VIEW entry_all_flags AS
+    SELECT * FROM entry_flags UNION ALL SELECT * FROM entry_flags_recent;
 
 -- Text, only when it changes. No value, NULL, means it stopped.
 CREATE TABLE entry_texts (

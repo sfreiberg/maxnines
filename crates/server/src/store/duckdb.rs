@@ -1,4 +1,5 @@
 mod entries;
+mod entry_reads;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -1315,9 +1316,15 @@ impl MetricsReader for DuckDbReader {
             return Ok(SeriesResult::default());
         };
         let range = query.range;
-        let tier = tier_for(range.step, range.from, times::now(), &self.retention);
-        let done = rolled_up_until(&connection, query.metric)?;
-        let sql = series_sql(&connection, query.metric, host, range.step, tier, done)?;
+        // From what was said as entries, or else from collectors' output.
+        let sql = match entry_reads::Read::of(&connection, query.metric, Some(host))? {
+            Some(read) => read.series_sql(host, range.step),
+            None => {
+                let tier = tier_for(range.step, range.from, times::now(), &self.retention);
+                let done = rolled_up_until(&connection, query.metric)?;
+                series_sql(&connection, query.metric, host, range.step, tier, done)?
+            }
+        };
         let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map(
             params![
@@ -1475,6 +1482,10 @@ impl MetricsReader for DuckDbReader {
         until: Timestamp,
     ) -> Result<Vec<NewestReading>> {
         let connection = self.connection()?;
+        // From what was said as entries, or else from collectors' output.
+        if let Some(read) = entry_reads::Read::of(&connection, metric, None)? {
+            return read.newest(&connection, until);
+        }
         let mut statement = connection.prepare(&newest_sql(&connection, metric)?)?;
         let rows = statement.query_map([timestamp(since), timestamp(until)], |row| {
             Ok(NewestReading {
@@ -1489,7 +1500,12 @@ impl MetricsReader for DuckDbReader {
 
     fn trends(&self, metric: &Metric, since: Timestamp, until: Timestamp) -> Result<Vec<Trend>> {
         let connection = self.connection()?;
-        let mut statement = connection.prepare(&trends_sql(&connection, metric)?)?;
+        // From what was said as entries, or else from collectors' output.
+        let sql = match entry_reads::Read::of(&connection, metric, None)? {
+            Some(read) => read.trends_sql(),
+            None => trends_sql(&connection, metric)?,
+        };
+        let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map([timestamp(since), timestamp(until)], |row| {
             Ok((
                 Trend {
@@ -1537,9 +1553,15 @@ impl MetricsReader for DuckDbReader {
 
         let range = query.range;
         let step = range.step.max(SMALLEST_STEP);
-        let tier = tier_for(step, range.from, times::now(), &self.retention);
-        let done = rolled_up_until(&connection, &query.metric)?;
-        let sql = calculation_sql(&connection, query, &members, step, tier, done)?;
+        // From what was said as entries, or else from collectors' output.
+        let sql = match entry_reads::Read::of(&connection, &query.metric, None)? {
+            Some(read) => read.calculation_sql(query, &members, step),
+            None => {
+                let tier = tier_for(step, range.from, times::now(), &self.retention);
+                let done = rolled_up_until(&connection, &query.metric)?;
+                calculation_sql(&connection, query, &members, step, tier, done)?
+            }
+        };
         let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map(
             params![
