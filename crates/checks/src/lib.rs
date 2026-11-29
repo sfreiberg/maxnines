@@ -7,6 +7,7 @@
 
 pub mod databases;
 pub mod descriptions;
+pub mod entries;
 mod ftp;
 mod ldap;
 mod mail;

@@ -18,6 +18,10 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
+use maxnines_collectors::descriptions::OPENMETRICS;
+use maxnines_collectors::entries::{Entries, at, filled, owners};
+use maxnines_protocol::entries::Entry;
 use maxnines_protocol::metrics_page_name;
 use maxnines_protocol::totals::change;
 use serde_json::{Value, json};
@@ -317,9 +321,102 @@ impl Totals {
     }
 }
 
+/// What the rows of pages' reads say, as entries read at `time`, for whoever read
+/// them: the agent or the server. The rows are as [`Totals::settle_with_totals`]
+/// leaves them, each running total beside its change. Each page is under its own
+/// names only, as each is read apart from the others: its own row says whether
+/// it's up, and each of its lines is a row after it, which is a series under the
+/// page's: the page, then the line, labels and all.
+pub fn entries(rows: &[Value], time: DateTime<Utc>) -> Vec<Entry> {
+    let mut entries = Entries::at(time, &OPENMETRICS);
+    // A line's row is named by its page and the line, joined by a space.
+    for page in owners(rows, "up", ' ') {
+        let (name, row) = (page.name, page.item);
+        // A page that didn't answer is a value of whether it's up, and why is
+        // the error of everything it would have said, which the page's own
+        // series speaks for. One that answered says each of its lines, or that
+        // it has none of a kind, so the error ends either way.
+        entries.read("openmetrics.up", &[name], at(row, "up"));
+        let why = filled(at(row, "error")).as_str();
+        entries.read_or("openmetrics.dropped", &[name], at(row, "dropped"), why);
+        for (metric, total) in [("openmetrics.value", false), ("openmetrics.total", true)] {
+            let has_lines = page.under.iter().any(|(_, row)| is_total(row) == total);
+            match why {
+                Some(why) => entries.error(metric, &[name], why),
+                None if has_lines => {}
+                None => entries.nothing(metric, &[name]),
+            }
+        }
+        for (line, row) in page.under {
+            match is_total(row) {
+                // The running total as the page gave it, not its change.
+                true => {
+                    entries.read("openmetrics.total", &[name, line], at(row, "change_total"));
+                }
+                false => entries.read("openmetrics.value", &[name, line], at(row, "value")),
+            }
+        }
+    }
+    entries.done()
+}
+
+/// Whether a line's row is a running total's rather than a level's.
+fn is_total(row: &Value) -> bool {
+    row.get("change").is_some() || row.get("change_total").is_some()
+}
+
 #[cfg(test)]
 mod tests {
+    use maxnines_collectors::entries::testing::{said, time};
+
     use super::*;
+
+    #[test]
+    fn a_pages_rows_are_entries_under_the_page_and_each_of_its_lines() {
+        let mut totals = Totals::default();
+        let page = json!({ "name": "app:9100", "up": 1, "dropped": 2 });
+        let read = |jobs: f64| {
+            vec![
+                page.clone(),
+                json!(["app:9100 queue", 1.5, false]),
+                json!(["app:9100 jobs_total", jobs, true]),
+            ]
+        };
+        let of = |name: &str| name.to_string();
+        // The running total as the page gave it, from the first read on.
+        for jobs in [100.0, 130.0] {
+            let rows = totals.settle_with_totals(read(jobs));
+            assert_eq!(
+                said(&entries(&rows, time())),
+                [
+                    (of("openmetrics.up[app:9100]"), json!(true)),
+                    (of("openmetrics.dropped[app:9100]"), json!(2)),
+                    (of("openmetrics.value[app:9100, queue]"), json!(1.5)),
+                    (of("openmetrics.total[app:9100, jobs_total]"), json!(jobs)),
+                ]
+            );
+        }
+        // One that didn't answer is down, and why is the error of everything it
+        // would have said, and one with no lines has nothing of either kind.
+        let failed = Page::new("http://node/metrics".to_string(), &[], 10, None).failed(TIMED_OUT);
+        let why = json!({ "error": TIMED_OUT });
+        let idle = json!({ "name": "idle", "up": 1, "dropped": 0 });
+        let rows: Vec<Value> = failed.into_iter().chain([idle]).collect();
+        assert_eq!(
+            said(&entries(&rows, time())),
+            [
+                (of("openmetrics.up[node]"), json!(false)),
+                (of("openmetrics.dropped[node]"), why.clone()),
+                (of("openmetrics.value[node]"), why.clone()),
+                (of("openmetrics.total[node]"), why),
+                (of("openmetrics.up[idle]"), json!(true)),
+                (of("openmetrics.dropped[idle]"), json!(0)),
+                (of("openmetrics.value[idle]"), Value::Null),
+                (of("openmetrics.total[idle]"), Value::Null),
+            ]
+        );
+        assert_eq!(entries(&[], time()), []);
+    }
 
     const PAGE: &str = r#"# HELP http_requests_total Requests served.
 # TYPE http_requests_total counter

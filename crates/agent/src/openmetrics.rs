@@ -19,7 +19,6 @@ use maxnines_checks::openmetrics::{
     MAX_SERIES, Page, TIMED_OUT, TIMEOUT, Totals, without_new_totals,
 };
 use maxnines_collectors::descriptions::OPENMETRICS;
-use maxnines_collectors::entries::{Entries, at, filled, owners};
 use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::{check_metrics_pages, is_page_name};
@@ -210,47 +209,11 @@ impl Collector for OpenMetricsCollector {
             .read(time, |result, time| self.entries(result, time)))
     }
 
-    /// One read of a page, or each row of a list, under the page's own names only,
-    /// as each is read apart from the others. A page's own row says whether it's
-    /// up, and each of its lines is a row after it, which is a series under the
-    /// page's: the page, then the line, labels and all.
+    /// One read of a page, or each row of a list, as reading pages says it, which
+    /// the server says the same way of the pages it reads itself.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time, &OPENMETRICS);
-        // A line's row is named by its page and the line, joined by a space.
-        for page in owners(rows_of(output), "up", ' ') {
-            let (name, row) = (page.name, page.item);
-            // A page that didn't answer is a value of whether it's up, and why is
-            // the error of everything it would have said, which the page's own
-            // series speaks for. One that answered says each of its lines, or that
-            // it has none of a kind, so the error ends either way.
-            entries.read("openmetrics.up", &[name], at(row, "up"));
-            let why = filled(at(row, "error")).as_str();
-            entries.read_or("openmetrics.dropped", &[name], at(row, "dropped"), why);
-            for (metric, total) in [("openmetrics.value", false), ("openmetrics.total", true)] {
-                let has_lines = page.under.iter().any(|(_, row)| is_total(row) == total);
-                match why {
-                    Some(why) => entries.error(metric, &[name], why),
-                    None if has_lines => {}
-                    None => entries.nothing(metric, &[name]),
-                }
-            }
-            for (line, row) in page.under {
-                match is_total(row) {
-                    // The running total as the page gave it, not its change.
-                    true => {
-                        entries.read("openmetrics.total", &[name, line], at(row, "change_total"));
-                    }
-                    false => entries.read("openmetrics.value", &[name, line], at(row, "value")),
-                }
-            }
-        }
-        entries.done()
+        maxnines_checks::openmetrics::entries(rows_of(output), time)
     }
-}
-
-/// Whether a line's row is a running total's rather than a level's.
-fn is_total(row: &Value) -> bool {
-    row.get("change").is_some() || row.get("change_total").is_some()
 }
 
 #[cfg(test)]
