@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::TimeDelta;
+use maxnines_collectors::entries::Entries;
 use maxnines_collectors::{Collector, WARMUP, host};
 use maxnines_protocol::Sample;
 use maxnines_protocol::descriptions::{Description, Unit};
+use maxnines_protocol::entries::Entry;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sysinfo::{
@@ -25,7 +27,7 @@ use crate::models::DatabaseStats;
 use crate::presence::Reach;
 use crate::registration::{HostRecord, HostState};
 use crate::remote_checks::{LOCAL_HOST_ID, LOCAL_HOSTNAME};
-use crate::store::{NewSample, StoreStats, WriteCounts, WriterCommand};
+use crate::store::{NewSample, Said, StoreStats, WriteCounts, WriterCommand};
 use crate::times::{self, Timestamp};
 
 const HOUR: TimeDelta = TimeDelta::hours(1);
@@ -125,12 +127,9 @@ impl ServerStatus {
     }
 }
 
-/// Samples counted so far, so each record can say how many are new.
+/// What recording the server's numbers keeps between one time and the next.
 #[derive(Default)]
 pub struct Recorded {
-    written: u64,
-    failed: u64,
-    values: u64,
     /// What's read about the host, as an agent would. Nothing needs installing, as
     /// that makes no sense everywhere a server can run, and each keeps state between
     /// reads, which is why these stay here.
@@ -141,10 +140,7 @@ impl Recorded {
     /// Also reads the host, rather than only the server.
     pub fn with_host() -> Self {
         match host::all() {
-            Ok(collectors) => Self {
-                collectors,
-                ..Self::default()
-            },
+            Ok(collectors) => Self { collectors },
             Err(error) => {
                 let error = format!("{error:#}");
                 warn!(
@@ -183,9 +179,77 @@ async fn read_host(recorded: &mut Recorded) -> BTreeMap<String, Value> {
     readings
 }
 
-/// What the server reports about itself, in the shape an agent would. These are the
-/// numbers that are cheap to read, so that watching the server adds little to it.
-async fn own_numbers(state: &AppState, recorded: &mut Recorded) -> Value {
+/// Why what the server's own process uses couldn't be read.
+pub const NO_PROCESS: &str = "the server couldn't read its own process";
+
+/// The server's own numbers as they were read, before they're said.
+struct OwnNumbers {
+    /// What its process uses, unless that couldn't be read.
+    process: Option<ProcessStats>,
+    /// Samples and readings stored, and samples that couldn't be, since the
+    /// server started.
+    written: u64,
+    failed: u64,
+    values: u64,
+    slowest_write_secs: f64,
+    /// How many series are stored, or why they couldn't be counted.
+    series: Result<u64, String>,
+    write_queue: usize,
+    online: usize,
+    approved: usize,
+    waiting: usize,
+    alerts: usize,
+    metrics_bytes: Option<u64>,
+    wal_bytes: Option<u64>,
+    main_bytes: Option<i64>,
+}
+
+impl OwnNumbers {
+    /// What they say, as read at `time`. What's counted since the server started
+    /// is said as that running total, which is read as how fast it's changing.
+    /// What couldn't be read is why, on what it would have said, and what there's
+    /// nothing of here, such as a database with no file, says so.
+    fn entries(&self, time: Timestamp) -> Vec<Entry> {
+        let mut entries = Entries::at(time, &DESCRIPTIONS);
+        entries.read("server.metrics", &[], &json!(self.values));
+        match &self.process {
+            Some(process) => {
+                entries.read("server.memory", &[], &json!(process.memory_bytes));
+                entries.read("server.cpu", &[], &json!(process.cpu_percent));
+                entries.read("server.open_files", &[], &json!(process.open_files));
+            }
+            None => {
+                for metric in ["server.memory", "server.cpu", "server.open_files"] {
+                    entries.error(metric, &[], NO_PROCESS);
+                }
+            }
+        }
+        entries.read("server.samples", &["Saved"], &json!(self.written));
+        entries.read("server.samples", &["Failed"], &json!(self.failed));
+        entries.read("server.write_queue", &[], &json!(self.write_queue));
+        entries.read("server.write_time", &[], &json!(self.slowest_write_secs));
+        match &self.series {
+            Ok(series) => entries.read("server.series", &[], &json!(series)),
+            Err(error) => entries.error("server.series", &[], error),
+        }
+        entries.read("server.hosts", &["Online"], &json!(self.online));
+        entries.read("server.hosts", &["Approved"], &json!(self.approved));
+        entries.read("server.hosts", &["Waiting"], &json!(self.waiting));
+        entries.read("server.alerts", &[], &json!(self.alerts));
+        for (database, bytes) in [
+            ("Metrics", json!(self.metrics_bytes)),
+            ("Write-ahead log", json!(self.wal_bytes)),
+            ("Main", json!(self.main_bytes)),
+        ] {
+            entries.read("server.database_size", &[database], &bytes);
+        }
+        entries.done()
+    }
+}
+
+/// Reads what the server reports about itself. These are the numbers that are
+/// cheap to read, so that watching the server adds little to it.
+async fn own_numbers(state: &AppState) -> OwnNumbers {
     let status = state.status.clone();
     let (process, (metrics_bytes, wal_bytes)) =
         tokio::task::spawn_blocking(move || (process_stats(&status), status.metrics_files()))
@@ -193,16 +257,6 @@ async fn own_numbers(state: &AppState, recorded: &mut Recorded) -> Value {
             .unwrap_or((None, (None, None)));
 
     let status = &state.status;
-    let written = status.writes.written.load(Ordering::Relaxed);
-    let failed = status.writes.failed.load(Ordering::Relaxed);
-    let new_written = written - recorded.written;
-    let new_failed = failed - recorded.failed;
-    let values = status.writes.values.load(Ordering::Relaxed);
-    let new_values = values - recorded.values;
-    recorded.written = written;
-    recorded.failed = failed;
-    recorded.values = values;
-
     let (online, approved, waiting) = state.registry.read(|hosts| {
         let real = || hosts.values().filter(|host| !host.is_local());
         let reach = |host: &HostRecord| state.presence.reach(host);
@@ -218,24 +272,23 @@ async fn own_numbers(state: &AppState, recorded: &mut Recorded) -> Value {
                 .count(),
         )
     });
-    json!({
-        "memory_bytes": process.as_ref().map(|process| process.memory_bytes),
-        "cpu_percent": process.as_ref().and_then(|process| process.cpu_percent),
-        "open_files": process.as_ref().and_then(|process| process.open_files),
-        "samples_written": new_written,
-        "samples_failed": new_failed,
-        "values_written": new_values,
-        "slowest_write_secs": slowest_write_secs(&status.writes),
-        "series": state.metrics.series_count().await.ok(),
-        "write_queue": state.writer.max_capacity() - state.writer.capacity(),
-        "hosts_online": online,
-        "hosts_approved": approved,
-        "hosts_waiting": waiting,
-        "alerts_firing": status.firing.load(Ordering::Relaxed),
-        "metrics_database_bytes": metrics_bytes,
-        "metrics_wal_bytes": wal_bytes,
-        "main_database_bytes": state.database.size().await,
-    })
+    let series = state.metrics.series_count().await;
+    OwnNumbers {
+        process,
+        written: status.writes.written.load(Ordering::Relaxed),
+        failed: status.writes.failed.load(Ordering::Relaxed),
+        values: status.writes.values.load(Ordering::Relaxed),
+        slowest_write_secs: slowest_write_secs(&status.writes),
+        series: series.map_err(|error| format!("{error:#}")),
+        write_queue: state.writer.max_capacity() - state.writer.capacity(),
+        online,
+        approved,
+        waiting,
+        alerts: status.firing.load(Ordering::Relaxed),
+        metrics_bytes,
+        wal_bytes,
+        main_bytes: state.database.size().await,
+    }
 }
 
 /// The longest write since the last look, in seconds, starting again for the next look.
@@ -245,17 +298,56 @@ fn slowest_write_secs(writes: &WriteCounts) -> f64 {
 }
 
 pub async fn record_once(state: &AppState, recorded: &mut Recorded) {
-    let mut metrics = read_host(recorded).await;
-    metrics.insert(COLLECTOR.to_string(), own_numbers(state, recorded).await);
-    let sample = Sample {
-        time: times::now(),
-        metrics,
+    let host = read_host(recorded).await;
+    let time = times::now();
+    // What's read of the host is still collectors' output, sent apart from the
+    // server's own numbers, until it's read as entries with them.
+    if !host.is_empty() {
+        let sample = Sample {
+            time,
+            metrics: host,
+        };
+        let command = WriterCommand::Save(NewSample::collected(
+            LOCAL_HOST_ID.to_string(),
+            LOCAL_HOSTNAME.to_string(),
+            sample,
+        ));
+        if state.writer.send(command).await.is_err() {
+            warn!(
+                "the metrics writer has stopped, so what the server read of its host was dropped"
+            );
+        }
+    }
+    save(state, own_numbers(state).await.entries(time), time).await;
+}
+
+/// Records the server's own numbers as they'd be if its series were counted as
+/// `series`, or couldn't be, for a test of what's kept as going wrong.
+#[cfg(test)]
+pub async fn record_with_series(state: &AppState, series: Result<u64, String>) {
+    let time = times::now();
+    let numbers = OwnNumbers {
+        series,
+        ..own_numbers(state).await
     };
-    let command = WriterCommand::Save(NewSample::collected(
-        LOCAL_HOST_ID.to_string(),
-        LOCAL_HOSTNAME.to_string(),
-        sample,
-    ));
+    save(state, numbers.entries(time), time).await;
+}
+
+/// Takes what the server said of itself or its host: what's going wrong is kept
+/// with its host's, and what was read goes to the writer.
+async fn save(state: &AppState, entries: Vec<Entry>, time: Timestamp) {
+    if let Err(error) = state.metric_errors.keep(LOCAL_HOST_ID, &entries).await {
+        warn!(
+            error = format!("{error:#}"),
+            "saving what's going wrong reading the server's own numbers failed"
+        );
+    }
+    let command = WriterCommand::Save(NewSample {
+        host_id: LOCAL_HOST_ID.to_string(),
+        hostname: LOCAL_HOSTNAME.to_string(),
+        time,
+        said: Said::Entries(entries),
+    });
     if state.writer.send(command).await.is_err() {
         warn!("the metrics writer has stopped, so the server's own numbers were dropped");
     }
@@ -448,7 +540,98 @@ pub async fn gather(state: &AppState) -> ServerStats {
 
 #[cfg(test)]
 mod tests {
+    use maxnines_collectors::entries::testing::{said, time};
+
     use super::*;
+
+    fn numbers() -> OwnNumbers {
+        OwnNumbers {
+            process: Some(ProcessStats {
+                memory_bytes: 2048,
+                cpu_percent: None,
+                open_files: Some(12),
+                host_memory_total_bytes: 0,
+                host_memory_used_bytes: 0,
+                cores: 4,
+            }),
+            written: 40,
+            failed: 2,
+            values: 9000,
+            slowest_write_secs: 0.25,
+            series: Ok(310),
+            write_queue: 3,
+            online: 5,
+            approved: 6,
+            waiting: 1,
+            alerts: 2,
+            metrics_bytes: Some(1_000_000),
+            wal_bytes: None,
+            main_bytes: Some(4096),
+        }
+    }
+
+    #[test]
+    fn the_servers_numbers_are_said_under_their_metrics_names_as_running_totals() {
+        let of = |name: &str| name.to_string();
+        assert_eq!(
+            said(&numbers().entries(time())),
+            [
+                // Since the server started, not since they were last said.
+                (of("server.metrics"), json!(9000)),
+                (of("server.memory"), json!(2048)),
+                // Nothing to compare on the first look, which isn't an error.
+                (of("server.cpu"), Value::Null),
+                (of("server.open_files"), json!(12)),
+                (of("server.samples[Saved]"), json!(40)),
+                (of("server.samples[Failed]"), json!(2)),
+                (of("server.write_queue"), json!(3)),
+                (of("server.write_time"), json!(0.25)),
+                (of("server.series"), json!(310)),
+                (of("server.hosts[Online]"), json!(5)),
+                (of("server.hosts[Approved]"), json!(6)),
+                (of("server.hosts[Waiting]"), json!(1)),
+                (of("server.alerts"), json!(2)),
+                (of("server.database_size[Metrics]"), json!(1_000_000)),
+                // A metrics database with no log beside it has none to size.
+                (of("server.database_size[Write-ahead log]"), Value::Null),
+                (of("server.database_size[Main]"), json!(4096)),
+            ]
+        );
+    }
+
+    #[test]
+    fn what_the_server_could_not_read_of_itself_is_why_on_what_it_would_have_said() {
+        let unread = OwnNumbers {
+            process: None,
+            series: Err("the store is closed".to_string()),
+            ..numbers()
+        };
+        let entries = unread.entries(time());
+        let errors: Vec<(String, Value)> = said(&entries)
+            .into_iter()
+            .filter(|(_, value)| value.get("error").is_some())
+            .collect();
+        let of = |name: &str| name.to_string();
+        assert_eq!(
+            errors,
+            [
+                (of("server.memory"), json!({ "error": NO_PROCESS })),
+                (of("server.cpu"), json!({ "error": NO_PROCESS })),
+                (of("server.open_files"), json!({ "error": NO_PROCESS })),
+                (
+                    of("server.series"),
+                    json!({ "error": "the store is closed" })
+                ),
+            ]
+        );
+        // Every metric described is said one way or another, and no other.
+        let mut metrics: Vec<&str> = entries.iter().map(|one| one.metric.as_str()).collect();
+        let mut described: Vec<&str> = DESCRIPTIONS.iter().map(|one| one.name).collect();
+        metrics.sort_unstable();
+        metrics.dedup();
+        described.sort_unstable();
+        assert_eq!(metrics, described);
+    }
 
     #[test]
     fn the_process_can_read_its_own_memory() {

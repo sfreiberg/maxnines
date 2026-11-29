@@ -9892,6 +9892,26 @@ mod server_page {
     }
 
     #[tokio::test]
+    async fn what_the_server_cannot_read_of_itself_is_going_wrong_until_it_can() {
+        use crate::server_stats::record_with_series;
+
+        let server = start().await;
+        let database = &server.state.database;
+        let local = crate::remote_checks::LOCAL_HOST_ID;
+
+        record_with_series(&server.state, Err("the store is closed".to_string())).await;
+        let wrong = database.metric_errors(local).await.unwrap();
+        let said: Vec<(&str, &str)> = wrong
+            .iter()
+            .map(|error| (error.metric.as_str(), error.message.as_str()))
+            .collect();
+        assert_eq!(said, [("server.series", "the store is closed")]);
+
+        record_with_series(&server.state, Ok(12)).await;
+        assert!(database.metric_errors(local).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn the_server_page_reports_on_everything() {
         let server = start_with_metrics().await;
         let (_host, _client) = report_samples(&server, "/").await;
