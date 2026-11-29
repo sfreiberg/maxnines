@@ -1,10 +1,12 @@
 //! A host's RAID arrays and ZFS pools, as its raid collector last read them.
 
 use anyhow::Result;
+use maxnines_collectors::descriptions::RAID;
+use maxnines_protocol::descriptions::names_of;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{Reader, text};
+use super::{Reader, Said, text};
 
 /// One md array, ZFS pool, Storage Spaces virtual disk or AppleRAID set, from the
 /// raid collector's newest reading.
@@ -105,11 +107,63 @@ impl Arrays {
         arrays
     }
 
+    /// From what was last read of each array's metrics. An array is a series of
+    /// them, and only a ZFS pool has any of ZFS's own. Whatever is going wrong
+    /// reading any of them is a problem, whether it's why part of a pool is
+    /// missing or why nothing could be asked, which is said of no array.
+    fn said(said: &Said) -> Self {
+        let array = |name: &str| {
+            let series = [name];
+            let text = |metric| said.text(metric, &series);
+            let flag = |metric| said.flag(metric, &series) == Some(true);
+            let number = |metric| said.number(metric, &series);
+            let count = |metric| said.count(metric, &series);
+            Array {
+                name: name.to_string(),
+                kind: text("raid.kind"),
+                level: text("raid.level"),
+                state: text("raid.state"),
+                degraded: flag("raid.degraded"),
+                failed: flag("raid.failed"),
+                rebuilding: flag("raid.rebuilding"),
+                rebuild_percent: number("raid.rebuild_progress"),
+                scrub_percent: number("raid.scrub_progress"),
+                speed_bytes_per_sec: number("raid.speed"),
+                devices: count("raid.devices"),
+                working_devices: count("raid.working_devices"),
+                not_working: text("raid.not_working"),
+                note: text("raid.note"),
+                size_bytes: count("zfs.size"),
+                used_percent: number("zfs.used"),
+                fragmentation_percent: number("zfs.fragmentation"),
+                read_errors: count("zfs.read_errors"),
+                write_errors: count("zfs.write_errors"),
+                checksum_errors: count("zfs.checksum_errors"),
+                data_errors: count("zfs.data_errors"),
+                scrub_age_secs: count("zfs.scrub_age"),
+                scrub_repaired_bytes: count("zfs.scrub_repaired"),
+                scrub_errors: count("zfs.scrub_errors"),
+            }
+        };
+        Self {
+            arrays: said.items().into_iter().map(array).collect(),
+            problems: said.errors(),
+        }
+    }
+
     pub async fn load(reader: &Reader<'_>) -> Result<Self> {
+        if let Some(said) = reader.said(&RAID_METRICS).await? {
+            return Ok(Self::said(&said));
+        }
+        // Until every host says entries, one that hasn't is read from its
+        // collectors' output.
         let output = reader.output("raid").await?;
         Ok(Self::of(output.as_ref()))
     }
 }
+
+/// Every metric an array has, and then a pool's own.
+const RAID_METRICS: [&str; 23] = names_of(&RAID);
 
 #[cfg(test)]
 mod tests {

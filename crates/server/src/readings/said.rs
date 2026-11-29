@@ -112,6 +112,11 @@ impl Said {
         }
     }
 
+    /// A number of things, which is never less than none.
+    pub fn count(&self, metric: &str, series: &[&str]) -> Option<u64> {
+        self.number(metric, series).map(|count| count as u64)
+    }
+
     /// A yes or a no, if that's what it was last read as.
     pub fn flag(&self, metric: &str, series: &[&str]) -> Option<bool> {
         match self.value(metric, series)? {
@@ -140,5 +145,17 @@ impl Said {
     pub fn error(&self, series: &[&str]) -> Option<String> {
         let error = self.errors.iter().find(|error| error.series == series)?;
         Some(error.message.clone())
+    }
+
+    /// Everything that's going wrong, each said once, in order of the metric and
+    /// series it was first said of.
+    pub fn errors(&self) -> Vec<String> {
+        let mut messages: Vec<String> = Vec::new();
+        for error in &self.errors {
+            if !messages.contains(&error.message) {
+                messages.push(error.message.clone());
+            }
+        }
+        messages
     }
 }

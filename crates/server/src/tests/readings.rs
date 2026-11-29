@@ -1,7 +1,8 @@
 //! What a host's pages and the API say of it beyond its numbers, read by its
 //! metrics' names from what it said as entries.
 
-use maxnines_protocol::entries::{EntryValue, Reading};
+use maxnines_protocol::descriptions::names_of;
+use maxnines_protocol::entries::{Entry, EntryValue, Reading};
 
 use super::entries::{entry, lately, number, say, start_storing, text};
 use super::*;
@@ -140,5 +141,103 @@ async fn a_hosts_drives_are_read_by_their_metrics_names() {
     assert_eq!(
         server.host_api(&host, "drives").await,
         json!({ "drives": [], "problem": null })
+    );
+}
+
+/// Each metric of an item's, read at one time: its series is the item alone.
+fn of_item(item: &str, time: Timestamp, read: Vec<(&str, Reading)>) -> Vec<Entry> {
+    let entries = read.into_iter();
+    entries
+        .map(|(metric, reading)| entry(metric, &[item], time, reading))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_hosts_arrays_and_pools_are_read_by_their_metrics_names() {
+    let (server, _reader) = start_storing().await;
+    let host = identity();
+    let mut client = server.connect_approved(&host, "web-1").await;
+
+    let time = lately(5);
+    let timed_out = "zpool status ran out of time";
+    let no_mdadm = "mdadm isn't installed";
+    let mut said = of_item(
+        "/dev/md0",
+        time,
+        vec![
+            ("raid.kind", text("md")),
+            ("raid.level", text("raid1")),
+            ("raid.state", text("recovering")),
+            ("raid.degraded", flag(true)),
+            ("raid.failed", flag(false)),
+            ("raid.rebuilding", flag(true)),
+            ("raid.rebuild_progress", number("3.5")),
+            ("raid.scrub_progress", Reading::Nothing),
+            ("raid.speed", number("2359296")),
+            ("raid.devices", number("2")),
+            ("raid.working_devices", number("1")),
+            ("raid.not_working", text("1 rebuilding")),
+            ("raid.note", Reading::Nothing),
+        ],
+    );
+    // A pool `zpool list` named that `zpool status` said no more of: what's known
+    // of it is there, and the rest says why it isn't.
+    said.extend(of_item(
+        "tank",
+        time,
+        vec![
+            ("raid.kind", text("zfs")),
+            ("raid.state", text("ONLINE")),
+            ("raid.degraded", flag(false)),
+            ("raid.failed", flag(false)),
+            ("raid.rebuilding", flag(false)),
+            ("raid.devices", error(timed_out)),
+            ("raid.working_devices", error(timed_out)),
+            ("zfs.size", number("1006632960")),
+            ("zfs.used", number("86")),
+            ("zfs.checksum_errors", error(timed_out)),
+            ("zfs.scrub_age", error(timed_out)),
+        ],
+    ));
+    // What couldn't be asked at all is said of a series named for what was asked,
+    // which is no array.
+    said.push(entry("raid.state", &["/sbin/mdadm"], time, error(no_mdadm)));
+    say(&mut client, said).await;
+    server.wait_for_error_count(&host, 5).await;
+
+    let raid = server.host_api(&host, "raid").await;
+    assert_eq!(
+        raid["arrays"][0],
+        json!({
+            "name": "/dev/md0", "kind": "md", "level": "raid1", "state": "recovering",
+            "degraded": true, "failed": false, "rebuilding": true, "rebuild_percent": 3.5,
+            "scrub_percent": null, "speed_bytes_per_sec": 2359296.0, "devices": 2,
+            "working_devices": 1, "not_working": "1 rebuilding", "note": null,
+            "size_bytes": null, "used_percent": null, "fragmentation_percent": null,
+            "read_errors": null, "write_errors": null, "checksum_errors": null,
+            "data_errors": null, "scrub_age_secs": null, "scrub_repaired_bytes": null,
+            "scrub_errors": null,
+        })
+    );
+    let tank = &raid["arrays"][1];
+    assert_eq!(tank["name"], "tank");
+    assert_eq!(tank["kind"], "zfs");
+    assert_eq!(tank["degraded"], false);
+    assert_eq!(tank["size_bytes"], 1006632960_u64);
+    assert_eq!(tank["used_percent"], 86.0);
+    assert_eq!(tank["devices"], Value::Null);
+    assert_eq!(tank["checksum_errors"], Value::Null);
+    assert_eq!(raid["arrays"].as_array().unwrap().len(), 2);
+    // Each thing that's going wrong is said once, whatever it's the error of.
+    assert_eq!(raid["problems"], json!([timed_out, no_mdadm]));
+
+    // A host with no arrays has nothing for each metric, and both lists empty.
+    let metrics = names_of(&maxnines_collectors::descriptions::RAID);
+    let none = metrics.map(|metric| entry(metric, &[], lately(2), Reading::Nothing));
+    say(&mut client, none.to_vec()).await;
+    server.wait_for_error_count(&host, 0).await;
+    assert_eq!(
+        server.host_api(&host, "raid").await,
+        json!({ "arrays": [], "problems": [] })
     );
 }
