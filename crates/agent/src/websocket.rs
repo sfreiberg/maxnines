@@ -5,10 +5,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use chrono::{DateTime, TimeDelta, Utc};
 use futures_util::{FutureExt, Sink, SinkExt, StreamExt};
 use maxnines_protocol::auth::Identity;
+use maxnines_protocol::entries::{self, Entry};
+use maxnines_protocol::templates::work::Discovered;
 use maxnines_protocol::{
-    AgentConfig, AgentMessage, Backoff, PROTOCOL_VERSION, RegistrationStatus, Sample, ServerMessage,
+    AgentConfig, AgentMessage, Backoff, EitherSample, PROTOCOL_VERSION, RegistrationStatus,
+    ServerMessage,
 };
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
@@ -86,6 +90,10 @@ struct SentConfig {
 pub struct ServerLink {
     spool: Arc<Spool>,
     outbox: Arc<Outbox>,
+    found: Arc<Found>,
+    /// When the newest message that needs a time was sent, so the next has a later
+    /// one, as the server says it has a sample by its time.
+    last_time: Mutex<Option<DateTime<Utc>>>,
     /// Only the newest config matters, so one that arrives replaces any still
     /// waiting, and receiving one never waits on applying the one before.
     configs: watch::Receiver<Option<ConfigUpdate>>,
@@ -109,6 +117,77 @@ impl FactsAsked {
             &self.actions,
             self.built_in_actions,
         )
+    }
+}
+
+/// What templates' discovery found that hasn't gone yet: the newest for each
+/// template and database, as that's all the server keeps, with when the newest
+/// was found. The server doesn't say it has it, and discovery says it again when
+/// it next runs, so it's only kept until it has gone, however long the
+/// connection is down.
+#[derive(Default)]
+struct Found {
+    waiting: Mutex<FoundWaiting>,
+    arrived: Notify,
+}
+
+#[derive(Default)]
+struct FoundWaiting {
+    found: Vec<Discovered>,
+    time: Option<DateTime<Utc>>,
+    /// How many times anything was added, so what went is only let go if nothing
+    /// newer came while it was going.
+    added: u64,
+}
+
+impl Found {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, FoundWaiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn push(&self, found: Vec<Discovered>, time: DateTime<Utc>) {
+        let mut waiting = self.waiting();
+        for one in found {
+            let same = |kept: &Discovered| {
+                (&kept.template, &kept.database) == (&one.template, &one.database)
+            };
+            waiting.found.retain(|kept| !same(kept));
+            waiting.found.push(one);
+        }
+        waiting.time = Some(time);
+        waiting.added += 1;
+        drop(waiting);
+        self.arrived.notify_one();
+    }
+
+    /// Waits for anything to send, which stays until [`Found::sent`]: the message,
+    /// and what it holds for that to let go.
+    async fn next(&self) -> (Utf8Bytes, u64) {
+        loop {
+            {
+                let mut waiting = self.waiting();
+                if let Some(time) = waiting.time {
+                    let found = waiting.found.clone();
+                    match serde_json::to_string(&AgentMessage::Discovered { time, found }) {
+                        Ok(text) => return (text.into(), waiting.added),
+                        Err(error) => {
+                            error!(%error, "what discovery found couldn't be sent");
+                            *waiting = FoundWaiting::default();
+                        }
+                    }
+                }
+            }
+            self.arrived.notified().await;
+        }
+    }
+
+    /// What [`Found::next`] gave has gone, which lets it go unless more came since.
+    fn sent(&self, added: u64) {
+        let mut waiting = self.waiting();
+        if waiting.added == added {
+            waiting.found.clear();
+            waiting.time = None;
+        }
     }
 }
 
@@ -158,6 +237,7 @@ struct Connection {
     /// never holds up samples or the server's pings.
     runner: Arc<Runner>,
     outbox: Arc<Outbox>,
+    found: Arc<Found>,
     facts_every: watch::Receiver<Duration>,
     configs: watch::Sender<Option<ConfigUpdate>>,
 }
@@ -212,6 +292,7 @@ impl ServerLink {
         let (config_sender, configs) = watch::channel(None);
         let spool = Arc::new(Spool::open(&config.sample_queue_folder()));
         let outbox = Arc::new(Outbox::default());
+        let found = Arc::new(Found::default());
         let connection = Connection {
             url,
             hostname: hostname.to_string(),
@@ -231,6 +312,7 @@ impl ServerLink {
                 &config.state_dir,
             ),
             outbox: outbox.clone(),
+            found: found.clone(),
             facts_every: facts_every_receiver,
             configs: config_sender,
         };
@@ -238,17 +320,48 @@ impl ServerLink {
         let link = Self {
             spool,
             outbox,
+            found,
+            last_time: Mutex::new(None),
             configs,
             facts_every,
         };
         Ok((link, connection))
     }
 
-    pub fn send_sample(&self, sample: Sample) -> Result<()> {
-        let taken_at = sample.time;
-        let text = serde_json::to_string(&AgentMessage::collected(sample))?;
-        self.spool.push(text, taken_at);
+    /// Sends what collectors read, as a sample with a time of its own, kept until
+    /// the server says it has it.
+    pub fn send_sample(&self, entries: Vec<Entry>) -> Result<()> {
+        let sample = entries::Sample {
+            time: self.message_time(),
+            entries,
+            refused: Vec::new(),
+        };
+        let time = sample.time;
+        let text = serde_json::to_string(&AgentMessage::Sample(EitherSample::Entries(sample)))?;
+        self.spool.push(text, time);
         Ok(())
+    }
+
+    /// Sends what templates' discovery found, in a message of its own, as the
+    /// server keeps it with the host rather than as a reading.
+    pub fn send_found(&self, found: Vec<Discovered>) {
+        self.found.push(found, self.message_time());
+    }
+
+    /// Now, or just after the newest message's time if that's not earlier, so no
+    /// two have the same time, however close together they go.
+    fn message_time(&self) -> DateTime<Utc> {
+        let mut last = self
+            .last_time
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let now = maxnines_protocol::time::now();
+        let time = match *last {
+            Some(last) if now <= last => last + TimeDelta::milliseconds(1),
+            _ => now,
+        };
+        *last = Some(time);
+        time
     }
 
     /// Goes once the connection is up, however long that takes.
@@ -486,6 +599,10 @@ async fn session(connection: &Connection) -> Result<()> {
                 send(&mut socket, text).await?;
                 connection.outbox.sent();
             }
+            (text, added) = connection.found.next(), if facts_sent => {
+                send(&mut socket, text).await?;
+                connection.found.sent(added);
+            }
             () = connection.spool.wait(), if facts_sent => {
                 send_next(&mut socket, &connection.spool).await?;
             }
@@ -697,10 +814,27 @@ mod tests {
         chrono::DateTime::from_timestamp_millis(1_789_000_000_007).unwrap()
     }
 
-    fn sample() -> Sample {
-        Sample {
+    /// What collectors read, to send.
+    fn read() -> Vec<Entry> {
+        let entry = json!({ "metric": "cpu.usage", "time": taken_at(), "value": 12.5 });
+        vec![serde_json::from_value(entry).unwrap()]
+    }
+
+    /// A sample of what was [`read`], sent at [`taken_at`], as a message.
+    fn sample() -> AgentMessage {
+        AgentMessage::Sample(EitherSample::Entries(entries::Sample {
             time: taken_at(),
-            metrics: BTreeMap::new(),
+            entries: read(),
+            refused: Vec::new(),
+        }))
+    }
+
+    /// The sample in a message, which the server reads as entries, as it does any
+    /// sample the agent sends.
+    fn sent(message: AgentMessage) -> entries::Sample {
+        match message {
+            AgentMessage::Sample(EitherSample::Entries(sample)) => sample,
+            other => panic!("{other:?}"),
         }
     }
 
@@ -787,7 +921,7 @@ mod tests {
         let agent = identity();
         let host_id = agent.id();
         let link = start(&config(&url), "web-1", agent);
-        link.send_sample(sample()).unwrap();
+        link.send_sample(read()).unwrap();
 
         // Let the first connection attempt run and fail.
         sleep(Duration::from_millis(100)).await;
@@ -802,10 +936,7 @@ mod tests {
             next_message(&mut socket).await,
             AgentMessage::Facts { .. }
         ));
-        assert_eq!(
-            next_message(&mut socket).await,
-            AgentMessage::collected(sample())
-        );
+        assert_eq!(sent(next_message(&mut socket).await).entries, read());
     }
 
     #[tokio::test]
@@ -1130,7 +1261,7 @@ mod tests {
         let url = format!("ws://{address}/ws");
 
         let link = start(&config(&url), "web-1", identity());
-        link.send_sample(sample()).unwrap();
+        link.send_sample(read()).unwrap();
 
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = accept_async(stream).await.unwrap();
@@ -1165,7 +1296,7 @@ mod tests {
         drop(socket);
         until(|| !link.spool.is_online()).await;
 
-        link.send_sample(sample()).unwrap();
+        link.send_sample(read()).unwrap();
         link.spool.flush().await;
         assert!(link.spool.saved_bytes() > 0, "offline samples go to disk");
 
@@ -1173,23 +1304,62 @@ mod tests {
         let mut socket = accept_async(stream).await.unwrap();
         accept_agent(&mut socket, &url).await;
         next_message(&mut socket).await;
-        assert_eq!(
-            next_message(&mut socket).await,
-            AgentMessage::collected(sample())
-        );
+        assert_eq!(sent(next_message(&mut socket).await).entries, read());
+    }
+
+    /// The server says it has a sample by its time, so no two have the same,
+    /// however close together they go.
+    #[tokio::test]
+    async fn each_sample_has_a_time_of_its_own() {
+        let (link, mut socket) = connected().await;
+
+        link.send_sample(read()).unwrap();
+        link.send_sample(read()).unwrap();
+
+        let first = sent(next_message(&mut socket).await);
+        let second = sent(next_message(&mut socket).await);
+        assert_eq!((&first.entries, &second.entries), (&read(), &read()));
+        assert!(first.time < second.time, "{first:?} {second:?}");
+    }
+
+    fn found_in(database: &str, version: u64) -> Discovered {
+        Discovered {
+            template: "pg".to_string(),
+            database: Some(database.to_string()),
+            values: json!({ "version": version }).as_object().unwrap().clone(),
+        }
+    }
+
+    /// What discovery found goes in a message of its own, and while it waits, only
+    /// the newest for each template and database is kept, as that's all the server
+    /// keeps.
+    #[tokio::test]
+    async fn what_discovery_found_goes_on_its_own_newest_only() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        let link = start(&config(&url), "web-1", identity());
+
+        link.send_found(vec![found_in("main", 16)]);
+        link.send_found(vec![found_in("other", 16), found_in("main", 17)]);
+
+        let mut socket = reconnected(&listener, &url).await;
+        let AgentMessage::Discovered { found, .. } = next_message(&mut socket).await else {
+            panic!("expected what discovery found");
+        };
+        assert_eq!(found, [found_in("other", 16), found_in("main", 17)]);
+        // Once.
+        let nothing = timeout(Duration::from_millis(300), next_message(&mut socket)).await;
+        assert!(nothing.is_err(), "{nothing:?}");
     }
 
     #[tokio::test]
     async fn a_connected_agent_sends_samples_without_saving_them() {
         let (link, mut socket) = connected().await;
 
-        link.send_sample(sample()).unwrap();
+        link.send_sample(read()).unwrap();
 
         assert_eq!(link.spool.saved_bytes(), 0);
-        assert_eq!(
-            next_message(&mut socket).await,
-            AgentMessage::collected(sample())
-        );
+        assert_eq!(sent(next_message(&mut socket).await).entries, read());
     }
 
     #[tokio::test]
@@ -1228,18 +1398,13 @@ mod tests {
         let link = start(&config(&url), "web-1", identity());
         let mut socket = reconnected(&listener, &url).await;
 
-        link.send_sample(sample()).unwrap();
-        assert_eq!(
-            next_message(&mut socket).await,
-            AgentMessage::collected(sample())
-        );
+        link.send_sample(read()).unwrap();
+        let first = next_message(&mut socket).await;
+        assert_eq!(sent(first.clone()).entries, read());
         drop(socket);
 
         let mut socket = reconnected(&listener, &url).await;
-        assert_eq!(
-            next_message(&mut socket).await,
-            AgentMessage::collected(sample())
-        );
+        assert_eq!(next_message(&mut socket).await, first);
     }
 
     #[tokio::test]
@@ -1250,9 +1415,9 @@ mod tests {
         let link = start(&config(&url), "web-1", identity());
         let mut socket = reconnected(&listener, &url).await;
 
-        link.send_sample(sample()).unwrap();
-        next_message(&mut socket).await;
-        let ack = ServerMessage::Ack { time: taken_at() };
+        link.send_sample(read()).unwrap();
+        let time = sent(next_message(&mut socket).await).time;
+        let ack = ServerMessage::Ack { time };
         send_to_agent(&mut socket, &ack).await;
         until(|| link.spool.unconfirmed() == 0).await;
         drop(socket);
@@ -1268,7 +1433,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let url = format!("ws://{address}/ws");
         let settings = config(&url);
-        let saved = serde_json::to_string(&AgentMessage::collected(sample())).unwrap();
+        let saved = serde_json::to_string(&sample()).unwrap();
         Spool::open(&settings.sample_queue_folder()).push(saved, taken_at());
 
         let _link = start(&settings, "web-1", identity());
@@ -1277,10 +1442,7 @@ mod tests {
         let mut socket = accept_async(stream).await.unwrap();
         accept_agent(&mut socket, &url).await;
         next_message(&mut socket).await;
-        assert_eq!(
-            next_message(&mut socket).await,
-            AgentMessage::collected(sample())
-        );
+        assert_eq!(next_message(&mut socket).await, sample());
     }
 
     #[tokio::test]

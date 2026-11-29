@@ -42,8 +42,8 @@ maxnines-server hosts approve <host-id>
 
 It starts reporting within a few seconds, and from then on it reconnects by itself.
 It stops with Ctrl+C or when the terminal closes, so use `nohup` or `tmux` to keep it
-running after you log out. Samples are kept in `state` while the server can't be
-reached, and sent when it's back.
+running after you log out. What it reads is kept in `state` while the server can't
+be reached, and sent when it's back.
 
 - **One key per host.** Copy the program and `agent.hcl` to another host, but
   never `state`. The key inside it is the host's identity, so a copy looks like the
@@ -80,7 +80,7 @@ whose settings are the same carries on with what it holds, such as connections a
 running totals, and each database a template reads keeps its connection, what
 discovery found, and the totals of each query that's the same. A changed interval
 starts again only the collectors that run on it, such as checks, services, files and
-metrics pages, and samples keep to their schedule while collectors come and go.
+metrics pages, and reading keeps to its schedule while collectors come and go.
 
 ### Built-in rules
 
@@ -90,7 +90,7 @@ priority 0, so a rule of your own at a higher priority applies over it:
 
 | Rule | Applies to, unless you choose others for its template | Sets |
 |---|---|---|
-| **Host** | Every host | A sample every 15 seconds, facts every hour, and the host, CPU, memory, disk, network and system collectors |
+| **Host** | Every host | Reading every 15 seconds, facts every hour, and the host, CPU, memory, disk, network and system collectors |
 | **macOS** | Macs | The [GPU](collectors-operating-system.md#gpus) collector |
 
 An upgrade can change them, add more or remove one, and the audit log and the Config
@@ -113,6 +113,18 @@ What an agent reads, and every metric it reports, is under [Collectors](collecto
 the [operating system](collectors-operating-system.md), [containers](collectors-containers.md),
 [Windows performance counters](collectors-windows-counters.md) and web servers such as
 [Apache](collectors-apache.md), [nginx](collectors-nginx.md) and [PHP-FPM](collectors-php-fpm.md).
+
+Every 5 seconds, an agent sends the server what it has read since it last sent, and
+nothing when it has read nothing. Collectors such as CPU, memory and disk read each
+time the interval the host's config rules set comes round. Those that run things on their
+own schedules, such as checks, services, metrics pages and templates' queries, hand
+over whatever they've finished. Each reading says when it was read, and each is sent
+once. A metric that couldn't be read is sent with why, in place of a value.
+
+The server says when it has kept what was sent. Whatever it hasn't said it has after
+a minute is sent again, and whatever's waiting when the connection goes is sent once
+it's back. What templates' discovery finds goes on its own, and only the newest of it
+is kept while the server can't be reached, as that's all the server needs.
 
 ## Actions
 

@@ -37,7 +37,6 @@ mod templates;
 mod updates;
 mod websocket;
 
-use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 #[cfg(windows)]
 use std::path::Path;
@@ -46,18 +45,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
+use maxnines_collectors::entries::failed;
+use maxnines_protocol::AgentConfig;
 use maxnines_protocol::auth::Identity;
+use maxnines_protocol::entries::Entry;
 use maxnines_protocol::logging;
 #[cfg(windows)]
 use maxnines_protocol::service::{self, Service, ServiceCommand};
-use maxnines_protocol::{AgentConfig, Sample};
-use serde_json::Value;
+use maxnines_protocol::templates::work::Discovered;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, timeout};
 use tracing::{error, info, warn};
 
-use background::jitter;
+use background::{FAILED_UNEXPECTEDLY, jitter};
 use collector::{Collector, Local, Made};
 use config::Config;
 use maxnines_protocol::stopping::StopSignal;
@@ -445,22 +447,61 @@ async fn assemble_apart(
     }
 }
 
+/// How often the agent sends what's been read since it last sent, if anything
+/// has been: what collectors that read when asked read when the interval was due,
+/// and what those that read on their own have finished.
+const SEND_EVERY: Duration = Duration::from_secs(5);
+
+/// What collectors read, until it's sent.
+#[derive(Debug, Default)]
+struct Read {
+    entries: Vec<Entry>,
+    /// What templates' discovery found, which goes in a message of its own.
+    found: Vec<Discovered>,
+}
+
+impl Read {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.found.is_empty()
+    }
+
+    fn append(&mut self, mut more: Read) {
+        self.entries.append(&mut more.entries);
+        self.found.append(&mut more.found);
+    }
+}
+
+/// Which collectors a round asks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Round {
+    /// The interval is due, so those that read when asked read now.
+    Due,
+    /// It's time to send, so those that read on their own hand over what they've
+    /// finished since they were last asked.
+    Send,
+}
+
 /// Where the collectors are.
 enum Collecting {
     Ready(Collectors),
-    /// Collecting a sample on a thread of their own, as reading the system can
-    /// block, on a hung network drive say, and the agent's one thread also keeps the
+    /// In a round on a thread of their own, as reading the system can block, on a
+    /// hung network drive say, and the agent's one thread also keeps the
     /// connection to the server alive. Since when.
     Away(JoinHandle<Collected>, Instant),
 }
 
-/// What a sample's collection gives back: the collectors, the sample, and which
-/// collectors panicked, by where they are among them.
-type Collected = (Collectors, Sample, Vec<usize>);
+/// What a round gives back: the collectors, what they read, and which of them
+/// panicked, by where they are among them.
+struct Collected {
+    collectors: Collectors,
+    round: Round,
+    read: Read,
+    panicked: Vec<usize>,
+}
 
-/// How long a new config waits, in all, for the collectors to finish a sample, to
+/// How long a new config waits, in all, for the collectors to finish a round, to
 /// keep what's the same, before building them all again. Counted from when the
-/// sample began, so collectors that are stuck hold up only the first config.
+/// round began, so collectors that are stuck hold up only the first config.
 const TAKE_BACK_LIMIT: Duration = Duration::from_secs(5);
 
 /// The monitoring the agent is currently doing.
@@ -473,12 +514,17 @@ struct Monitoring {
     /// as a panic may have left them broken.
     broken: Vec<Made>,
     period: Duration,
-    /// When the first sample was due. Samples fall due every period from it.
+    /// When the first round that reads was due. Rounds fall due every period from
+    /// it.
     origin: Instant,
     ticker: Interval,
+    /// When what's been read is sent.
+    sending: Interval,
+    /// What's been read and not sent yet.
+    unsent: Read,
 }
 
-/// When the next sample is due on a schedule that began at `origin`.
+/// When the next round is due on a schedule that began at `origin`.
 fn next_due(origin: Instant, period: Duration, now: Instant) -> Instant {
     if now <= origin {
         return origin;
@@ -490,14 +536,16 @@ fn next_due(origin: Instant, period: Duration, now: Instant) -> Instant {
 
 impl Monitoring {
     fn new(version: String, collectors: Collectors, made: Vec<Made>, period: Duration) -> Self {
-        // CPU usage is measured between refreshes, so the first sample waits. The
+        // CPU usage is measured between refreshes, so the first reading waits. The
         // random part is because a config can reach every agent at the same moment,
-        // and they would then all collect together from then on.
+        // and they would then all read, and send, together from then on.
         let first = Instant::now() + collector::WARMUP + jitter(period);
         let mut ticker = interval_at(first, period);
-        // A sample that took longer than the interval is followed at once by the
+        // A round that took longer than the interval is followed at once by the
         // next, and the ones after keep to the schedule.
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut sending = interval_at(Instant::now() + jitter(SEND_EVERY), SEND_EVERY);
+        sending.set_missed_tick_behavior(MissedTickBehavior::Skip);
         Self {
             version,
             collecting: Collecting::Ready(collectors),
@@ -506,13 +554,15 @@ impl Monitoring {
             period,
             origin: first,
             ticker,
+            sending,
+            unsent: Read::default(),
         }
     }
 
     /// Keeps the schedule for collectors new to it, which need [`collector::WARMUP`]
-    /// before their first sample: the next sample is when it was due, or that long
+    /// before their first reading: the next round is when it was due, or that long
     /// from now if it was due sooner. Starting the schedule afresh would wait up to
-    /// a whole period longer, leaving a gap in every collector's samples.
+    /// a whole period longer, leaving a gap in every collector's readings.
     fn keep_schedule_for_new(&mut self) {
         let now = Instant::now();
         let due = next_due(self.origin, self.period, now).max(now + collector::WARMUP);
@@ -538,7 +588,7 @@ impl Monitoring {
             .collect()
     }
 
-    /// Notes which collectors panicked in a sample.
+    /// Notes which collectors panicked in a round.
     fn note_panicked(&mut self, panicked: &[usize]) {
         for at in panicked {
             if let Some(made) = self.made.get(*at)
@@ -550,18 +600,18 @@ impl Monitoring {
     }
 
     /// The collectors, with what each was made from, once they're back from any
-    /// sample they're taking, and that sample. None if they don't come back soon,
-    /// and then they carry on with it.
-    async fn take_back(&mut self) -> Option<(Running, Option<Sample>)> {
-        let mut finished = None;
+    /// round they're in, and what that round read. None if they don't come back
+    /// soon, and then they carry on with it.
+    async fn take_back(&mut self) -> Option<(Running, Read)> {
+        let mut finished = Read::default();
         if let Collecting::Away(task, since) = &mut self.collecting {
             let left = TAKE_BACK_LIMIT.saturating_sub(since.elapsed());
             match timeout(left, &mut *task).await {
                 Err(_) => return None,
-                Ok(Ok((collectors, sample, panicked))) => {
-                    finished = Some(sample);
-                    self.note_panicked(&panicked);
-                    self.collecting = Collecting::Ready(collectors);
+                Ok(Ok(collected)) => {
+                    finished = collected.read;
+                    self.note_panicked(&collected.panicked);
+                    self.collecting = Collecting::Ready(collected.collectors);
                 }
                 // Its collectors went with it, so there's nothing to carry on with,
                 // and the finished task is never waited on again.
@@ -605,7 +655,7 @@ fn run(path: PathBuf) -> Result<()> {
         .enable_all()
         .build()?;
     let result = runtime.block_on(run_agent(path, Arc::new(config), trust));
-    // A sample stuck on a hung drive mustn't keep the agent from stopping.
+    // A round stuck on a hung drive mustn't keep the agent from stopping.
     runtime.shutdown_background();
     result
 }
@@ -636,7 +686,7 @@ async fn run_agent(path: PathBuf, config: Arc<Config>, trust: ServerTrust) -> Re
     let mut stop = StopSignal::listen().context("listening for being asked to stop")?;
     loop {
         tokio::select! {
-            Some(sample) = next_sample(&mut monitoring) => link.send_sample(sample)?,
+            Some(read) = next_send(&mut monitoring) => send(&link, read)?,
             Some(update) = link.next_config() => {
                 apply(update, &config, &mut monitoring, &link).await?;
             }
@@ -650,40 +700,70 @@ async fn run_agent(path: PathBuf, config: Arc<Config>, trust: ServerTrust) -> Re
     }
 }
 
-/// Collects a sample when one is due, apart from the connection. Waits forever
-/// until there's a config, because only the server says what to do. It can be
-/// stopped at any await and carry on where it was.
-async fn next_sample(monitoring: &mut Option<Monitoring>) -> Option<Sample> {
+/// Sends what was read: its entries as a sample, and what discovery found in a
+/// message of its own.
+fn send(link: &ServerLink, read: Read) -> Result<()> {
+    if !read.entries.is_empty() {
+        link.send_sample(read.entries)?;
+    }
+    if !read.found.is_empty() {
+        link.send_found(read.found);
+    }
+    Ok(())
+}
+
+/// Reads, apart from the connection, until there's something to send: on each
+/// round that's due, what the collectors that read when asked read, and every
+/// [`SEND_EVERY`], what those that read on their own have finished, with all
+/// that's been read since anything was last sent. Nothing is sent when nothing
+/// was read. Waits forever until there's a config, because only the server says
+/// what to do. It can be stopped at any await and carry on where it was.
+async fn next_send(monitoring: &mut Option<Monitoring>) -> Option<Read> {
     let Some(active) = monitoring else {
         return std::future::pending().await;
     };
     loop {
         match &mut active.collecting {
             Collecting::Ready(_) => {
-                active.ticker.tick().await;
+                // Sending first: it's only every few seconds, and rounds that
+                // take longer than the interval leave the next always due, which
+                // would otherwise keep what's read from ever going.
+                let round = tokio::select! {
+                    biased;
+                    _ = active.sending.tick() => Round::Send,
+                    _ = active.ticker.tick() => Round::Due,
+                };
                 let ready =
                     std::mem::replace(&mut active.collecting, Collecting::Ready(Vec::new()));
                 let Collecting::Ready(mut collectors) = ready else {
                     continue;
                 };
                 let task = tokio::task::spawn_blocking(move || {
-                    let (sample, panicked) = collect(&mut collectors);
-                    (collectors, sample, panicked)
+                    let (read, panicked) = read_round(&mut collectors, round);
+                    Collected {
+                        collectors,
+                        round,
+                        read,
+                        panicked,
+                    }
                 });
                 active.collecting = Collecting::Away(task, Instant::now());
             }
             Collecting::Away(task, _) => {
                 let collected = task.await;
                 match collected {
-                    Ok((collectors, sample, panicked)) => {
-                        active.note_panicked(&panicked);
-                        active.collecting = Collecting::Ready(collectors);
-                        return Some(sample);
+                    Ok(collected) => {
+                        active.note_panicked(&collected.panicked);
+                        active.collecting = Collecting::Ready(collected.collectors);
+                        active.unsent.append(collected.read);
+                        if collected.round == Round::Send && !active.unsent.is_empty() {
+                            return Some(std::mem::take(&mut active.unsent));
+                        }
                     }
                     Err(error) => {
-                        // Collecting catches what a collector does wrong, so this
-                        // leaves nothing to collect with until the next config.
-                        error!(%error, "collecting stopped, waiting for a new config");
+                        // A round catches what a collector does wrong, so this
+                        // leaves nothing to read with until the next config.
+                        error!(%error, "reading stopped, waiting for a new config");
                         *monitoring = None;
                         return None;
                     }
@@ -741,14 +821,18 @@ async fn apply(
         .collect();
     let skipped_collectors = built.skipped_collectors.clone();
     let running = match monitoring.as_mut() {
-        Some(active) => active.take_back().await.map(|(running, finished)| {
-            if let Some(sample) = finished
-                && let Err(error) = link.send_sample(sample)
-            {
-                warn!(error = format!("{error:#}"), "keeping a sample failed");
+        Some(active) => {
+            let mut read = std::mem::take(&mut active.unsent);
+            let running = active.take_back().await.map(|(running, finished)| {
+                read.append(finished);
+                running
+            });
+            // What's been read goes now, whatever becomes of what read it.
+            if let Err(error) = send(link, read) {
+                warn!(error = format!("{error:#}"), "keeping what was read failed");
             }
             running
-        }),
+        }
         None => Some(Vec::new()),
     };
     let mut assembled = None;
@@ -767,7 +851,7 @@ async fn apply(
     }
     let started = match assembled {
         Some((collectors, made)) => {
-            // With the same interval, the samples keep to their schedule, giving
+            // With the same interval, the rounds keep to their schedule, giving
             // anything new time to warm up first.
             let same_schedule = monitoring
                 .as_ref()
@@ -819,41 +903,98 @@ async fn apply(
     link.report_config(&update.version, None, skipped_collectors)
 }
 
-/// Collects a sample. A collector that fails or panics is logged and skipped so
-/// the others still report, and it gets another chance on the next tick; which
-/// ones panicked comes back too, by where they are. Rust's panic hook has already
-/// written the panic message and location to stderr.
-fn collect(collectors: &mut [Box<dyn Collector + Send>]) -> (Sample, Vec<usize>) {
-    let mut metrics = BTreeMap::new();
+/// Reads what a round asks for, all as of now. A collector that fails or panics
+/// has why on every metric it reads, so the others still report, and it gets
+/// another chance next time; which ones panicked comes back too, by where they
+/// are. Rust's panic hook has already written the panic message and location to
+/// stderr.
+fn read_round(collectors: &mut [Box<dyn Collector + Send>], round: Round) -> (Read, Vec<usize>) {
+    let time = maxnines_protocol::time::now();
+    let mut read = Read::default();
     let mut panicked = Vec::new();
     for (at, collector) in collectors.iter_mut().enumerate() {
-        match catch_unwind(AssertUnwindSafe(|| collector.collect())) {
-            // Nothing yet, which isn't the same as finding nothing.
-            Ok(Ok(Value::Null)) => {}
-            Ok(Ok(Value::Object(entries))) if collector.spreads() => metrics.extend(entries),
-            Ok(Ok(value)) => {
-                metrics.insert(collector.name().to_string(), value);
+        let asked = match round {
+            Round::Due => !collector.reads_on_its_own(),
+            Round::Send => collector.reads_on_its_own(),
+        };
+        if !asked {
+            continue;
+        }
+        let reading = catch_unwind(AssertUnwindSafe(|| {
+            let entries = collector.read(time)?;
+            anyhow::Ok((entries, collector.found()))
+        }));
+        match reading {
+            Ok(Ok((entries, found))) => {
+                read.entries.extend(entries);
+                read.found.extend(found);
             }
-            Ok(Err(error)) => warn!(collector = collector.name(), %error, "collection failed"),
+            Ok(Err(error)) => {
+                let error = format!("{error:#}");
+                warn!(collector = collector.name(), error, "reading failed");
+                read.entries
+                    .extend(failed_reading(collector.as_ref(), time, &error));
+            }
             Err(_) => {
                 error!(collector = collector.name(), "collector panicked");
                 panicked.push(at);
+                let why = FAILED_UNEXPECTEDLY;
+                read.entries
+                    .extend(failed_reading(collector.as_ref(), time, why));
             }
         }
     }
+    (read, panicked)
+}
 
-    let sample = Sample {
-        time: maxnines_protocol::time::now(),
-        metrics,
-    };
-    (sample, panicked)
+/// Why a collector has nothing, as the error of every metric it reads. Asked of
+/// one that may have just panicked, so asking can panic too, and then it says
+/// nothing.
+fn failed_reading(collector: &dyn Collector, time: DateTime<Utc>, why: &str) -> Vec<Entry> {
+    let said = || failed(collector.descriptions(), &collector.metrics(), time, why);
+    catch_unwind(AssertUnwindSafe(said)).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
+    use maxnines_protocol::entries::{EntryValue, Reading};
+    use serde_json::{Value, json};
+    use tokio::time::{timeout, timeout_at};
+
     use super::*;
-    use serde_json::json;
-    use tokio::time::timeout;
+
+    /// What a fake collector read of one of its metrics, at `time`.
+    fn entry(metric: &str, value: u64, time: DateTime<Utc>) -> Entry {
+        Entry {
+            metric: metric.to_string(),
+            series: Vec::new(),
+            time,
+            reading: Reading::Value(EntryValue::Number(value.into())),
+        }
+    }
+
+    /// Each entry's metric and what it says.
+    fn said(entries: &[Entry]) -> Vec<(&str, &Reading)> {
+        entries
+            .iter()
+            .map(|entry| (entry.metric.as_str(), &entry.reading))
+            .collect()
+    }
+
+    fn number(value: u64) -> Reading {
+        Reading::Value(EntryValue::Number(value.into()))
+    }
+
+    fn error(why: &str) -> Reading {
+        Reading::Error(why.to_string())
+    }
+
+    /// The agent only reads, which is all these do.
+    fn never_collected() -> Result<Value> {
+        unreachable!("the agent only reads")
+    }
 
     struct Working;
 
@@ -863,7 +1004,11 @@ mod tests {
         }
 
         fn collect(&mut self) -> Result<Value> {
-            Ok(json!(1))
+            never_collected()
+        }
+
+        fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+            Ok(vec![entry("working.value", 1, time)])
         }
     }
 
@@ -875,7 +1020,11 @@ mod tests {
         }
 
         fn collect(&mut self) -> Result<Value> {
-            Ok(Value::Null)
+            never_collected()
+        }
+
+        fn read(&mut self, _: DateTime<Utc>) -> Result<Vec<Entry>> {
+            Ok(Vec::new())
         }
     }
 
@@ -887,7 +1036,103 @@ mod tests {
         }
 
         fn collect(&mut self) -> Result<Value> {
+            never_collected()
+        }
+
+        fn metrics(&self) -> Vec<String> {
+            vec!["panicking.one".to_string(), "panicking.two".to_string()]
+        }
+
+        fn read(&mut self, _: DateTime<Utc>) -> Result<Vec<Entry>> {
             panic!("deliberate test panic");
+        }
+    }
+
+    struct Failing;
+
+    impl Collector for Failing {
+        fn name(&self) -> &'static str {
+            "failing"
+        }
+
+        fn collect(&mut self) -> Result<Value> {
+            never_collected()
+        }
+
+        fn metrics(&self) -> Vec<String> {
+            vec!["failing.one".to_string(), "failing.two".to_string()]
+        }
+
+        fn read(&mut self, _: DateTime<Utc>) -> Result<Vec<Entry>> {
+            anyhow::bail!("it can't be read")
+        }
+    }
+
+    /// Counts its reads, which only one that carries on remembers, as one that
+    /// reads when asked.
+    struct Counting(u64);
+
+    impl Collector for Counting {
+        fn name(&self) -> &'static str {
+            "counting"
+        }
+
+        fn collect(&mut self) -> Result<Value> {
+            never_collected()
+        }
+
+        fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+            self.0 += 1;
+            Ok(vec![entry("counting.reads", self.0, time)])
+        }
+    }
+
+    /// How many times a [`Counting`] has read, by reading it once more.
+    fn reads(collector: &mut Box<dyn Collector + Send>) -> u64 {
+        let read = collector.read(maxnines_protocol::time::now()).unwrap();
+        match &read[0].reading {
+            Reading::Value(EntryValue::Number(count)) => count.as_u64().unwrap() - 1,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Reads on its own, handing over what it's been given to hand over, with
+    /// what discovery found.
+    #[derive(Clone, Default)]
+    struct OnItsOwn {
+        finished: Arc<Mutex<Vec<Entry>>>,
+        found: Arc<Mutex<Vec<Discovered>>>,
+    }
+
+    impl OnItsOwn {
+        fn finish(&self, metric: &str, value: u64) {
+            let time = maxnines_protocol::time::now();
+            self.finished
+                .lock()
+                .unwrap()
+                .push(entry(metric, value, time));
+        }
+    }
+
+    impl Collector for OnItsOwn {
+        fn name(&self) -> &'static str {
+            "on-its-own"
+        }
+
+        fn collect(&mut self) -> Result<Value> {
+            never_collected()
+        }
+
+        fn reads_on_its_own(&self) -> bool {
+            true
+        }
+
+        fn read(&mut self, _: DateTime<Utc>) -> Result<Vec<Entry>> {
+            Ok(std::mem::take(&mut *self.finished.lock().unwrap()))
+        }
+
+        fn found(&mut self) -> Vec<Discovered> {
+            std::mem::take(&mut *self.found.lock().unwrap())
         }
     }
 
@@ -967,28 +1212,129 @@ mod tests {
     fn panicking_collector_does_not_stop_the_others() {
         let mut collectors: Collectors = vec![Box::new(Panicking), Box::new(Working)];
 
-        // Twice, because the panicking collector must not break later ticks.
+        // Twice, because the panicking collector must not break later rounds.
         for _ in 0..2 {
-            let (sample, panicked) = collect(&mut collectors);
-            assert_eq!(sample.metrics.get("working"), Some(&json!(1)));
-            assert!(!sample.metrics.contains_key("panicking"));
+            let (read, panicked) = read_round(&mut collectors, Round::Due);
+            let why = error(FAILED_UNEXPECTEDLY);
+            assert_eq!(
+                said(&read.entries),
+                [
+                    ("panicking.one", &why),
+                    ("panicking.two", &why),
+                    ("working.value", &number(1)),
+                ]
+            );
             assert_eq!(panicked, [0]);
         }
+    }
+
+    #[test]
+    fn a_failing_collectors_metrics_carry_its_error() {
+        let mut collectors: Collectors = vec![Box::new(Failing), Box::new(Working)];
+
+        let (read, panicked) = read_round(&mut collectors, Round::Due);
+
+        let why = error("it can't be read");
+        assert_eq!(
+            said(&read.entries),
+            [
+                ("failing.one", &why),
+                ("failing.two", &why),
+                ("working.value", &number(1)),
+            ]
+        );
+        assert!(panicked.is_empty());
+        let time = read.entries[0].time;
+        assert!(read.entries.iter().all(|entry| entry.time == time));
     }
 
     #[test]
     fn a_collector_with_no_result_yet_is_left_out() {
         let mut collectors: Collectors = vec![Box::new(NothingYet), Box::new(Working)];
 
-        let (sample, panicked) = collect(&mut collectors);
+        let (read, panicked) = read_round(&mut collectors, Round::Due);
 
-        assert_eq!(sample.metrics.get("working"), Some(&json!(1)));
-        assert!(!sample.metrics.contains_key("nothing-yet"));
+        assert_eq!(said(&read.entries), [("working.value", &number(1))]);
         assert!(panicked.is_empty());
     }
 
+    /// A round that's due reads what reads when asked, and one to send asks what
+    /// reads on its own for what it's finished, with what discovery found.
+    #[test]
+    fn each_round_asks_only_the_collectors_it_is_for() {
+        let own = OnItsOwn::default();
+        own.finish("own.value", 7);
+        let found = Discovered {
+            template: "pg".to_string(),
+            database: Some("main".to_string()),
+            values: serde_json::Map::new(),
+        };
+        own.found.lock().unwrap().push(found.clone());
+        let mut collectors: Collectors = vec![Box::new(Counting(0)), Box::new(own.clone())];
+
+        let (due, _) = read_round(&mut collectors, Round::Due);
+        assert_eq!(said(&due.entries), [("counting.reads", &number(1))]);
+        assert!(due.found.is_empty());
+        assert_eq!(own.finished.lock().unwrap().len(), 1);
+
+        let (sending, _) = read_round(&mut collectors, Round::Send);
+        assert_eq!(said(&sending.entries), [("own.value", &number(7))]);
+        assert_eq!(sending.found, [found]);
+        assert_eq!(reads(&mut collectors[0]), 1);
+    }
+
+    /// On a paused clock, so a busy host can't change when anything happens.
+    #[tokio::test(start_paused = true)]
+    async fn what_was_read_goes_every_five_seconds_and_nothing_when_nothing_was() {
+        let own = OnItsOwn::default();
+        own.finish("own.value", 1);
+        let collectors: Collectors = vec![Box::new(Counting(0)), Box::new(own.clone())];
+        let mut monitoring = Monitoring::new(
+            "v1".to_string(),
+            collectors,
+            vec![Made::OwnUsage, Made::Templates],
+            Duration::from_secs(15),
+        );
+        // Read at 1s and every 15s from then, and sent every 5s.
+        let start = Instant::now();
+        monitoring.ticker = interval_at(start + Duration::from_secs(1), monitoring.period);
+        monitoring.sending = interval_at(start + SEND_EVERY, SEND_EVERY);
+        let mut monitoring = Some(monitoring);
+        let secs = Duration::from_secs;
+
+        // What was read when due goes with what was finished on its own.
+        let sent = next_send(&mut monitoring).await.unwrap();
+        assert_eq!(start.elapsed(), secs(5));
+        assert_eq!(
+            said(&sent.entries),
+            [("counting.reads", &number(1)), ("own.value", &number(1))]
+        );
+
+        // Nothing more is read by 12s, so nothing goes at 10s.
+        let nothing = timeout_at(start + secs(12), next_send(&mut monitoring)).await;
+        assert!(nothing.is_err());
+
+        // What's finished on its own goes at the next 5s, alone.
+        own.finish("own.value", 2);
+        let sent = next_send(&mut monitoring).await.unwrap();
+        assert_eq!(start.elapsed(), secs(15));
+        assert_eq!(said(&sent.entries), [("own.value", &number(2))]);
+
+        // Read again at 16s, so sent at 20s.
+        let sent = next_send(&mut monitoring).await.unwrap();
+        assert_eq!(start.elapsed(), secs(20));
+        assert_eq!(said(&sent.entries), [("counting.reads", &number(2))]);
+        let read_at = sent.entries[0].time;
+
+        // Read at 31s and sent at 35s, as read then.
+        let sent = next_send(&mut monitoring).await.unwrap();
+        assert_eq!(start.elapsed(), secs(35));
+        assert_eq!(said(&sent.entries), [("counting.reads", &number(3))]);
+        assert!(sent.entries[0].time >= read_at);
+    }
+
     #[tokio::test]
-    async fn the_first_sample_waits_for_a_random_part_of_the_interval() {
+    async fn the_first_round_waits_for_a_random_part_of_the_interval() {
         let mut started = Monitoring::new(
             "v1".to_string(),
             vec![Box::new(Working)],
@@ -1032,20 +1378,6 @@ mod tests {
         assert_eq!(built.skipped_collectors, ["zfs"]);
     }
 
-    /// Counts its samples, which only one that carries on remembers.
-    struct Counting(u64);
-
-    impl Collector for Counting {
-        fn name(&self) -> &'static str {
-            "counting"
-        }
-
-        fn collect(&mut self) -> Result<Value> {
-            self.0 += 1;
-            Ok(json!(self.0))
-        }
-    }
-
     #[test]
     fn a_new_config_keeps_the_collectors_it_says_the_same_of() {
         let before = update("v1", json!({ "collectors": { "cpu": {}, "memory": {} } })).config;
@@ -1066,7 +1398,7 @@ mod tests {
             })
             .collect();
         for (_, collector) in &mut running {
-            collector.collect().unwrap();
+            collector.read(maxnines_protocol::time::now()).unwrap();
         }
 
         // Memory goes, cpu and the agent's report on itself carry on.
@@ -1077,12 +1409,7 @@ mod tests {
             assemble(built.plan, &mut running, &after, Local::none()).unwrap();
         assert_eq!(made.len(), 2);
         for collector in &mut collectors {
-            assert_eq!(
-                collector.collect().unwrap(),
-                json!(2),
-                "{}",
-                collector.name()
-            );
+            assert_eq!(reads(collector), 1, "{}", collector.name());
         }
 
         // One that isn't running any more can't be kept.
@@ -1091,7 +1418,7 @@ mod tests {
     }
 
     #[test]
-    fn samples_fall_due_every_period_from_the_first() {
+    fn rounds_fall_due_every_period_from_the_first() {
         let origin = Instant::now();
         let period = Duration::from_secs(10);
         let at = |secs: u64| origin + Duration::from_secs(secs);
@@ -1106,8 +1433,8 @@ mod tests {
         assert_eq!(next_due(origin, period, at(25)), at(30));
     }
 
-    /// Collectors new to a config don't restart the schedule, so the others' samples
-    /// carry on without a gap, but they're given time to warm up.
+    /// Collectors new to a config don't restart the schedule, so the others'
+    /// readings carry on without a gap, but they're given time to warm up.
     #[tokio::test]
     async fn new_collectors_keep_to_the_schedule() {
         let mut monitoring = Monitoring::new(
@@ -1152,7 +1479,7 @@ mod tests {
         assert!(assemble(built.plan, &mut running, &before, Local::none()).is_none());
         assert_eq!(running.len(), 1);
         assert!(running[0].0 == cpu);
-        assert_eq!(running[0].1.collect().unwrap(), json!(8));
+        assert_eq!(reads(&mut running[0].1), 7);
     }
 
     /// A collector that panicked is built again by the next config, rather than
@@ -1170,17 +1497,18 @@ mod tests {
         else {
             unreachable!()
         };
-        let (_, panicked) = collect(&mut collectors);
+        let (_, panicked) = read_round(&mut collectors, Round::Due);
         monitoring.note_panicked(&panicked);
         monitoring.collecting = Collecting::Ready(collectors);
 
         assert!(monitoring.keeping() == [Made::OwnUsage]);
     }
 
-    /// Collectors stuck in a sample hold up a new config only so long, counted from
-    /// when the sample began, and carry on with it when they're not taken back.
+    /// Collectors stuck in a round hold up a new config only so long, counted from
+    /// when the round began, and carry on with it when they're not taken back.
+    /// What it read comes back with them once it's done.
     #[tokio::test]
-    async fn collectors_stuck_in_a_sample_are_left_to_it() {
+    async fn collectors_stuck_in_a_round_are_left_to_it() {
         let (release, stuck) = std::sync::mpsc::channel::<()>();
         let mut monitoring = Monitoring::new(
             "v1".to_string(),
@@ -1190,14 +1518,16 @@ mod tests {
         );
         let task = tokio::task::spawn_blocking(move || {
             stuck.recv().ok();
-            (
-                Collectors::new(),
-                Sample {
-                    time: maxnines_protocol::time::now(),
-                    metrics: BTreeMap::new(),
+            let time = maxnines_protocol::time::now();
+            Collected {
+                collectors: Collectors::new(),
+                round: Round::Due,
+                read: Read {
+                    entries: vec![entry("stuck.value", 1, time)],
+                    found: Vec::new(),
                 },
-                Vec::new(),
-            )
+                panicked: Vec::new(),
+            }
         });
         // Away for longer than a new config waits, so it doesn't wait at all.
         let since = Instant::now() - TAKE_BACK_LIMIT;
@@ -1216,7 +1546,7 @@ mod tests {
         }
         let (running, finished) = monitoring.take_back().await.unwrap();
         assert!(running.is_empty());
-        assert!(finished.is_some());
+        assert_eq!(said(&finished.entries), [("stuck.value", &number(1))]);
     }
 
     /// Blocks until it's let go, as reading a hung network drive does.
@@ -1228,8 +1558,12 @@ mod tests {
         }
 
         fn collect(&mut self) -> Result<Value> {
+            never_collected()
+        }
+
+        fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
             self.0.lock().unwrap().recv().ok();
-            Ok(json!(1))
+            Ok(vec![entry("stuck.value", 1, time)])
         }
     }
 
@@ -1237,12 +1571,14 @@ mod tests {
     async fn a_collector_that_blocks_does_not_hold_up_the_agent() {
         let (release, stuck) = std::sync::mpsc::channel();
         let collectors: Collectors = vec![Box::new(Stuck(std::sync::Mutex::new(stuck)))];
-        let mut monitoring = Some(Monitoring::new(
+        let mut started = Monitoring::new(
             "v1".to_string(),
             collectors,
             vec![Made::OwnUsage],
             Duration::from_millis(1),
-        ));
+        );
+        started.sending = tokio::time::interval(Duration::from_millis(1));
+        let mut monitoring = Some(started);
         // Lets it go in the end, so a test that fails doesn't hang.
         let watchdog_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let watchdog = {
@@ -1253,17 +1589,17 @@ mod tests {
                 release.send(()).ok();
             })
         };
-        let collecting = tokio::spawn(async move { next_sample(&mut monitoring).await });
+        let reading = tokio::spawn(async move { next_send(&mut monitoring).await });
 
         // This test's runtime has one thread, the same as the agent's, so this
-        // only wakes up if collecting left it free.
+        // only wakes up if reading left it free.
         tokio::time::sleep(collector::WARMUP + Duration::from_millis(100)).await;
         assert!(!watchdog_fired.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(!collecting.is_finished());
+        assert!(!reading.is_finished());
 
         release.send(()).unwrap();
-        let sample = collecting.await.unwrap().unwrap();
-        assert_eq!(sample.metrics["stuck"], json!(1));
+        let sent = reading.await.unwrap().unwrap();
+        assert_eq!(said(&sent.entries), [("stuck.value", &number(1))]);
         drop(watchdog);
     }
 }
