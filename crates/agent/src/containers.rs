@@ -23,10 +23,9 @@ use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use futures_util::future::join_all;
 use maxnines_collectors::descriptions::CONTAINER;
-use maxnines_collectors::entries::{Entries, at, failed, named, percent};
+use maxnines_collectors::entries::{Entries, failed, share};
 use maxnines_protocol::descriptions::{Description, names_of};
 use maxnines_protocol::entries::Entry;
-use serde_json::{Map, Value, json};
 use tracing::warn;
 
 use crate::background::{Background, Missed};
@@ -48,7 +47,38 @@ const ROUND_LIMIT: Duration = Duration::from_secs(3 * TIMEOUT_SECS);
 const SOCKETS: [&str; 2] = ["/var/run/docker.sock", "/run/podman/podman.sock"];
 
 pub struct ContainerCollector {
-    background: Background,
+    /// What each round read, or why it couldn't.
+    background: Background<Round>,
+}
+
+/// What one round read: each container, or why none could be read.
+type Round = Result<Vec<Container>, String>;
+
+/// One container, as Docker says it is. What it doesn't say is none.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Container {
+    name: String,
+    image: String,
+    state: String,
+    health: Option<String>,
+    /// Whether it's doing its job. See [`up`].
+    up: Option<bool>,
+    /// How one that exited ended.
+    exit_code: Option<i64>,
+    restarts: i64,
+    /// Its CPU time and the host's, as Docker counts them, which the next round
+    /// measures its use from.
+    cpu_totals: Option<(u64, u64)>,
+    /// Its share of the whole host since the round before.
+    cpu_percent: Option<f64>,
+    memory_bytes: Option<u64>,
+    memory_limit_bytes: Option<u64>,
+    /// Docker's own running totals since it started.
+    received_bytes: Option<u64>,
+    sent_bytes: Option<u64>,
+    read_bytes: Option<u64>,
+    written_bytes: Option<u64>,
+    processes: Option<u64>,
 }
 
 impl ContainerCollector {
@@ -84,7 +114,7 @@ impl ContainerCollector {
                 }
             }
         };
-        let settle = move |read: Result<Result<Vec<Value>, String>, Missed>| {
+        let settle = move |read: Result<Round, Missed>| {
             let read = read.unwrap_or_else(|missed| {
                 let error = missed.why(ROUND_LIMIT);
                 // A panic is in the log already.
@@ -95,13 +125,13 @@ impl ContainerCollector {
             });
             let mut seen = HashMap::new();
             let settled = match read {
-                Ok(mut rows) => {
-                    for row in &mut rows {
-                        settle_cpu(row, &cpu, &mut seen);
+                Ok(mut containers) => {
+                    for container in &mut containers {
+                        settle_cpu(container, &cpu, &mut seen);
                     }
-                    Value::Array(rows)
+                    Ok(containers)
                 }
-                Err(error) => unreadable(&error),
+                Err(error) => Err(unreadable(&error)),
             };
             cpu = seen;
             settled
@@ -116,15 +146,6 @@ impl Collector for ContainerCollector {
         "containers"
     }
 
-    /// Nothing until containers have been read, and when they couldn't be.
-    fn collect(&mut self) -> Result<Value> {
-        let read = self.background.latest().pop().unwrap_or_default();
-        Ok(match read.is_array() {
-            true => read,
-            false => Value::Null,
-        })
-    }
-
     fn descriptions(&self) -> &'static [Description] {
         &CONTAINER
     }
@@ -137,71 +158,58 @@ impl Collector for ContainerCollector {
         // A round that ran out of time or panicked is published as why, which is
         // also what's said of one that panicked as it was settled, when nothing
         // was published.
-        Ok(self.background.read_or(
-            |result, time| self.entries(result, time),
-            |_, missed, time| container_entries(&unreadable(&missed.why(ROUND_LIMIT)), time),
-        ))
-    }
-
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        container_entries(output, time)
+        Ok(self
+            .background
+            .read_or(container_entries, |_, missed, time| {
+                container_entries(&Err(unreadable(&missed.why(ROUND_LIMIT))), time)
+            }))
     }
 }
 
-/// What a round that couldn't read containers leaves, which says why.
-fn unreadable(error: &str) -> Value {
-    json!({ "error": format!("Containers couldn't be read: {error}") })
+/// Why a round couldn't read containers, as it's said.
+fn unreadable(error: &str) -> String {
+    format!("Containers couldn't be read: {error}")
 }
 
 /// What one round read, as entries: each container, or why none could be read,
 /// which is the error of every metric. It's apart from the collector so it can be
 /// tried without one, which would look for Docker.
-fn container_entries(output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-    if let Some(why) = at(output, "error").as_str() {
-        return failed(&CONTAINER, &CONTAINER_METRICS, time, why);
-    }
-    let Some(containers) = output.as_array() else {
-        return Vec::new();
+fn container_entries(round: &Round, time: DateTime<Utc>) -> Vec<Entry> {
+    let containers = match round {
+        Ok(containers) => containers,
+        Err(why) => return failed(&CONTAINER, &CONTAINER_METRICS, time, why),
     };
     let mut entries = Entries::at(time, &CONTAINER);
-    for (name, container) in named(containers, "name") {
-        let series = [name];
-        let of_limit = percent(
-            at(container, "memory_bytes"),
-            at(container, "memory_limit_bytes"),
-        );
+    for container in containers {
+        let series = [container.name.as_str()];
+        let of_limit = container
+            .memory_bytes
+            .zip(container.memory_limit_bytes)
+            .and_then(|(used, limit)| share(used, limit));
         entries.number("container.memory_usage", &series, of_limit);
-        for (metric, field) in CONTAINER_FIELDS {
-            entries.read(metric, &series, at(container, field));
-        }
+        // One that isn't running has only what it is and how it ended.
+        entries.flag("container.up", &series, container.up);
+        entries.number("container.cpu", &series, container.cpu_percent);
+        entries.count("container.memory", &series, container.memory_bytes);
+        let limit = container.memory_limit_bytes;
+        entries.count("container.memory_limit", &series, limit);
+        entries.count("container.received", &series, container.received_bytes);
+        entries.count("container.sent", &series, container.sent_bytes);
+        entries.count("container.read", &series, container.read_bytes);
+        entries.count("container.written", &series, container.written_bytes);
+        entries.count("container.restarts", &series, Some(container.restarts));
+        entries.count("container.processes", &series, container.processes);
+        entries.text("container.image", &series, Some(&container.image));
+        entries.text("container.state", &series, Some(&container.state));
+        entries.text("container.health", &series, container.health.as_deref());
+        entries.count("container.exit_code", &series, container.exit_code);
     }
     // A host with no containers has nothing for each metric.
     entries.fill(&CONTAINER_METRICS);
     entries.done()
 }
 
-/// A container's metrics that are read as they are, and what each is read from.
-/// What it received, sent, read and wrote are Docker's own running totals since
-/// the container started. One that isn't running has only what it is and how it
-/// ended.
-const CONTAINER_FIELDS: [(&str, &str); 14] = [
-    ("container.up", "up"),
-    ("container.cpu", "cpu_percent"),
-    ("container.memory", "memory_bytes"),
-    ("container.memory_limit", "memory_limit_bytes"),
-    ("container.received", "received_bytes"),
-    ("container.sent", "sent_bytes"),
-    ("container.read", "read_bytes"),
-    ("container.written", "written_bytes"),
-    ("container.restarts", "restarts"),
-    ("container.processes", "processes"),
-    ("container.image", "image"),
-    ("container.state", "state"),
-    ("container.health", "health"),
-    ("container.exit_code", "exit_code"),
-];
-
-/// Every metric a container has: the one worked out, then those read as they are.
+/// Every metric a container has.
 const CONTAINER_METRICS: [&str; 15] = names_of(&CONTAINER);
 
 /// Logs why containers can't be read, once for each new reason, as they're read
@@ -225,7 +233,7 @@ fn find_socket(docker_host: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-async fn read_all(socket: &str) -> Result<Vec<Value>> {
+async fn read_all(socket: &str) -> Result<Vec<Container>> {
     let docker = Docker::connect_with_unix(socket, TIMEOUT_SECS, API_DEFAULT_VERSION)
         .with_context(|| format!("connecting to {socket}"))?;
     let options = ListContainersOptionsBuilder::new().all(true).build();
@@ -240,7 +248,7 @@ async fn read_all(socket: &str) -> Result<Vec<Value>> {
 }
 
 /// What's known about one container. One removed while it was being read is left out.
-async fn read_one(docker: &Docker, summary: &ContainerSummary) -> Option<Value> {
+async fn read_one(docker: &Docker, summary: &ContainerSummary) -> Option<Container> {
     let id = summary.id.as_deref()?;
     let inspected = docker.inspect_container(id, None).await.ok()?;
     let running = inspected.state.as_ref().and_then(|state| state.running) == Some(true);
@@ -274,12 +282,12 @@ fn name_of(summary: &ContainerSummary) -> String {
 
 /// Whether it's doing its job. Nothing for one that's never run or exited cleanly,
 /// as that's a job finishing or a service stopped on purpose.
-fn up(state: &str, exit_code: Option<i64>, health: Option<&str>) -> Option<u8> {
+fn up(state: &str, exit_code: Option<i64>, health: Option<&str>) -> Option<bool> {
     match state {
-        "running" => Some(u8::from(health != Some("unhealthy"))),
+        "running" => Some(health != Some("unhealthy")),
         "exited" if exit_code == Some(0) => None,
         "created" | "removing" => None,
-        _ => Some(0),
+        _ => Some(false),
     }
 }
 
@@ -319,7 +327,7 @@ fn describe(
     summary: &ContainerSummary,
     inspected: &ContainerInspectResponse,
     stats: Option<&ContainerStatsResponse>,
-) -> Value {
+) -> Container {
     let state = inspected.state.as_ref();
     let status = state
         .and_then(|state| state.status)
@@ -332,94 +340,61 @@ fn describe(
         .map(|status| status.to_string());
     let exit_code = state.and_then(|state| state.exit_code);
 
-    let mut row = Map::new();
-    row.insert("name".into(), json!(name_of(summary)));
-    row.insert(
-        "image".into(),
-        json!(summary.image.clone().unwrap_or_default()),
-    );
-    row.insert("state".into(), json!(status));
-    if let Some(health) = &health {
-        row.insert("health".into(), json!(health));
+    let mut container = Container {
+        name: name_of(summary),
+        image: summary.image.clone().unwrap_or_default(),
+        up: up(&status, exit_code, health.as_deref()),
+        exit_code: exit_code.filter(|_| status == "exited"),
+        restarts: inspected.restart_count.unwrap_or(0),
+        state: status,
+        health,
+        ..Container::default()
+    };
+    let Some(stats) = stats else {
+        return container;
+    };
+    if let Some(cpu) = &stats.cpu_stats {
+        let total = cpu.cpu_usage.as_ref().and_then(|usage| usage.total_usage);
+        container.cpu_totals = total.zip(cpu.system_cpu_usage);
     }
-    if let Some(up) = up(&status, exit_code, health.as_deref()) {
-        row.insert("up".into(), json!(up));
+    if let Some(used) = memory_used(stats) {
+        container.memory_bytes = Some(used);
+        let limit = stats.memory_stats.as_ref().and_then(|memory| memory.limit);
+        container.memory_limit_bytes = limit.filter(|limit| *limit > 0);
     }
-    if status == "exited" {
-        row.insert("exit_code".into(), json!(exit_code));
+    if let Some(networks) = &stats.networks {
+        container.received_bytes = Some(networks.values().filter_map(|n| n.rx_bytes).sum());
+        container.sent_bytes = Some(networks.values().filter_map(|n| n.tx_bytes).sum());
     }
-    row.insert(
-        "restarts".into(),
-        json!(inspected.restart_count.unwrap_or(0)),
-    );
-
-    if let Some(stats) = stats {
-        if let Some(cpu) = &stats.cpu_stats {
-            let total = cpu.cpu_usage.as_ref().and_then(|usage| usage.total_usage);
-            if let (Some(total), Some(system)) = (total, cpu.system_cpu_usage) {
-                row.insert("cpu_total".into(), json!(total));
-                row.insert("system_total".into(), json!(system));
-            }
-        }
-        if let Some(used) = memory_used(stats) {
-            row.insert("memory_bytes".into(), json!(used));
-            let limit = stats.memory_stats.as_ref().and_then(|memory| memory.limit);
-            if let Some(limit) = limit.filter(|limit| *limit > 0) {
-                row.insert("memory_limit_bytes".into(), json!(limit));
-                row.insert(
-                    "memory_percent".into(),
-                    json!(used as f64 * 100.0 / limit as f64),
-                );
-            }
-        }
-        if let Some(networks) = &stats.networks {
-            let received: u64 = networks.values().filter_map(|n| n.rx_bytes).sum();
-            let sent: u64 = networks.values().filter_map(|n| n.tx_bytes).sum();
-            row.insert("received_bytes".into(), json!(received));
-            row.insert("sent_bytes".into(), json!(sent));
-        }
-        let (read, written) = disk_bytes(stats);
-        row.insert("read_bytes".into(), json!(read));
-        row.insert("written_bytes".into(), json!(written));
-        if let Some(processes) = stats.pids_stats.as_ref().and_then(|pids| pids.current) {
-            row.insert("processes".into(), json!(processes));
-        }
-    }
-    Value::Object(row)
+    let (read, written) = disk_bytes(stats);
+    container.read_bytes = Some(read);
+    container.written_bytes = Some(written);
+    container.processes = stats.pids_stats.as_ref().and_then(|pids| pids.current);
+    container
 }
 
-/// Swaps a row's CPU totals for the share of the whole host it used since the last
-/// read, as other CPU figures are, so one busy core of eight is 12.5%. Docker's
-/// host total counts every CPU. The first sample has nothing to compare with.
+/// Works out the share of the whole host a container used since the last read,
+/// from its CPU totals, as other CPU figures are, so one busy core of eight is
+/// 12.5%. Docker's host total counts every CPU. The first sample has nothing to
+/// compare with.
 fn settle_cpu(
-    row: &mut Value,
+    container: &mut Container,
     before: &HashMap<String, (u64, u64)>,
     seen: &mut HashMap<String, (u64, u64)>,
 ) {
-    let Some(fields) = row.as_object_mut() else {
+    let Some((total, system)) = container.cpu_totals else {
         return;
     };
-    let name = fields
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let total = fields.remove("cpu_total").and_then(|v| v.as_u64());
-    let system = fields.remove("system_total").and_then(|v| v.as_u64());
-    let (Some(total), Some(system)) = (total, system) else {
-        return;
-    };
-    if let Some((total_before, system_before)) = before.get(&name) {
+    if let Some((total_before, system_before)) = before.get(&container.name) {
         let used = total.checked_sub(*total_before);
         let passed = system
             .checked_sub(*system_before)
             .filter(|passed| *passed > 0);
         if let (Some(used), Some(passed)) = (used, passed) {
-            let percent = used as f64 / passed as f64 * 100.0;
-            fields.insert("cpu_percent".into(), json!(percent));
+            container.cpu_percent = Some(used as f64 / passed as f64 * 100.0);
         }
     }
-    seen.insert(name, (total, system));
+    seen.insert(container.name.clone(), (total, system));
 }
 
 #[cfg(test)]
@@ -430,6 +405,7 @@ mod tests {
     };
 
     use maxnines_collectors::entries::testing::{every_metric_has_an_entry, said, time};
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::background::FAILED_UNEXPECTEDLY;
@@ -437,12 +413,16 @@ mod tests {
 
     /// So none is described and never read, or read under a name nothing describes.
     #[test]
-    fn every_field_of_a_container_is_a_metric_it_describes() {
-        assert_eq!(CONTAINER_METRICS[0], "container.memory_usage");
-        assert_eq!(
-            CONTAINER_FIELDS.map(|(metric, _)| metric),
-            CONTAINER_METRICS[1..]
-        );
+    fn every_value_of_a_container_is_a_metric_it_describes() {
+        let one = Container {
+            name: "web".to_string(),
+            ..Container::default()
+        };
+        let said: Vec<String> = container_entries(&Ok(vec![one]), time())
+            .into_iter()
+            .map(|entry| entry.metric)
+            .collect();
+        assert_eq!(said, CONTAINER_METRICS);
     }
 
     fn summary(name: &str) -> ContainerSummary {
@@ -531,14 +511,14 @@ mod tests {
 
     #[test]
     fn a_container_is_up_while_it_runs_and_isnt_unhealthy() {
-        assert_eq!(up("running", Some(0), None), Some(1));
-        assert_eq!(up("running", Some(0), Some("healthy")), Some(1));
-        assert_eq!(up("running", Some(0), Some("starting")), Some(1));
-        assert_eq!(up("running", Some(0), Some("unhealthy")), Some(0));
-        assert_eq!(up("restarting", Some(1), None), Some(0));
-        assert_eq!(up("exited", Some(137), None), Some(0));
-        assert_eq!(up("dead", None, None), Some(0));
-        assert_eq!(up("paused", Some(0), None), Some(0));
+        assert_eq!(up("running", Some(0), None), Some(true));
+        assert_eq!(up("running", Some(0), Some("healthy")), Some(true));
+        assert_eq!(up("running", Some(0), Some("starting")), Some(true));
+        assert_eq!(up("running", Some(0), Some("unhealthy")), Some(false));
+        assert_eq!(up("restarting", Some(1), None), Some(false));
+        assert_eq!(up("exited", Some(137), None), Some(false));
+        assert_eq!(up("dead", None, None), Some(false));
+        assert_eq!(up("paused", Some(0), None), Some(false));
         // Done, or stopped on purpose.
         assert_eq!(up("exited", Some(0), None), None);
         assert_eq!(up("created", None, None), None);
@@ -555,20 +535,19 @@ mod tests {
             ),
             Some(&stats(500, 10_000)),
         );
-        assert_eq!(row["name"], "web");
-        assert_eq!(row["image"], "nginx:1.27");
-        assert_eq!(row["state"], "running");
-        assert_eq!(row["health"], "healthy");
-        assert_eq!(row["up"], 1);
-        assert_eq!(row["restarts"], 3);
-        assert_eq!(row["memory_bytes"], 200);
-        assert_eq!(row["memory_limit_bytes"], 1000);
-        assert_eq!(row["memory_percent"], 20.0);
-        assert_eq!(row["received_bytes"], 11);
-        assert_eq!(row["sent_bytes"], 22);
-        assert_eq!(row["read_bytes"], 5);
-        assert_eq!(row["written_bytes"], 7);
-        assert!(row.get("exit_code").is_none());
+        assert_eq!(row.name, "web");
+        assert_eq!(row.image, "nginx:1.27");
+        assert_eq!(row.state, "running");
+        assert_eq!(row.health.as_deref(), Some("healthy"));
+        assert_eq!(row.up, Some(true));
+        assert_eq!(row.restarts, 3);
+        assert_eq!(row.memory_bytes, Some(200));
+        assert_eq!(row.memory_limit_bytes, Some(1000));
+        assert_eq!(row.received_bytes, Some(11));
+        assert_eq!(row.sent_bytes, Some(22));
+        assert_eq!(row.read_bytes, Some(5));
+        assert_eq!(row.written_bytes, Some(7));
+        assert_eq!(row.exit_code, None);
     }
 
     #[test]
@@ -578,17 +557,17 @@ mod tests {
             &inspected(ContainerStateStatusEnum::EXITED, 1, None),
             None,
         );
-        assert_eq!(row["up"], 0);
-        assert_eq!(row["exit_code"], 1);
-        assert!(row.get("health").is_none());
-        assert!(row.get("memory_bytes").is_none());
+        assert_eq!(row.up, Some(false));
+        assert_eq!(row.exit_code, Some(1));
+        assert_eq!(row.health, None);
+        assert_eq!(row.memory_bytes, None);
 
         let finished = describe(
             &summary("migrate"),
             &inspected(ContainerStateStatusEnum::EXITED, 0, None),
             None,
         );
-        assert!(finished.get("up").is_none(), "{finished}");
+        assert_eq!(finished.up, None, "{finished:?}");
     }
 
     #[test]
@@ -601,8 +580,7 @@ mod tests {
         );
         let mut seen = HashMap::new();
         settle_cpu(&mut row, &before, &mut seen);
-        assert!(row.get("cpu_percent").is_none());
-        assert!(row.get("cpu_total").is_none());
+        assert_eq!(row.cpu_percent, None);
         before = seen;
 
         let mut row = describe(
@@ -613,8 +591,7 @@ mod tests {
         let mut seen = HashMap::new();
         settle_cpu(&mut row, &before, &mut seen);
         // 2,000 of the host's 10,000, whatever its number of CPUs.
-        assert_eq!(row["cpu_percent"], 20.0);
-        assert!(row.get("system_total").is_none());
+        assert_eq!(row.cpu_percent, Some(20.0));
     }
 
     /// Only says which metrics the collector has, as a real one looks for Docker.
@@ -625,29 +602,44 @@ mod tests {
             "containers"
         }
 
-        fn collect(&mut self) -> Result<Value> {
-            Ok(Value::Null)
-        }
-
         fn descriptions(&self) -> &'static [Description] {
             &CONTAINER
+        }
+
+        fn read(&mut self, _: DateTime<Utc>) -> Result<Vec<Entry>> {
+            Ok(Vec::new())
         }
     }
 
     #[test]
     fn container_entries_have_a_series_for_each_container() {
-        let output = json!([
-            { "name": "web", "image": "nginx:1.27", "state": "running", "health": "healthy",
-              "up": 1, "restarts": 3, "cpu_percent": 12.5, "memory_bytes": 200,
-              "memory_limit_bytes": 1000, "memory_percent": 20.0,
-              "received_bytes": 11000, "sent_bytes": 22000, "read_bytes": 5000,
-              "written_bytes": 7000, "processes": 4 },
-            { "name": "worker", "image": "app", "state": "exited", "exit_code": 1,
-              "up": 0, "restarts": 4 },
-            // One without a name can't be told from the others.
-            { "image": "busybox", "up": 1 },
-        ]);
-        let entries = container_entries(&output, time());
+        let web = Container {
+            name: "web".to_string(),
+            image: "nginx:1.27".to_string(),
+            state: "running".to_string(),
+            health: Some("healthy".to_string()),
+            up: Some(true),
+            restarts: 3,
+            cpu_percent: Some(12.5),
+            memory_bytes: Some(200),
+            memory_limit_bytes: Some(1000),
+            received_bytes: Some(11000),
+            sent_bytes: Some(22000),
+            read_bytes: Some(5000),
+            written_bytes: Some(7000),
+            processes: Some(4),
+            ..Container::default()
+        };
+        let worker = Container {
+            name: "worker".to_string(),
+            image: "app".to_string(),
+            state: "exited".to_string(),
+            exit_code: Some(1),
+            up: Some(false),
+            restarts: 4,
+            ..Container::default()
+        };
+        let entries = container_entries(&Ok(vec![web, worker]), time());
         let of = |name: &str| name.to_string();
         assert_eq!(
             said(&entries),
@@ -689,7 +681,7 @@ mod tests {
         every_metric_has_an_entry(&Metrics, &entries);
 
         // A host with no containers has nothing for each.
-        let none = container_entries(&json!([]), time());
+        let none = container_entries(&Ok(Vec::new()), time());
         assert_eq!(none.len(), CONTAINER_METRICS.len());
         assert!(
             said(&none)
@@ -697,13 +689,11 @@ mod tests {
                 .all(|(name, value)| !name.contains('[') && value.is_null())
         );
         every_metric_has_an_entry(&Metrics, &none);
-        // Before they've been read, nothing is said at all.
-        assert_eq!(container_entries(&Value::Null, time()), []);
     }
 
     #[test]
     fn why_containers_could_not_be_read_is_the_error_of_every_metric() {
-        let round = unreadable("found no Docker or Podman socket");
+        let round = Err(unreadable("found no Docker or Podman socket"));
         let entries = container_entries(&round, time());
         every_metric_has_an_entry(&Metrics, &entries);
         let why = "Containers couldn't be read: found no Docker or Podman socket";
@@ -712,12 +702,10 @@ mod tests {
             assert_eq!(value, json!({ "error": why }), "{name}");
         }
 
-        // Which is still nothing to the server that reads what's collected, and is
-        // handed over once as entries.
+        // Which is handed over once.
         let mut collector = ContainerCollector {
             background: Background::holding([round]),
         };
-        assert_eq!(collector.collect().unwrap(), Value::Null);
         assert_eq!(read_once(&mut collector).len(), CONTAINER_METRICS.len());
     }
 
@@ -725,11 +713,15 @@ mod tests {
     /// isn't said again as if it had been read.
     #[test]
     fn a_round_that_panicked_as_it_was_settled_is_the_error_of_every_metric() {
-        let before = json!([{ "name": "web", "up": 1 }]);
+        let before = Ok(vec![Container {
+            name: "web".to_string(),
+            up: Some(true),
+            ..Container::default()
+        }]);
         let mut collector = ContainerCollector {
             background: Background::unpublished(before.clone()),
         };
-        assert_eq!(collector.collect().unwrap(), before);
+        assert_eq!(collector.background.newest(), [Some(before)]);
         let read = read_once(&mut collector);
         every_metric_has_an_entry(&collector, &read);
         let why = format!("Containers couldn't be read: {FAILED_UNEXPECTEDLY}");
@@ -746,11 +738,14 @@ mod tests {
 
     #[test]
     fn a_round_of_containers_is_handed_over_once() {
-        let round = json!([{ "name": "web", "up": 1 }]);
+        let round = Ok(vec![Container {
+            name: "web".to_string(),
+            up: Some(true),
+            ..Container::default()
+        }]);
         let mut collector = ContainerCollector {
-            background: Background::holding([round.clone()]),
+            background: Background::holding([round]),
         };
-        assert_eq!(collector.collect().unwrap(), round);
         assert_eq!(read_once(&mut collector).len(), CONTAINER_METRICS.len());
     }
 
@@ -772,7 +767,7 @@ mod tests {
             &inspected(ContainerStateStatusEnum::EXITED, 0, None),
             None,
         );
-        let entries = container_entries(&json!([running, finished]), time());
+        let entries = container_entries(&Ok(vec![running, finished]), time());
         every_metric_has_an_entry(&Metrics, &entries);
         let said = said(&entries);
         assert_eq!(said.len(), 2 * CONTAINER_METRICS.len());
@@ -804,7 +799,6 @@ mod tests {
     fn nothing_is_reported_until_containers_have_been_read() {
         let mut collector = ContainerCollector::new(Duration::from_secs(3600)).unwrap();
         assert_eq!(collector.name(), "containers");
-        assert_eq!(collector.collect().unwrap(), Value::Null);
         assert_eq!(collector.read(time()).unwrap(), []);
     }
 
@@ -890,16 +884,19 @@ mod tests {
         .await;
 
         let containers = read_all(&socket).await.unwrap();
-        let names: Vec<&str> = containers
-            .iter()
-            .map(|c| c["name"].as_str().unwrap())
-            .collect();
+        let names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["job", "web"]);
-        assert_eq!(containers[0]["up"], 0);
-        assert_eq!(containers[0]["exit_code"], 2);
-        assert_eq!(containers[1]["up"], 0, "unhealthy: {}", containers[1]);
-        assert_eq!(containers[1]["restarts"], 2);
-        assert_eq!(containers[1]["memory_percent"], 50.0);
+        assert_eq!(containers[0].up, Some(false));
+        assert_eq!(containers[0].exit_code, Some(2));
+        assert_eq!(
+            containers[1].up,
+            Some(false),
+            "unhealthy: {:?}",
+            containers[1]
+        );
+        assert_eq!(containers[1].restarts, 2);
+        assert_eq!(containers[1].memory_bytes, Some(50));
+        assert_eq!(containers[1].memory_limit_bytes, Some(100));
     }
 
     #[tokio::test]
