@@ -32,6 +32,7 @@ fn scheduler(server: &TestServer) -> crate::remote_checks::Scheduler {
         state.registry.clone(),
         state.presence.clone(),
         state.check_results.clone(),
+        state.metric_errors.clone(),
     )
 }
 

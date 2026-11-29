@@ -10,13 +10,16 @@
 //! deleted.
 //!
 //! When the console can't be read, the check is down and its devices are left as
-//! they were, as nothing new is known of them.
+//! they were, as nothing new is known of them: why is the error of everything that
+//! would have been read of each, until the console is read again.
 
 use std::collections::BTreeSet;
 
 use anyhow::Result;
 use maxnines_checks::unifi::{self, Device};
-use maxnines_protocol::descriptions::{Description, Unit};
+use maxnines_collectors::entries::{Entries, NO_REASON, failed};
+use maxnines_protocol::descriptions::{Description, Unit, names_of};
+use maxnines_protocol::entries::Entry;
 use serde_json::{Value, json};
 use tracing::warn;
 
@@ -24,16 +27,19 @@ use crate::facts::flatten;
 use crate::presence::Reached;
 use crate::registration::HostRecord;
 use crate::remote_checks::{RemoteCheck, Running};
-use crate::times;
+use crate::store::{NewSample, Said, WriterCommand};
+use crate::times::{self, Timestamp};
 
-/// What a device's samples are kept under.
+/// What reads a device's metrics, as a collector's name would say.
 pub const COLLECTOR: &str = "unifi";
 
 /// What's kept of a device, described here as a collector describes its metrics,
 /// as nothing an agent has reads them.
-pub const DESCRIPTIONS: [Description; 9] = [
+pub const DESCRIPTIONS: [Description; 10] = [
     Description::new("unifi.up", "UniFi device up", Unit::YesOrNo)
         .described("Whether the console says the device is connected"),
+    Description::new("unifi.state", "UniFi device state", Unit::Text)
+        .described("What the console says the device is doing, such as ONLINE or UPDATING"),
     Description::new("unifi.uptime", "UniFi device uptime", Unit::Seconds),
     Description::new("unifi.cpu", "UniFi device CPU usage", Unit::Percent),
     Description::new("unifi.memory", "UniFi device memory usage", Unit::Percent),
@@ -56,6 +62,12 @@ pub const DESCRIPTIONS: [Description; 9] = [
     ),
 ];
 
+/// Every metric a device has.
+const METRICS: [&str; 10] = names_of(&DESCRIPTIONS);
+
+/// The series of a device's load average, by the statistic each is.
+const LOAD: [&str; 3] = ["1 minute", "5 minutes", "15 minutes"];
+
 /// Reads a UniFi check's console, keeps what it found of each device, and gives the
 /// check's own result.
 pub async fn run(check: &RemoteCheck, to: &Running<'_>) -> Value {
@@ -68,9 +80,14 @@ pub async fn run(check: &RemoteCheck, to: &Running<'_>) -> Value {
             devices: None,
         },
     };
-    if let Some(devices) = &console.devices
-        && let Err(error) = keep_devices(check, devices, to).await
-    {
+    let kept = match &console.devices {
+        Some(devices) => keep_devices(check, devices, to).await,
+        None => {
+            let why = console.report["error"].as_str().unwrap_or(NO_REASON);
+            say_unread(check, why, to).await
+        }
+    };
+    if let Err(error) = kept {
         warn!(
             check = check.id,
             error = format!("{error:#}"),
@@ -78,6 +95,21 @@ pub async fn run(check: &RemoteCheck, to: &Running<'_>) -> Value {
         );
     }
     console.report
+}
+
+/// Says of each device the check has a host for that nothing could be read of it,
+/// as the console couldn't be read, and `why`. Whether each is there is left as
+/// it was.
+async fn say_unread(check: &RemoteCheck, why: &str, to: &Running<'_>) -> Result<()> {
+    let known = to.database.unifi_device_hosts(check.id).await?;
+    let time = times::now();
+    for host_id in known.values() {
+        let Some(host) = to.registry.read(|hosts| hosts.get(host_id).cloned()) else {
+            continue;
+        };
+        save(to, &host, failed(&DESCRIPTIONS, &METRICS, time, why), time).await;
+    }
+    Ok(())
 }
 
 /// Keeps each device as a host: made for it if it has none, with its facts, a
@@ -105,7 +137,8 @@ async fn keep_devices(check: &RemoteCheck, devices: &[Device], to: &Running<'_>)
         let Some(host) = to.registry.read(|hosts| hosts.get(host_id).cloned()) else {
             continue;
         };
-        save(to, &host, json!({ "up": 0 })).await;
+        let time = times::now();
+        save(to, &host, unlisted(time), time).await;
         to.presence
             .reached(&host.id, Reached::Device(check.id), false);
     }
@@ -126,7 +159,8 @@ async fn keep_device(
     };
     // Its numbers and whether it's there are kept even if its facts can't be.
     let facts = flatten(&facts(device));
-    save(to, &host, sample(device)).await;
+    let time = times::now();
+    save(to, &host, entries(device, time), time).await;
     to.presence
         .reached(&host.id, Reached::Device(check.id), device.is_online());
     to.database
@@ -190,69 +224,80 @@ fn facts(device: &Device) -> Value {
     json!({ "unifi": unifi })
 }
 
-/// A device's numbers as a sample's `unifi` collector holds them. The console
-/// gives its uplink's rates in bits a second, which are kept in bytes, as every
-/// other rate is.
-fn sample(device: &Device) -> Value {
-    let mut sample = json!({
-        "up": u8::from(device.is_online()),
-        "state": device.state,
-        "firmware_update": u8::from(device.firmware_updatable),
-        "clients": device.clients,
-    });
-    let Some(statistics) = &device.statistics else {
-        return sample;
-    };
-    let mut set = |name: &str, value: Option<Value>| {
-        if let Some(value) = value {
-            sample[name] = value;
-        }
-    };
-    set("uptime_secs", statistics.uptime_sec.map(Value::from));
-    set(
-        "cpu_percent",
-        statistics.cpu_utilization_pct.map(Value::from),
+/// What the console says of a device, as read at `time`. It gives its uplink's
+/// rates in bits a second, which are said in bytes, as every other rate is. What
+/// it has no statistic for, as for a device that's offline, has nothing.
+fn entries(device: &Device, time: Timestamp) -> Vec<Entry> {
+    let mut entries = Entries::at(time, &DESCRIPTIONS);
+    entries.read("unifi.up", &[], &json!(device.is_online()));
+    entries.read("unifi.state", &[], &json!(device.state));
+    entries.read(
+        "unifi.firmware_update",
+        &[],
+        &json!(device.firmware_updatable),
     );
-    set(
-        "memory_percent",
-        statistics.memory_utilization_pct.map(Value::from),
-    );
-    let bytes = |bits: Option<u64>| bits.map(|bits| Value::from(bits as f64 / 8.0));
-    set(
-        "uplink_received_bytes",
-        bytes(statistics.uplink.rx_rate_bps),
-    );
-    set("uplink_sent_bytes", bytes(statistics.uplink.tx_rate_bps));
-    let load = [
-        ("one", statistics.load_average_1_min),
-        ("five", statistics.load_average_5_min),
-        ("fifteen", statistics.load_average_15_min),
-    ];
-    if load.iter().any(|(_, value)| value.is_some()) {
-        let mut average = json!({});
-        for (name, value) in load {
-            if let Some(value) = value {
-                average[name] = json!(value);
+    entries.read("unifi.clients", &[], &json!(device.clients));
+    if let Some(statistics) = &device.statistics {
+        entries.read("unifi.uptime", &[], &json!(statistics.uptime_sec));
+        entries.read("unifi.cpu", &[], &json!(statistics.cpu_utilization_pct));
+        entries.read(
+            "unifi.memory",
+            &[],
+            &json!(statistics.memory_utilization_pct),
+        );
+        let bytes = |bits: Option<u64>| bits.map(|bits| bits as f64 / 8.0);
+        let uplink = &statistics.uplink;
+        entries.number("unifi.uplink_received", &[], bytes(uplink.rx_rate_bps));
+        entries.number("unifi.uplink_sent", &[], bytes(uplink.tx_rate_bps));
+        let load = [
+            statistics.load_average_1_min,
+            statistics.load_average_5_min,
+            statistics.load_average_15_min,
+        ];
+        for (period, average) in LOAD.into_iter().zip(load) {
+            if average.is_some() {
+                entries.number("unifi.load", &[period], average);
             }
         }
-        sample["load_average"] = average;
     }
-    sample
+    entries.fill(&METRICS);
+    entries.done()
 }
 
-async fn save(to: &Running<'_>, host: &HostRecord, output: Value) {
-    crate::remote_checks::save(
-        to.writer,
-        host.id.clone(),
-        host.hostname.clone(),
-        COLLECTOR,
-        output,
-    )
-    .await;
+/// What's said of a device the console has stopped listing, as of `time`: it
+/// isn't up, and there's nothing else to read of it.
+fn unlisted(time: Timestamp) -> Vec<Entry> {
+    let mut entries = Entries::at(time, &DESCRIPTIONS);
+    entries.read("unifi.up", &[], &json!(false));
+    entries.fill(&METRICS);
+    entries.done()
+}
+
+/// Takes what was said of a device at `time`: what's going wrong is kept with its
+/// host's, and what was read goes to the writer.
+async fn save(to: &Running<'_>, host: &HostRecord, entries: Vec<Entry>, time: Timestamp) {
+    if let Err(error) = to.errors.keep(&host.id, &entries).await {
+        warn!(
+            host_id = host.id,
+            error = format!("{error:#}"),
+            "saving what's going wrong reading a UniFi device failed"
+        );
+    }
+    let command = WriterCommand::Save(NewSample {
+        host_id: host.id.clone(),
+        hostname: host.hostname.clone(),
+        time,
+        said: Said::Entries(entries),
+    });
+    if to.writer.send(command).await.is_err() {
+        warn!("the metrics writer has stopped, so a UniFi device's readings were dropped");
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use maxnines_collectors::entries::testing::{said, time};
+
     use super::*;
 
     fn device() -> Device {
@@ -296,24 +341,50 @@ mod tests {
     }
 
     #[test]
-    fn a_sample_has_what_the_console_gave_and_rates_in_bytes() {
-        let sample = sample(&device());
-        assert_eq!(sample["up"], 1);
-        assert_eq!(sample["firmware_update"], 1);
-        assert_eq!(sample["clients"], 4);
-        assert_eq!(sample["uptime_secs"], 60);
-        assert_eq!(sample["cpu_percent"], 12.5);
-        assert!(sample.get("memory_percent").is_none(), "nothing's made up");
-        assert_eq!(sample["uplink_received_bytes"], 2000.0);
-        assert!(sample.get("uplink_sent_bytes").is_none());
-        assert_eq!(sample["load_average"], json!({ "one": 0.5 }));
+    fn a_device_says_what_the_console_gave_with_rates_in_bytes() {
+        let of = |name: &str| name.to_string();
+        assert_eq!(
+            said(&entries(&device(), time())),
+            [
+                (of("unifi.up"), json!(true)),
+                (of("unifi.state"), json!("ONLINE")),
+                (of("unifi.firmware_update"), json!(true)),
+                (of("unifi.clients"), json!(4)),
+                (of("unifi.uptime"), json!(60)),
+                (of("unifi.cpu"), json!(12.5)),
+                // Nothing's made up for what the console left out.
+                (of("unifi.memory"), Value::Null),
+                (of("unifi.uplink_received"), json!(2000.0)),
+                (of("unifi.uplink_sent"), Value::Null),
+                (of("unifi.load[1 minute]"), json!(0.5)),
+            ]
+        );
 
         let mut offline = device();
         offline.state = "OFFLINE".to_string();
         offline.statistics = None;
-        let sample = super::sample(&offline);
-        assert_eq!(sample["up"], 0);
-        assert!(sample.get("cpu_percent").is_none());
+        let read = said(&entries(&offline, time()));
+        assert_eq!(read[0], (of("unifi.up"), json!(false)));
+        assert_eq!(read[1], (of("unifi.state"), json!("OFFLINE")));
+        // Every metric is said, those with nothing to read as having nothing.
+        let mut names: Vec<&str> = read.iter().map(|(name, _)| name.as_str()).collect();
+        names.sort_unstable();
+        let mut described = METRICS;
+        described.sort_unstable();
+        assert_eq!(names, described);
+        for (name, value) in &read[4..] {
+            assert_eq!(value, &Value::Null, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_device_the_console_stopped_listing_is_not_up_and_has_nothing_else() {
+        let read = said(&unlisted(time()));
+        assert_eq!(read[0], ("unifi.up".to_string(), json!(false)));
+        assert_eq!(read.len(), METRICS.len());
+        for (name, value) in &read[1..] {
+            assert_eq!(value, &Value::Null, "{name}");
+        }
     }
 
     #[test]

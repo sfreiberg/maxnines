@@ -21,6 +21,7 @@ use tokio::time::MissedTickBehavior;
 use tracing::{error, warn};
 
 use crate::heartbeats::{self, Pings};
+use crate::metric_errors::MetricErrors;
 use crate::models::Database;
 use crate::presence::{Presence, Reached};
 use crate::registration::{HostState, Registry};
@@ -455,6 +456,8 @@ pub struct Scheduler {
     registry: Arc<Registry>,
     presence: Arc<Presence>,
     results: Arc<LatestResults>,
+    /// What's going wrong reading each host, which what checks find is kept in.
+    errors: Arc<MetricErrors>,
     slots: Arc<Semaphore>,
     /// When each check is next due, by ID, and how it was then. A check that's been
     /// changed since is run at once, with its new interval from then on.
@@ -490,6 +493,7 @@ impl Scheduler {
         registry: Arc<Registry>,
         presence: Arc<Presence>,
         results: Arc<LatestResults>,
+        errors: Arc<MetricErrors>,
     ) -> Self {
         Self {
             database,
@@ -497,6 +501,7 @@ impl Scheduler {
             registry,
             presence,
             results,
+            errors,
             slots: Arc::new(Semaphore::new(MAX_RUNNING)),
             next_run: HashMap::new(),
             templates: AgentlessTemplates::default(),
@@ -669,6 +674,7 @@ impl Scheduler {
     ) -> JoinHandle<()> {
         let writer = self.writer.clone();
         let (results, presence) = (self.results.clone(), self.presence.clone());
+        let errors = self.errors.clone();
         let templates = self.templates.reads(check.id);
         let database = self.database.clone();
         let registry = self.registry.clone();
@@ -680,6 +686,7 @@ impl Scheduler {
                 writer: &writer,
                 results: &results,
                 presence: &presence,
+                errors: &errors,
             };
             run(&check, hostname.clone(), to).await;
             if let Some(templates) = templates {
@@ -702,6 +709,7 @@ pub struct Running<'a> {
     pub writer: &'a mpsc::Sender<WriterCommand>,
     pub results: &'a LatestResults,
     pub presence: &'a Presence,
+    pub errors: &'a MetricErrors,
 }
 
 /// Runs a check once and keeps what it found: as its latest result, as what's

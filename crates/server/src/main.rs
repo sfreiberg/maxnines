@@ -521,6 +521,7 @@ async fn serve(path: &Path) -> Result<()> {
         state.registry.clone(),
         state.presence.clone(),
         state.check_results.clone(),
+        state.metric_errors.clone(),
     )
     .spawn();
     metrics_pages::Scheduler::new(

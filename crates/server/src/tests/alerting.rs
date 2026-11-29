@@ -7672,6 +7672,7 @@ mod remote {
             server.state.registry.clone(),
             server.state.presence.clone(),
             server.state.check_results.clone(),
+            server.state.metric_errors.clone(),
         )
     }
 

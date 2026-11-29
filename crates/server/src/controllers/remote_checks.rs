@@ -1118,6 +1118,7 @@ async fn run_now(State(state): State<AppState>, Path(id): Path<i64>, form: CsrfF
         writer: &state.writer,
         results: &state.check_results,
         presence: &state.presence,
+        errors: &state.metric_errors,
     };
     crate::remote_checks::run(&check, host.hostname, to).await;
     (form.token, Redirect::to(&format!("/checks/{id}"))).into_response()

@@ -59,7 +59,8 @@ A device's host is online while the console says the device is, so the built-in
 **Host offline** alert fires for a device that's gone. A device the console stops
 listing, such as one removed from it, stays a host, offline, until you delete it.
 When the console can't be read, its devices are left as they were, as nothing new is
-known of them: the check being down is the alert then. A check that's paused or
+known of them: the check being down is the alert then, and each device's host shows
+why as an error reading its metrics until the console is read again. A check that's paused or
 deleted stops saying anything of its devices, which are then **Not read**. Deleting a
 device's host while the console still has it brings it back on the next run.
 
@@ -87,7 +88,8 @@ here.
 | `unifi.firmware_update` | 1 or 0 | Whether newer firmware is waiting to be put on it |
 
 The console gives its uplink's rates as they are now, in bits a second, which are
-kept in bytes as every other rate is.
+kept in bytes as every other rate is. What the console says a device is doing, such
+as `ONLINE`, `OFFLINE` or `UPDATING`, is kept as the text `unifi.state`.
 
 ## Alerts
 

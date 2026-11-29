@@ -22,6 +22,7 @@ fn scheduler(server: &TestServer) -> crate::remote_checks::Scheduler {
         state.registry.clone(),
         state.presence.clone(),
         state.check_results.clone(),
+        state.metric_errors.clone(),
     )
 }
 
@@ -158,6 +159,49 @@ async fn each_device_becomes_a_host_kept_through_runs_and_offline_once_gone() {
     assert_eq!(result["error"], "the console refused the API key");
     assert_eq!(online(&server, gateway), Some(true));
     assert_eq!(online(&server, switch), Some(false));
+    // Why is what's going wrong reading everything each device it still lists
+    // has, and the one it had stopped listing.
+    let database = &server.state.database;
+    for device in [gateway, switch, access_point] {
+        let wrong = database.metric_errors(device).await.unwrap();
+        let metrics: Vec<&str> = wrong.iter().map(|error| error.metric.as_str()).collect();
+        let mut described: Vec<&str> = crate::unifi::DESCRIPTIONS
+            .iter()
+            .map(|description| description.name)
+            .collect();
+        described.sort_unstable();
+        assert_eq!(metrics, described);
+        for error in &wrong {
+            assert_eq!(error.message, "the console refused the API key");
+            assert!(error.series.is_empty(), "{error:?}");
+        }
+    }
+    // The check's own host has none of it.
+    assert!(
+        database
+            .metric_errors(&check_host)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Read again, nothing's going wrong with any of them.
+    let right = json!({
+        "check": {
+            "name": "Home network", "kind": "unifi", "target": console.target(),
+            "insecure": true,
+        },
+        "interval_secs": 60,
+        "api_key": KEY,
+    });
+    let (status, answer) = api(&server, "PUT", &path, &right).await;
+    assert_eq!(status, 204, "{answer}");
+    run(&server, &mut scheduler, 5).await;
+    assert_eq!(online(&server, switch), Some(true));
+    for device in [gateway, switch, access_point] {
+        let wrong = database.metric_errors(device).await.unwrap();
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
 
     // Paused, the check no longer says anything of its devices.
     let paused = json!({
