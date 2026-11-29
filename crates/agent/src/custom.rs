@@ -119,7 +119,8 @@ impl CustomCollector {
             let late = Value::Array(report(&wanted.0, Err(TIMED_OUT.to_string())));
             let broke = Value::Array(report(&wanted.0, Err(FAILED_UNEXPECTEDLY.to_string())));
             let reported = wanted.clone();
-            background.repeat(
+            let panicked = broke.clone();
+            background.repeat_one(
                 interval,
                 Some(limit + GRACE),
                 move || {
@@ -130,6 +131,7 @@ impl CustomCollector {
                     Ok(result) => Value::Array(report(&reported.0, result)),
                     Err(missed) => missed.pick(&late, &broke),
                 },
+                panicked,
             )?;
         }
         Ok(Self { background })
@@ -463,7 +465,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::background::testing::{each_is_for_a_series, read_every_time, read_once};
+    use crate::background::testing::{
+        each_is_for_a_series, error_of, read_after_breaking, read_every_time, read_once,
+    };
 
     /// Running nothing, so no program is started.
     fn running_nothing() -> CustomCollector {
@@ -535,6 +539,33 @@ mod tests {
         assert_eq!(read.len(), 2 + 2);
         each_is_for_a_series(&read);
         every_entry_is_for_its_metrics(&collector, &read);
+    }
+
+    /// Nothing was published for it, so the command's items are still the run
+    /// before's, which is handed over too if it hadn't been.
+    #[test]
+    fn a_run_that_panics_as_it_is_published_is_an_error_on_the_commands_values() {
+        let several = Reading::Several(BTreeMap::from([("app.jobs".to_string(), 3.0)]));
+        let known = Value::Array(report("app", Ok(several)));
+        let broke = Value::Array(report("app", Err(FAILED_UNEXPECTEDLY.to_string())));
+        let mut collector = CustomCollector {
+            background: Background::unpublished_after(known.clone(), broke),
+        };
+        assert_eq!(collector.collect().unwrap(), known);
+        let broke = read_after_breaking(&mut collector, &known);
+        every_metric_has_an_entry(&collector, &broke);
+        assert_eq!(broke.len(), 2);
+        assert_eq!(
+            broke[0].reading,
+            maxnines_protocol::entries::Reading::Value(
+                maxnines_protocol::entries::EntryValue::Bool(false)
+            )
+        );
+        // Which the command's own series speaks for, the value it gave before too.
+        assert_eq!(
+            error_of(&broke, "custom.value", &["app"]),
+            Some(FAILED_UNEXPECTEDLY)
+        );
     }
 
     #[test]

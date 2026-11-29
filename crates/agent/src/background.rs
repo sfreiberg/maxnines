@@ -118,9 +118,13 @@ struct Kept {
     /// Why the round it's from found nothing, when it ran out of time or panicked,
     /// whatever was published for it.
     missed: Option<Missed>,
-    /// Whether publishing the newest round panicked, which leaves the value as the
-    /// round before left it: still what's known, and not what that round read.
-    unpublished: bool,
+    /// When publishing a round after that one panicked, until that's been handed
+    /// over. It leaves everything else as the round before left it: the value is
+    /// still what's known, and still to be handed over if it hadn't been.
+    unpublished: Option<DateTime<Utc>>,
+    /// What an item that's one among others says of a round that panicked, which
+    /// is what's read of one that panicked as it was published.
+    broke: Option<Value>,
     /// Whether nothing runs for it, so its value never changes and is said every
     /// time rather than once.
     constant: bool,
@@ -133,18 +137,26 @@ impl Kept {
             read: maxnines_protocol::time::now(),
             fresh: true,
             missed,
-            unpublished: false,
+            unpublished: None,
+            broke: None,
             constant: false,
         }
     }
 
-    /// The newest round panicked as it was published, so there's nothing new to
-    /// keep, only that it happened.
-    fn broke(&mut self) {
+    /// The newest round's result, which replaces whatever was kept of the rounds
+    /// before it.
+    fn published(&mut self, value: Value, missed: Option<Missed>) {
+        self.value = value;
         self.read = maxnines_protocol::time::now();
         self.fresh = true;
-        self.missed = Some(Missed::Panicked);
-        self.unpublished = true;
+        self.missed = missed;
+        self.unpublished = None;
+    }
+
+    /// The newest round panicked as it was published, so there's nothing new to
+    /// keep, only that it happened. What the round before left stays as it is.
+    fn broke(&mut self) {
+        self.unpublished = Some(maxnines_protocol::time::now());
     }
 }
 
@@ -154,7 +166,11 @@ struct Round {
     result: Value,
     time: DateTime<Utc>,
     missed: Option<Missed>,
+    /// Whether it panicked as it was published.
     unpublished: bool,
+    /// What its item says of a round that panicked, for one that panicked as it
+    /// was published, when its item is one among others.
+    broke: Option<Value>,
 }
 
 /// Repeats work in the background, each item on its own schedule, and keeps each
@@ -186,8 +202,15 @@ impl Background {
     /// once by the next, and the ones after keep to the schedule. `publish` turns
     /// what a round found into the item's result, and is told why there's nothing
     /// for a round that ran out of `limit` or panicked. It runs between rounds, so
-    /// it can keep what it needs from one to the next. If it panics itself, the
-    /// result stays as it was and the round counts as one that panicked.
+    /// it can keep what it needs from one to the next.
+    ///
+    /// If it panics itself, nothing is published for that round: the result stays
+    /// as it was, which is what [`Self::latest`] and [`Self::rows`] go on giving,
+    /// and is still handed over as what its own round read if it hadn't been yet.
+    /// The round that couldn't be published is handed over after it as one that
+    /// panicked. [`Self::read_or`] gives it to what it's told a missed round's
+    /// entries are. [`Self::read`] has nothing to read it from, so it says nothing
+    /// of it, unless the item was added with [`Self::repeat_one`].
     pub fn repeat<Found, Round, Work, Publish>(
         &mut self,
         every: Duration,
@@ -201,7 +224,30 @@ impl Background {
         Found: Send + 'static,
         Publish: FnMut(Result<Found, Missed>) -> Value + Send + 'static,
     {
-        self.repeat_from(every, every, limit, round, publish)
+        self.start(every, every, limit, round, publish, None)
+    }
+
+    /// As [`Self::repeat`], for an item that's one among others its collector
+    /// reads, each apart from the rest and handed over by [`Self::read`]. `broke`
+    /// is what the item says of a round that panicked, as `publish` would. A round
+    /// that panicked as it was published is read from it, so the item still has an
+    /// error for that round, on its own metrics and series. It isn't published:
+    /// the item's result stays as the round before left it.
+    pub fn repeat_one<Found, Round, Work, Publish>(
+        &mut self,
+        every: Duration,
+        limit: Option<Duration>,
+        round: Round,
+        publish: Publish,
+        broke: Value,
+    ) -> Result<()>
+    where
+        Round: FnMut() -> Work + Send + 'static,
+        Work: Future<Output = Found> + Send + 'static,
+        Found: Send + 'static,
+        Publish: FnMut(Result<Found, Missed>) -> Value + Send + 'static,
+    {
+        self.start(every, every, limit, round, publish, Some(broke))
     }
 
     /// As [`Self::repeat`], but the first round comes at a random point in
@@ -213,8 +259,28 @@ impl Background {
         first_within: Duration,
         every: Duration,
         limit: Option<Duration>,
+        round: Round,
+        publish: Publish,
+    ) -> Result<()>
+    where
+        Round: FnMut() -> Work + Send + 'static,
+        Work: Future<Output = Found> + Send + 'static,
+        Found: Send + 'static,
+        Publish: FnMut(Result<Found, Missed>) -> Value + Send + 'static,
+    {
+        self.start(first_within, every, limit, round, publish, None)
+    }
+
+    /// Adds an item and starts its rounds. `broke` is what it says of a round that
+    /// panicked, when it's one among others.
+    fn start<Found, Round, Work, Publish>(
+        &mut self,
+        first_within: Duration,
+        every: Duration,
+        limit: Option<Duration>,
         mut round: Round,
         mut publish: Publish,
+        broke: Option<Value>,
     ) -> Result<()>
     where
         Round: FnMut() -> Work + Send + 'static,
@@ -225,7 +291,10 @@ impl Background {
         let runtime = runtime()?;
         let slot = {
             let mut results = self.lock();
-            results.push(Kept::default());
+            results.push(Kept {
+                broke,
+                ..Kept::default()
+            });
             results.len() - 1
         };
         let results = self.results.clone();
@@ -255,7 +324,7 @@ impl Background {
                 let published = catch_unwind(AssertUnwindSafe(|| publish(found)));
                 let mut results = results.lock().unwrap_or_else(PoisonError::into_inner);
                 match published {
-                    Ok(value) => results[slot] = Kept::now(value, missed),
+                    Ok(value) => results[slot].published(value, missed),
                     Err(_) => {
                         error!("a background collector panicked publishing what it read");
                         results[slot].broke();
@@ -280,43 +349,59 @@ impl Background {
     /// Each round finished since this was last asked, in the order the items were
     /// added: what was published for it, when it finished, and why it found
     /// nothing if it ran out of time or panicked. Each is handed over once. An
-    /// item whose result never changes has no rounds, so it's handed over every
-    /// time, as read at `time`.
+    /// item's newest result is one, and a round after it that panicked as it was
+    /// published is another, which comes after it. An item whose result never
+    /// changes has no rounds, so it's handed over every time, as read at `time`.
     fn finished(&self, time: DateTime<Utc>) -> Vec<Round> {
-        self.lock()
-            .iter_mut()
-            .filter_map(|kept| {
-                let time = match kept.constant {
-                    true => time,
-                    false if std::mem::take(&mut kept.fresh) => kept.read,
-                    false => return None,
-                };
-                Some(Round {
+        let mut rounds = Vec::new();
+        for kept in self.lock().iter_mut() {
+            let fresh = std::mem::take(&mut kept.fresh);
+            if kept.constant || fresh {
+                rounds.push(Round {
+                    result: kept.value.clone(),
+                    time: if kept.constant { time } else { kept.read },
+                    missed: kept.missed,
+                    unpublished: false,
+                    broke: None,
+                });
+            }
+            if let Some(time) = kept.unpublished.take() {
+                rounds.push(Round {
                     result: kept.value.clone(),
                     time,
-                    missed: kept.missed,
-                    unpublished: kept.unpublished,
-                })
-            })
-            .collect()
+                    missed: Some(Missed::Panicked),
+                    unpublished: true,
+                    broke: kept.broke.clone(),
+                });
+            }
+        }
+        rounds
     }
 
     /// Each result finished since this was last asked, with when it was finished,
     /// in the order the items were added. Each is handed over once, so an item
-    /// that hasn't finished another round since has nothing here, and nor has one
-    /// whose round couldn't be published, as what it holds is the round before's.
-    /// One whose result never changes is handed over every time, as read at
-    /// `time`.
+    /// that hasn't finished another round since has nothing here. A round that
+    /// couldn't be published has no result of its own, as what its item holds is
+    /// the round before's: it's handed over as what the item says of a round that
+    /// panicked, when it was added with [`Self::repeat_one`], and has nothing here
+    /// otherwise. One whose result never changes is handed over every time, as
+    /// read at `time`.
     pub fn fresh(&self, time: DateTime<Utc>) -> Vec<(Value, DateTime<Utc>)> {
         self.finished(time)
             .into_iter()
-            .filter(|round| !round.unpublished && !round.result.is_null())
-            .map(|round| (round.result, round.time))
+            .filter_map(|round| {
+                let result = match round.unpublished {
+                    true => round.broke?,
+                    false => round.result,
+                };
+                (!result.is_null()).then_some((result, round.time))
+            })
             .collect()
     }
 
     /// What a collector's [`Collector::read`] is when asked at `time`: the entries
-    /// of each fresh result, read when it was finished.
+    /// of each fresh result, read when it was finished. A round that panicked as
+    /// it was published is read as [`Self::fresh`] says.
     ///
     /// [`Collector::read`]: maxnines_collectors::Collector::read
     pub fn read(
@@ -334,7 +419,8 @@ impl Background {
     /// round that ran out of time or panicked. That isn't a reading, so `missed`
     /// says what such a round's entries are instead, given what was published. A
     /// round that panicked as it was published is one of those too, with what was
-    /// published for the round before.
+    /// published for the round before, which is read first, as its own round's,
+    /// if it hadn't been handed over yet.
     pub fn read_or(
         &self,
         time: DateTime<Utc>,
@@ -432,6 +518,20 @@ pub mod testing {
             background
         }
 
+        /// Holding the result of one item among others that hasn't been handed
+        /// over yet, and a round after it that panicked as it was published, of
+        /// which the item says `broke`. It runs nothing.
+        pub fn unpublished_after(known: Value, broke: Value) -> Self {
+            let background = Self::new();
+            let mut kept = Kept {
+                broke: Some(broke),
+                ..Kept::now(known, None)
+            };
+            kept.broke();
+            background.lock().push(kept);
+            background
+        }
+
         /// Holding what was published for a round that found nothing, and running
         /// nothing.
         pub fn missing(published: Value, missed: Missed) -> Self {
@@ -450,6 +550,39 @@ pub mod testing {
         assert!(read.iter().all(|entry| entry.time > asked));
         assert_eq!(collector.read(asked).unwrap(), []);
         read
+    }
+
+    /// What a collector reads of a round that panicked as it was published, for an
+    /// item whose result `known` it hadn't handed over yet: that result's entries
+    /// first, as they'd be read of any round, then the entries of the round that
+    /// broke, which are what's given. All of it is handed over once, and the round
+    /// that broke speaks only for the item's own series.
+    pub fn read_after_breaking(
+        collector: &mut dyn maxnines_collectors::Collector,
+        known: &Value,
+    ) -> Vec<Entry> {
+        let asked = DateTime::UNIX_EPOCH;
+        let read = collector.read(asked).unwrap();
+        assert_eq!(collector.read(asked).unwrap(), []);
+        let before = collector.entries(known, read[0].time);
+        assert!(!before.is_empty());
+        assert!(read.starts_with(&before), "{read:?}");
+        let broke = read[before.len()..].to_vec();
+        assert!(!broke.is_empty());
+        assert!(broke.iter().all(|entry| entry.time >= read[0].time));
+        each_is_for_a_series(&broke);
+        broke
+    }
+
+    /// Why a metric and series has nothing, in what was read, when it has an error.
+    pub fn error_of<'a>(read: &'a [Entry], metric: &str, series: &[&str]) -> Option<&'a str> {
+        let entry = read
+            .iter()
+            .find(|entry| entry.metric == metric && entry.series == series)?;
+        match &entry.reading {
+            maxnines_protocol::entries::Reading::Error(why) => Some(why),
+            _ => None,
+        }
     }
 
     /// What a collector says of an item that can't run, which has no round to be
@@ -643,39 +776,42 @@ mod tests {
     }
 
     /// Rounds that each wait to be let through, giving their number, where
-    /// publishing the second panics.
-    fn breaking_as_published(background: &mut Background) -> Arc<tokio::sync::Semaphore> {
+    /// publishing the second panics. With `broke`, they're those of one item among
+    /// others, which says that of a round that panicked.
+    fn breaking_as_published(
+        background: &mut Background,
+        broke: Option<Value>,
+    ) -> Arc<tokio::sync::Semaphore> {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let (waited, rounds) = (gate.clone(), Arc::new(AtomicUsize::new(0)));
-        background
-            .repeat(
-                SHORT,
-                None,
-                move || {
-                    let (gate, rounds) = (waited.clone(), rounds.clone());
-                    async move {
-                        gate.acquire().await.unwrap().forget();
-                        rounds.fetch_add(1, Ordering::Relaxed) + 1
-                    }
-                },
-                |found| {
-                    let round = found.unwrap();
-                    assert!(round != 2, "deliberate test panic");
-                    json!(round)
-                },
-            )
-            .unwrap();
+        let round = move || {
+            let (gate, rounds) = (waited.clone(), rounds.clone());
+            async move {
+                gate.acquire().await.unwrap().forget();
+                rounds.fetch_add(1, Ordering::Relaxed) + 1
+            }
+        };
+        let publish = |found: Result<usize, Missed>| {
+            let round = found.unwrap();
+            assert!(round != 2, "deliberate test panic");
+            json!(round)
+        };
+        match broke {
+            Some(broke) => background.repeat_one(SHORT, None, round, publish, broke),
+            None => background.repeat(SHORT, None, round, publish),
+        }
+        .unwrap();
         gate
     }
 
     fn unpublished(background: &Background) -> bool {
-        background.lock()[0].unpublished
+        background.lock()[0].unpublished.is_some()
     }
 
     #[test]
     fn a_round_that_panics_as_it_is_published_is_one_that_panicked() {
         let mut background = Background::new();
-        let gate = breaking_as_published(&mut background);
+        let gate = breaking_as_published(&mut background, None);
         let entries = |result: &Value, time: DateTime<Utc>| {
             let mut entries = maxnines_collectors::entries::Entries::at(time);
             entries.read("round.number", &[], result);
@@ -713,21 +849,120 @@ mod tests {
         assert_eq!(said(&next), [Reading::Value(EntryValue::Number(3.into()))]);
     }
 
-    /// What it holds is the round before's, which was handed over already and isn't
-    /// what this round read.
+    /// What it holds is the round before's, which isn't what this round read, and
+    /// is still handed over as its own round's when it hadn't been.
     #[test]
     fn a_round_that_panics_as_it_is_published_has_no_result_to_hand_over() {
         let mut background = Background::new();
-        let gate = breaking_as_published(&mut background);
-        gate.add_permits(2);
+        let gate = breaking_as_published(&mut background, None);
+        gate.add_permits(1);
+        wait_until(|| background.latest()[0] == json!(1));
+        let finished = maxnines_protocol::time::now();
+        gate.add_permits(1);
         wait_until(|| unpublished(&background));
+        let fresh = background.fresh(asked());
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].0, json!(1));
+        // When its own round finished, not when the next one broke.
+        assert!(fresh[0].1 <= finished);
+        // Neither is handed over again.
         assert_eq!(background.fresh(asked()), []);
+        assert!(!unpublished(&background));
 
         gate.add_permits(1);
         wait_until(|| background.latest()[0] == json!(3));
         let fresh = background.fresh(asked());
         assert_eq!(fresh.len(), 1);
         assert_eq!(fresh[0].0, json!(3));
+    }
+
+    /// The result before it is its own round's reading, and the round that broke is
+    /// one that panicked, after it.
+    #[test]
+    fn a_result_not_handed_over_yet_is_read_before_the_round_that_broke_after_it() {
+        let mut background = Background::new();
+        let gate = breaking_as_published(&mut background, None);
+        let entries = |result: &Value, time: DateTime<Utc>| {
+            let mut entries = maxnines_collectors::entries::Entries::at(time);
+            entries.read("round.number", &[], result);
+            entries.done()
+        };
+        let missed = |published: &Value, why: Missed, time: DateTime<Utc>| {
+            assert_eq!(published, &json!(1));
+            assert_eq!(why, Missed::Panicked);
+            maxnines_collectors::entries::failed(&["round.number"], time, "broke")
+        };
+
+        gate.add_permits(2);
+        wait_until(|| unpublished(&background));
+        let read = background.read_or(asked(), entries, missed);
+        let said: Vec<Reading> = read.iter().map(|entry| entry.reading.clone()).collect();
+        assert_eq!(
+            said,
+            [
+                Reading::Value(EntryValue::Number(1.into())),
+                Reading::Error("broke".to_string()),
+            ]
+        );
+        assert!(read[0].time <= read[1].time);
+        assert_eq!(background.read_or(asked(), entries, missed), []);
+    }
+
+    /// One item among others has no entry that speaks for it but its own, so the
+    /// round that broke is read from what the item says of a round that panicked.
+    #[test]
+    fn one_among_others_says_a_round_that_panics_as_it_is_published_panicked() {
+        let mut background = Background::new();
+        let gate = breaking_as_published(&mut background, Some(json!("broke")));
+        let other = gated(&mut background);
+        let entries = |result: &Value, time: DateTime<Utc>| {
+            let mut entries = maxnines_collectors::entries::Entries::at(time);
+            entries.read("round.said", &["item"], result);
+            entries.done()
+        };
+        let said = |read: &[Entry]| -> Vec<Reading> {
+            read.iter().map(|entry| entry.reading.clone()).collect()
+        };
+
+        gate.add_permits(2);
+        wait_until(|| unpublished(&background));
+        // What's known, and so today's message, is still what the round before
+        // found.
+        assert_eq!(background.latest(), [json!(1), Value::Null]);
+        assert_eq!(background.rows(), json!([1]));
+        let read = background.read(asked(), entries);
+        assert_eq!(
+            said(&read),
+            [
+                Reading::Value(EntryValue::Number(1.into())),
+                Reading::Value(EntryValue::Text("broke".to_string())),
+            ]
+        );
+        assert!(read[0].time <= read[1].time);
+        assert_eq!(background.read(asked(), entries), []);
+        assert_eq!(background.latest()[0], json!(1));
+
+        // A round that breaks after its result was handed over is said alone, and
+        // the others' rounds are their own.
+        let mut background = Background::new();
+        let gate = breaking_as_published(&mut background, Some(json!("broke")));
+        gate.add_permits(1);
+        wait_until(|| background.latest()[0] == json!(1));
+        assert_eq!(background.read(asked(), entries).len(), 1);
+        gate.add_permits(1);
+        wait_until(|| unpublished(&background));
+        let read = background.read(asked(), entries);
+        assert_eq!(
+            said(&read),
+            [Reading::Value(EntryValue::Text("broke".to_string()))]
+        );
+
+        // The next round is published as usual, in place of both.
+        gate.add_permits(1);
+        wait_until(|| background.latest()[0] == json!(3));
+        let read = background.read(asked(), entries);
+        assert_eq!(said(&read), [Reading::Value(EntryValue::Number(3.into()))]);
+        drop(other);
     }
 
     #[test]

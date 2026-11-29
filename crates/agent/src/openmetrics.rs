@@ -154,7 +154,10 @@ impl OpenMetricsCollector {
             // the total it was worked out from beside it.
             let mut totals = Totals::default();
             let read = page.clone();
-            background.repeat(
+            // A page that couldn't be read is its own row alone, which is the same
+            // whatever was read of it before.
+            let panicked = Value::Array(page.failed(FAILED_UNEXPECTEDLY));
+            background.repeat_one(
                 interval,
                 Some(TIMEOUT),
                 move || {
@@ -170,6 +173,7 @@ impl OpenMetricsCollector {
                     });
                     Value::Array(totals.settle_with_totals(rows))
                 },
+                panicked,
             )?;
         }
         // Pages a rule asked for that the agent's config doesn't have, which say so
@@ -287,7 +291,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::background::testing::{each_is_for_a_series, read_every_time, read_once};
+    use crate::background::testing::{
+        each_is_for_a_series, error_of, read_after_breaking, read_every_time, read_once,
+    };
 
     /// A page that answers every request with the body the test has moved it on to.
     struct Served {
@@ -518,6 +524,44 @@ mod tests {
         assert_eq!(read.len(), 4 + 4);
         each_is_for_a_series(&read);
         every_entry_is_for_its_metrics(&collector, &read);
+    }
+
+    /// Nothing was published for it, so the page's rows are still the read
+    /// before's, which is handed over too if it hadn't been.
+    #[test]
+    fn a_read_that_panics_as_it_is_published_is_an_error_on_what_the_page_says() {
+        let known = json!([
+            { "name": "app:9100", "up": 1, "dropped": 0 },
+            { "name": "app:9100 queue", "value": 1.5 },
+        ]);
+        let page = Page::new("http://app:9100/metrics".to_string(), &[], 10, None);
+        let broke = Value::Array(page.failed(FAILED_UNEXPECTEDLY));
+        assert_eq!(broke[0]["name"], "app:9100");
+        let mut collector = OpenMetricsCollector {
+            background: Background::unpublished_after(known.clone(), broke),
+        };
+        assert_eq!(collector.collect().unwrap(), known);
+        let broke = read_after_breaking(&mut collector, &known);
+        every_metric_has_an_entry(&collector, &broke);
+        assert_eq!(broke.len(), OPENMETRICS.len());
+        assert_eq!(
+            broke[0].reading,
+            maxnines_protocol::entries::Reading::Value(
+                maxnines_protocol::entries::EntryValue::Bool(false)
+            )
+        );
+        // Which the page's own series speaks for, the lines it gave before too.
+        for metric in [
+            "openmetrics.dropped",
+            "openmetrics.value",
+            "openmetrics.total",
+        ] {
+            assert_eq!(
+                error_of(&broke, metric, &["app:9100"]),
+                Some(FAILED_UNEXPECTEDLY),
+                "{metric}"
+            );
+        }
     }
 
     #[test]

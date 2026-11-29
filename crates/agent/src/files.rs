@@ -64,12 +64,14 @@ impl FileCollector {
                 busy: Arc::default(),
             });
             let late = timed_out(&watched);
-            let broke = json!({ "path": watched.path, "error": FAILED_UNEXPECTEDLY });
-            background.repeat(
+            let broke = panicked(&watched.path);
+            let said = broke.clone();
+            background.repeat_one(
                 interval,
                 Some(TIMEOUT),
                 move || check_path(watched.clone()),
                 move |found| found.unwrap_or_else(|missed| missed.pick(&late, &broke)),
+                said,
             )?;
         }
         Ok(Self { background })
@@ -125,6 +127,12 @@ const FILE_FIELDS: [(&str, &str); 5] = [
 /// so it has no `exists` value, and an alert on it holds its state.
 fn timed_out(watched: &WatchedPath) -> Value {
     json!({ "path": watched.path, "error": "timed out" })
+}
+
+/// A look that panicked says no more about the path than one that ran out of
+/// time does.
+fn panicked(path: &str) -> Value {
+    json!({ "path": path, "error": FAILED_UNEXPECTEDLY })
 }
 
 fn age_secs(metadata: &Metadata, now: DateTime<Utc>) -> Option<f64> {
@@ -190,7 +198,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::background::testing::{each_is_for_a_series, read_once};
+    use crate::background::testing::{
+        each_is_for_a_series, error_of, read_after_breaking, read_once,
+    };
 
     const FILE_METRICS: [&str; 5] = maxnines_protocol::descriptions::names_of(&FILE);
 
@@ -274,6 +284,27 @@ mod tests {
         assert_eq!(read.len(), 2 * FILE_METRICS.len());
         each_is_for_a_series(&read);
         every_entry_is_for_its_metrics(&collector, &read);
+    }
+
+    /// Nothing was published for it, so the path's row is still the look before's,
+    /// which is handed over too if it hadn't been.
+    #[test]
+    fn a_look_that_panics_as_it_is_published_is_an_error_on_the_paths_metrics() {
+        let known = json!({ "path": "/srv/nope", "exists": 0 });
+        let mut collector = FileCollector {
+            background: Background::unpublished_after(known.clone(), panicked("/srv/nope")),
+        };
+        assert_eq!(collector.collect().unwrap(), json!([known]));
+        let broke = read_after_breaking(&mut collector, &known);
+        every_entry_is_for_its_metrics(&collector, &broke);
+        assert_eq!(broke.len(), FILE_METRICS.len());
+        for metric in FILE_METRICS {
+            assert_eq!(
+                error_of(&broke, metric, &["/srv/nope"]),
+                Some(FAILED_UNEXPECTEDLY),
+                "{metric}"
+            );
+        }
     }
 
     #[test]

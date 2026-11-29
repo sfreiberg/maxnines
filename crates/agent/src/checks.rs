@@ -262,7 +262,8 @@ impl CheckCollector {
             let broke = failed_report(&check, FAILED_UNEXPECTEDLY);
             let (every, limit) = (every(check.interval, interval), limit(&check) + GRACE);
             let check = Arc::new((check, credentials));
-            background.repeat(
+            let panicked = broke.clone();
+            background.repeat_one(
                 every,
                 Some(limit),
                 move || {
@@ -270,6 +271,7 @@ impl CheckCollector {
                     async move { run_signed_in(&check.0, check.1.as_ref()).await }
                 },
                 move |found| found.unwrap_or_else(|missed| missed.pick(&late, &broke)),
+                panicked,
             )?;
         }
         Ok(Self { background })
@@ -437,7 +439,7 @@ mod tests {
     use maxnines_collectors::entries::testing::{every_entry_is_for_its_metrics, said, time};
 
     use super::*;
-    use crate::background::testing::{each_is_for_a_series, read_once};
+    use crate::background::testing::{each_is_for_a_series, read_after_breaking, read_once};
 
     /// Every metric a check has: those read as they are, then the share of its
     /// memory Memcached uses, which is worked out.
@@ -677,6 +679,39 @@ mod tests {
         assert_eq!(site[2], (of("check.error"), json!(FAILED_UNEXPECTEDLY)));
         each_is_for_a_series(&entries);
         every_entry_is_for_its_metrics(&collector, &entries);
+    }
+
+    /// Nothing was published for it, so the check's row is still the run before's,
+    /// which is handed over too if it hadn't been. As with any run that panicked,
+    /// the check is down and its error says why.
+    #[test]
+    fn a_run_that_panics_as_it_is_published_says_the_check_failed_unexpectedly() {
+        let web = Check::new("site", CheckKind::Http, "https://example.com/");
+        let known = json!({ "name": "site", "kind": "http", "up": 1, "status": 200 });
+        let mut collector = CheckCollector {
+            background: Background::unpublished_after(
+                known.clone(),
+                failed_report(&web, FAILED_UNEXPECTEDLY),
+            ),
+        };
+        assert_eq!(collector.collect().unwrap(), json!([known]));
+        let broke = read_after_breaking(&mut collector, &known);
+        every_entry_is_for_its_metrics(&collector, &broke);
+        // The metrics of its kind, as the run before said, each under its name.
+        let metrics = |read: &[Entry]| -> Vec<String> {
+            read.iter().map(|entry| entry.metric.clone()).collect()
+        };
+        assert_eq!(metrics(&broke), metrics(&collector.entries(&known, time())));
+        assert!(broke.iter().all(|entry| entry.series == ["site"]));
+        let value = |metric: &str| {
+            let entry = broke.iter().find(|entry| entry.metric == metric).unwrap();
+            match &entry.reading {
+                maxnines_protocol::entries::Reading::Value(value) => json!(value),
+                other => panic!("{metric}: {other:?}"),
+            }
+        };
+        assert_eq!(value("check.up"), json!(false));
+        assert_eq!(value("check.error"), json!(FAILED_UNEXPECTEDLY));
     }
 
     #[test]

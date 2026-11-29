@@ -119,7 +119,8 @@ impl CommandCollector {
             let late = Value::Array(Outcome::problem(&Failure::TimedOut.to_string()).report(&name));
             let broke = Value::Array(Outcome::problem(FAILED_UNEXPECTEDLY).report(&name));
             let limit = command.limit();
-            background.repeat(
+            let panicked = broke.clone();
+            background.repeat_one(
                 interval,
                 Some(limit + GRACE),
                 move || {
@@ -130,6 +131,7 @@ impl CommandCollector {
                     Ok(outcome) => Value::Array(outcome.report(&name)),
                     Err(missed) => missed.pick(&late, &broke),
                 },
+                panicked,
             )?;
         }
         Ok(Self { background })
@@ -406,7 +408,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::background::testing::{each_is_for_a_series, read_every_time, read_once};
+    use crate::background::testing::{
+        each_is_for_a_series, error_of, read_after_breaking, read_every_time, read_once,
+    };
 
     /// Running nothing, so no program is started.
     fn running_nothing() -> CommandCollector {
@@ -501,6 +505,53 @@ mod tests {
         assert_eq!(read.len(), 4 + 4);
         each_is_for_a_series(&read);
         every_entry_is_for_its_metrics(&collector, &read);
+    }
+
+    /// Nothing was published for it, so the plugin's items are still the run
+    /// before's, which is handed over too if it hadn't been.
+    #[test]
+    fn a_run_that_panics_as_it_is_published_is_an_error_on_the_plugins_values() {
+        let worked = Outcome {
+            status: OK,
+            message: "LOAD OK".to_string(),
+            values: BTreeMap::from([("load1".to_string(), 0.5)]),
+            failed: false,
+        };
+        let known = Value::Array(worked.report("load"));
+        let broke = Value::Array(Outcome::problem(FAILED_UNEXPECTEDLY).report("load"));
+        let mut collector = CommandCollector {
+            background: Background::unpublished_after(known.clone(), broke),
+        };
+        assert_eq!(collector.collect().unwrap(), known);
+        let broke = read_after_breaking(&mut collector, &known);
+        every_metric_has_an_entry(&collector, &broke);
+        // Which the plugin's own series speaks for, the value it gave before too.
+        assert_eq!(
+            error_of(&broke, "command.value", &["load"]),
+            Some(FAILED_UNEXPECTEDLY)
+        );
+        let of = |name: &str| name.to_string();
+        assert_eq!(
+            read_values(&broke)[..3],
+            [
+                (of("command.status"), json!(UNKNOWN)),
+                (of("command.ok"), json!(false)),
+                (of("command.message"), json!(FAILED_UNEXPECTEDLY)),
+            ]
+        );
+    }
+
+    /// Each entry's metric and what it says, whenever it was read.
+    fn read_values(read: &[Entry]) -> Vec<(String, Value)> {
+        read.iter()
+            .map(|entry| {
+                let value = match &entry.reading {
+                    maxnines_protocol::entries::Reading::Value(value) => json!(value),
+                    _ => Value::Null,
+                };
+                (entry.metric.clone(), value)
+            })
+            .collect()
     }
 
     #[test]

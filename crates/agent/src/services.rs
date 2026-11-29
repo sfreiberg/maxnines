@@ -37,7 +37,8 @@ impl ServiceCollector {
             let broke = report(&name, Status::unknown(FAILED_UNEXPECTEDLY));
             let watched = Arc::new(Watched::new(name));
             let reported = watched.clone();
-            background.repeat(
+            let panicked = broke.clone();
+            background.repeat_one(
                 interval,
                 Some(TIMEOUT),
                 move || {
@@ -50,6 +51,7 @@ impl ServiceCollector {
                         |status| report(&reported.name, status),
                     )
                 },
+                panicked,
             )?;
         }
         Ok(Self { background })
@@ -336,7 +338,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::background::testing::{each_is_for_a_series, read_once};
+    use crate::background::testing::{
+        each_is_for_a_series, error_of, read_after_breaking, read_once,
+    };
 
     /// Watching nothing, so nothing is asked of the service manager.
     fn watching_nothing() -> ServiceCollector {
@@ -399,6 +403,28 @@ mod tests {
         every_entry_is_for_its_metrics(&collector, &read);
         let series: Vec<&str> = read.iter().map(|entry| entry.series[0].as_str()).collect();
         assert_eq!(series, ["nginx", "nginx", "sshd", "sshd"]);
+    }
+
+    /// Nothing was published for it, so the service's row is still the answer
+    /// before's, which is handed over too if it hadn't been.
+    #[test]
+    fn an_answer_that_panics_as_it_is_published_is_an_error_on_the_services_metrics() {
+        let known = report("nginx", Status::running("active"));
+        let broke = report("nginx", Status::unknown(FAILED_UNEXPECTEDLY));
+        let mut collector = ServiceCollector {
+            background: Background::unpublished_after(known.clone(), broke),
+        };
+        assert_eq!(collector.collect().unwrap(), json!([known]));
+        let broke = read_after_breaking(&mut collector, &known);
+        every_entry_is_for_its_metrics(&collector, &broke);
+        assert_eq!(broke.len(), SERVICE_METRICS.len());
+        for metric in SERVICE_METRICS {
+            assert_eq!(
+                error_of(&broke, metric, &["nginx"]),
+                Some(FAILED_UNEXPECTEDLY),
+                "{metric}"
+            );
+        }
     }
 
     #[test]

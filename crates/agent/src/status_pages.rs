@@ -397,7 +397,8 @@ impl StatusPageCollector {
             });
             let label = page.label.clone();
             let mut totals = Totals::default();
-            background.repeat(
+            let panicked = failed(&label, FAILED_UNEXPECTEDLY);
+            background.repeat_one(
                 interval,
                 Some(TIMEOUT),
                 move || read_page(page.clone()),
@@ -408,6 +409,7 @@ impl StatusPageCollector {
                         read.unwrap_or_else(|why| Err(missed(why).to_string())),
                     )
                 },
+                panicked,
             )?;
         }
         Ok(Self {
@@ -454,7 +456,9 @@ mod tests {
     };
 
     use super::*;
-    use crate::background::testing::{each_is_for_a_series, read_once};
+    use crate::background::testing::{
+        each_is_for_a_series, error_of, read_after_breaking, read_once,
+    };
 
     /// A collector of one software's pages that reads none, so nothing is asked
     /// for. Made with no addresses, it would ask for the usual one.
@@ -717,6 +721,36 @@ mod tests {
         assert_eq!(read.len(), 2 * Software::Nginx.descriptions().len());
         each_is_for_a_series(&read);
         every_entry_is_for_its_metrics(&collector, &read);
+    }
+
+    /// Nothing was published for it, so the page's row is still the read before's,
+    /// which is handed over too if it hadn't been.
+    #[test]
+    fn a_read_that_panics_as_it_is_published_is_an_error_on_what_the_page_says() {
+        let known = Totals::default().row("a", read_nginx(NGINX).map_err(str::to_string));
+        let mut collector = StatusPageCollector {
+            software: Software::Nginx,
+            background: Background::unpublished_after(
+                known.clone(),
+                failed("a", FAILED_UNEXPECTEDLY),
+            ),
+        };
+        assert_eq!(collector.collect().unwrap(), json!([known]));
+        let broke = read_after_breaking(&mut collector, &known);
+        every_metric_has_an_entry(&collector, &broke);
+        assert_eq!(
+            broke[0].reading,
+            maxnines_protocol::entries::Reading::Value(
+                maxnines_protocol::entries::EntryValue::Bool(false)
+            )
+        );
+        for (metric, _) in Software::Nginx.fields() {
+            assert_eq!(
+                error_of(&broke, metric, &["a"]),
+                Some(FAILED_UNEXPECTEDLY),
+                "{metric}"
+            );
+        }
     }
 
     #[test]
