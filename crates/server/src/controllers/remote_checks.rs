@@ -27,7 +27,7 @@ use crate::check_history;
 use crate::heartbeats;
 use crate::host_filter;
 use crate::metric_charts::{self, Chart, Frame};
-use crate::metrics::{self, Metric, Reading, Series, SeriesResult, Source, TimeRange, Unit};
+use crate::metrics::{self, Metric, Series, SeriesResult, TimeRange, Unit};
 use crate::registration::HostState;
 use crate::remote_checks::{RemoteCheck, RemoteCheckInput, SignIn, SignInWith};
 use crate::roles::Role;
@@ -576,18 +576,6 @@ const PHASES: [(&str, &str); 8] = [
 /// Whether a check of `kind` can report `metric`: whether it reads only what any
 /// kind reports, or what this kind reports of its own.
 fn can_report(metric: &Metric, kind: CheckKind) -> bool {
-    let read = |reading: &Reading| match *reading {
-        Reading::Field(field) | Reading::Rate(field) => vec![field],
-        Reading::Percent { part, whole } => vec![part, whole],
-    };
-    let fields = match &metric.source {
-        Source::Items { reading, .. } | Source::Entries(reading) => read(reading),
-        Source::Fields(fields) => fields
-            .iter()
-            .flat_map(|(_, reading)| read(reading))
-            .collect(),
-        Source::Labelled(_) => Vec::new(),
-    };
     // What only some kinds report, worked out once.
     static SOME_KINDS_OWN: LazyLock<BTreeSet<&str>> = LazyLock::new(|| {
         CheckKind::KNOWN
@@ -595,10 +583,10 @@ fn can_report(metric: &Metric, kind: CheckKind) -> bool {
             .flat_map(|kind| kind.reports().iter().copied())
             .collect()
     });
-    fields.iter().all(|field| {
-        let field = field.trim_start_matches("$.");
-        !SOME_KINDS_OWN.contains(field) || kind.reports().contains(&field)
-    })
+    metric
+        .fields()
+        .into_iter()
+        .all(|field| !SOME_KINDS_OWN.contains(field) || kind.reports().contains(&field))
 }
 
 /// A chart on a check's page.
@@ -1350,17 +1338,7 @@ mod tests {
             .collect();
         for kind in CheckKind::KNOWN {
             for field in kind.reports() {
-                let read = |metric: &&Arc<Metric>| {
-                    let Source::Items { reading, .. } = &metric.source else {
-                        return false;
-                    };
-                    match *reading {
-                        Reading::Field(read) | Reading::Rate(read) => read == format!("$.{field}"),
-                        Reading::Percent { part, whole } => {
-                            [part, whole].contains(&format!("$.{field}").as_str())
-                        }
-                    }
-                };
+                let read = |metric: &&Arc<Metric>| metric.fields().contains(field);
                 // The ping's spread is only shown on its page, not charted.
                 if !field.starts_with("rtt_") {
                     assert!(

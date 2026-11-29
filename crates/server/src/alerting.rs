@@ -15,7 +15,7 @@ use crate::alert_conditions::{Conditions, MetricUse, Names, Scope};
 use crate::calculations::{Calculation, Question};
 use crate::catalog::Catalog;
 use crate::channels;
-use crate::metrics::{INSTANCE_LABEL, Metric, Source, Unit};
+use crate::metrics::{INSTANCE_LABEL, Metric, Unit};
 use crate::times::Timestamp;
 
 /// Why an alert ends when its rule goes, however it goes.
@@ -584,11 +584,12 @@ impl AlertRuleInput {
         let mut metrics = Vec::new();
         for used in conditions.uses() {
             let example = conditions.format(&used.metric, 50.0);
-            let value = match &used.metric.source {
-                Source::Fields(fields) if used.bracketed => Value::Object(
-                    fields
+            let fixed = used.metric.fixed_series();
+            let value = match fixed.is_empty() {
+                false if used.bracketed => Value::Object(
+                    fixed
                         .iter()
-                        .map(|(name, _)| (name.to_string(), json!(example)))
+                        .map(|name| (name.to_string(), json!(example)))
                         .collect(),
                 ),
                 _ if used.bracketed => Value::Object(

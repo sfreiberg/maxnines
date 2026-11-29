@@ -2407,6 +2407,60 @@ impl Metric {
         }
     }
 
+    /// The names of its series, in the catalog's order, for a metric with a fixed
+    /// set of them, or none for any other.
+    pub fn fixed_series(&self) -> Vec<&'static str> {
+        match &self.source {
+            Source::Fields(fields) => fields.iter().map(|(name, _)| *name).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether its one series is stored without a name, and so is called what the
+    /// metric is wherever it's shown.
+    pub fn named_by_title(&self) -> bool {
+        matches!(self.source, Source::Labelled(_)) && self.is_single()
+    }
+
+    /// What names each of its series in what its collector sends, for a metric
+    /// with a series for each item there: the field of an item that holds its
+    /// name, or nothing where the items are a map's and named by its keys.
+    pub fn item_name(&self) -> Option<&'static str> {
+        match &self.source {
+            Source::Items { name, .. } => Some(name),
+            Source::Entries(_) => Some(""),
+            Source::Fields(_) | Source::Labelled(_) => None,
+        }
+    }
+
+    /// Whether it's shown as how fast a count changes each second.
+    pub fn is_rate(&self) -> bool {
+        let rate = |reading: &Reading| matches!(reading, Reading::Rate(_));
+        match &self.source {
+            Source::Fields(fields) => fields.iter().any(|(_, reading)| rate(reading)),
+            Source::Items { reading, .. } | Source::Entries(reading) => rate(reading),
+            Source::Labelled(labelled) => labelled.total,
+        }
+    }
+
+    /// The fields it's read from, of what its collector sends for one item or for
+    /// the host.
+    pub fn fields(&self) -> Vec<&str> {
+        let read = |reading: &Reading| match *reading {
+            Reading::Field(field) | Reading::Rate(field) => vec![field],
+            Reading::Percent { part, whole } => vec![part, whole],
+        };
+        let paths = match &self.source {
+            Source::Fields(fields) => fields.iter().flat_map(|(_, one)| read(one)).collect(),
+            Source::Items { reading, .. } | Source::Entries(reading) => read(reading),
+            Source::Labelled(labelled) => vec![labelled.field.as_str()],
+        };
+        paths
+            .into_iter()
+            .map(|path| path.trim_start_matches("$."))
+            .collect()
+    }
+
     /// A value as people read it, in its unit, with yes or no for a flag.
     pub fn format(&self, value: f64) -> String {
         match self.kind {
@@ -2627,8 +2681,7 @@ impl Metrics {
     ) -> Result<SeriesResult> {
         // A template's one series for the whole host is stored without a name, and
         // shown with the metric's.
-        let single = matches!(metric.source, Source::Labelled(_)) && metric.is_single();
-        let stored = if single && name == metric.title {
+        let stored = if metric.named_by_title() && name == metric.title {
             ""
         } else {
             name
@@ -2667,7 +2720,7 @@ impl Metrics {
             .sort_by_key(|series| metric.position(&series.name));
         // A template's metric with one series for the whole host has nothing to
         // name it by, so it's called what the metric is, as the built-in ones are.
-        if matches!(metric.source, Source::Labelled(_)) && metric.is_single() {
+        if metric.named_by_title() {
             for series in &mut result.series {
                 if series.name.is_empty() {
                     series.name = metric.title.clone();

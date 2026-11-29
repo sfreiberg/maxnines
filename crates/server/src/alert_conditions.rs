@@ -20,7 +20,7 @@ use chrono::TimeDelta;
 
 use crate::catalog::Catalog;
 use crate::cel_env::{FUNCTIONS, add_sums, fraction_sum};
-use crate::metrics::{self, Kind, Metric, Source, Unit};
+use crate::metrics::{self, Kind, Metric, Unit};
 
 /// What the database column holds, with room to spare for anyone's condition.
 pub const MAX_CONDITION_LEN: usize = 2000;
@@ -369,12 +369,13 @@ impl Reader<'_> {
             Expr::Call(call) if bracketed => string_literal(&call.args[1].expr),
             _ => None,
         };
-        if let (Source::Fields(fields), Some(picked)) = (&metric.source, &picked) {
+        let fixed = metric.fixed_series();
+        if let (false, Some(picked)) = (fixed.is_empty(), &picked) {
             ensure!(
-                fields.iter().any(|(field, _)| field == picked),
+                fixed.contains(&picked.as_str()),
                 "{} has no series called {picked:?}: it has {}",
                 metric.name,
-                parts_of(fields)
+                parts_of(&fixed)
             );
         }
         let bound = Expr::Ident(if forecast {
@@ -440,8 +441,8 @@ fn is_index(call: &CallExpr) -> bool {
 }
 
 /// A metric's fixed series, for saying which there are.
-fn parts_of(fields: &[(&str, metrics::Reading)]) -> String {
-    let names: Vec<String> = fields.iter().map(|(name, _)| format!("'{name}'")).collect();
+fn parts_of(series: &[&str]) -> String {
+    let names: Vec<String> = series.iter().map(|name| format!("'{name}'")).collect();
     names.join(", ")
 }
 
@@ -806,14 +807,12 @@ enum SeriesKind<'a> {
 }
 
 fn series_kind(metric: &Metric) -> Option<SeriesKind<'_>> {
-    match &metric.source {
-        Source::Fields(_) => None,
-        Source::Items { name, .. } => Some(SeriesKind::Named(&metric.collector, name)),
-        Source::Entries(_) => Some(SeriesKind::Named(&metric.collector, "")),
-        Source::Labelled(labelled) if labelled.labels.is_empty() => None,
-        Source::Labelled(labelled) => {
-            Some(SeriesKind::Labelled(&metric.collector, &labelled.labels))
-        }
+    if let Some(name) = metric.item_name() {
+        return Some(SeriesKind::Named(&metric.collector, name));
+    }
+    match metric.labels() {
+        [] => None,
+        labels => Some(SeriesKind::Labelled(&metric.collector, labels)),
     }
 }
 
@@ -1017,13 +1016,11 @@ impl Conditions {
         let uses: Vec<&MetricUse> = self.uses().collect();
         for used in &uses {
             let name = &used.written;
-            if let (Source::Fields(fields), false) = (&used.metric.source, used.bracketed)
-                && fields.len() > 1
-            {
+            let fixed = used.metric.fixed_series();
+            if let (false, [first, _, ..]) = (used.bracketed, fixed.as_slice()) {
                 bail!(
-                    "{name} has several series, so pick one with brackets, like {name}['{}']: it has {}",
-                    fields[0].0,
-                    parts_of(fields)
+                    "{name} has several series, so pick one with brackets, like {name}['{first}']: it has {}",
+                    parts_of(&fixed)
                 );
             }
             let both = uses.iter().any(|other| {
@@ -1116,9 +1113,7 @@ impl Conditions {
         for used in self.uses() {
             let names = picked.entry(&used.metric.name).or_default();
             names.extend(used.picked.clone());
-            if let Source::Fields(fields) = &used.metric.source {
-                names.extend(fields.iter().map(|(name, _)| name.to_string()));
-            }
+            names.extend(used.metric.fixed_series().into_iter().map(str::to_string));
         }
         let sample = 50.0;
         let values = |used: &MetricUse| -> BTreeMap<String, f64> {

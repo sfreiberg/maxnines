@@ -14,7 +14,6 @@ use serde::Serialize;
 use crate::alert_conditions::Variable;
 use crate::app_state::AppState;
 use crate::catalog::Catalog;
-use crate::metrics::Source;
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/conditions/suggestions", get(show))
@@ -208,10 +207,7 @@ pub fn suggestions(catalog: &Catalog, facts: Vec<String>) -> Suggestions {
             .map(|metric| MetricSuggestion {
                 name: metric.name.clone(),
                 title: metric.title.clone(),
-                series: match &metric.source {
-                    Source::Fields(fields) => fields.iter().map(|(name, _)| *name).collect(),
-                    _ => Vec::new(),
-                },
+                series: metric.fixed_series(),
             })
             .collect(),
         facts,

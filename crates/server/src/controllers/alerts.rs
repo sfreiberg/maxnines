@@ -19,7 +19,6 @@ use crate::alerting::{Alert, DeliveryProblem, Severity};
 use crate::app_state::AppState;
 use crate::events::{EventKind, TimelineEvent};
 use crate::metric_charts::{self, Frame};
-use crate::metrics::Source;
 use crate::registration::short_id;
 use crate::remote_checks::{FLEET_HOST_ID, LOCAL_HOST_ID};
 use crate::silences::{self, ActiveSilences};
@@ -240,12 +239,11 @@ async fn show(
 
     let zone = viewer_zone();
     let chart = watched.as_ref().map(|watched| {
-        let title = match watched.metric.source {
-            Source::Fields([_]) => watched.metric.title.to_string(),
-            _ => match &alert.series {
-                Some(series) => format!("{} ({series})", watched.metric.title),
-                None => watched.metric.title.clone(),
-            },
+        let title = match &alert.series {
+            Some(series) if watched.metric.fixed_series().len() != 1 => {
+                format!("{} ({series})", watched.metric.title)
+            }
+            _ => watched.metric.title.clone(),
         };
         let levels: Vec<(&'static str, f64)> = watched
             .rule

@@ -18,7 +18,7 @@ use resvg::{tiny_skia, usvg};
 use crate::alerting::{Alert, AlertRule, Severity, clean};
 use crate::calculations::{self, Grouping, Sources};
 use crate::metric_charts::{self, Frame, MAX_SERIES, Marked};
-use crate::metrics::{Metric, Metrics, SeriesResult, Source, TimeRange, Unit};
+use crate::metrics::{Metric, Metrics, SeriesResult, TimeRange, Unit};
 use crate::models::Database;
 use crate::registration::Registry;
 use crate::times::Timestamp;
@@ -200,12 +200,11 @@ fn xml(text: &str) -> String {
 
 /// What the alert watches, in a few words.
 fn heading(alert: &Alert, metric: &Metric) -> String {
-    let watched = match metric.source {
-        Source::Fields([_]) => metric.title.to_string(),
-        _ => match &alert.series {
-            Some(series) => format!("{} ({series})", metric.title),
-            None => metric.title.to_string(),
-        },
+    let watched = match &alert.series {
+        Some(series) if metric.fixed_series().len() != 1 => {
+            format!("{} ({series})", metric.title)
+        }
+        _ => metric.title.to_string(),
     };
     format!("{watched} on {}", alert.hostname)
 }

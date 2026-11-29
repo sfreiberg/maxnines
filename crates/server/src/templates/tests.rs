@@ -99,10 +99,7 @@ fn a_template_knows_its_own_metrics_and_what_they_are() {
     assert_eq!(unit("temp_written"), Unit::BytesPerSecond);
     assert_eq!(unit("transactions"), Unit::PerSecond);
     assert_eq!(unit("connections"), Unit::Number);
-    let total = |name: &str| match &postgres[name].source {
-        Source::Labelled(labelled) => labelled.total,
-        _ => panic!("{name} isn't a template's"),
-    };
+    let total = |name: &str| postgres[name].is_rate();
     assert!(total("transactions") && !total("connections"));
     assert_eq!(
         postgres["connections_used"].description.as_deref(),
