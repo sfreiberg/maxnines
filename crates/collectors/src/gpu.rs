@@ -5,7 +5,6 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use maxnines_protocol::descriptions::{Description, names_of};
 use maxnines_protocol::entries::Entry;
-use serde_json::{Value, json};
 
 use crate::Collector;
 use crate::descriptions::GPU;
@@ -73,38 +72,25 @@ impl Collector for GpuCollector {
         "gpu"
     }
 
-    fn collect(&mut self) -> Result<Value> {
-        let gpus = named_apart(platform::readings())
-            .into_iter()
-            .map(|gpu| {
-                json!({
-                    "name": gpu.name,
-                    "usage_percent": gpu.usage_percent,
-                    "memory_used_bytes": gpu.memory_used_bytes,
-                })
-            })
-            .collect();
-        Ok(Value::Array(gpus))
-    }
-
     fn descriptions(&self) -> &'static [Description] {
         &GPU
     }
 
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time, &GPU);
-        entries.items(output, "name", &GPU_FIELDS);
-        // A host whose GPUs say nothing has nothing for either.
-        entries.fill(&GPU_METRICS);
-        entries.done()
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+        Ok(gpu_entries(&named_apart(platform::readings()), time))
     }
 }
 
-/// A GPU's metrics, and what each is read from.
-const GPU_FIELDS: [(&str, &str); 2] = [
-    ("gpu.usage", "usage_percent"),
-    ("gpu.memory", "memory_used_bytes"),
-];
+fn gpu_entries(gpus: &[Reading], time: DateTime<Utc>) -> Vec<Entry> {
+    let mut entries = Entries::at(time, &GPU);
+    for gpu in gpus {
+        entries.number("gpu.usage", &[&gpu.name], gpu.usage_percent);
+        entries.count("gpu.memory", &[&gpu.name], gpu.memory_used_bytes);
+    }
+    // A host whose GPUs say nothing has nothing for either.
+    entries.fill(&GPU_METRICS);
+    entries.done()
+}
 
 const GPU_METRICS: [&str; 2] = names_of(&GPU);
 
@@ -201,17 +187,27 @@ mod platform {
 mod tests {
     use std::collections::HashMap;
 
+    use serde_json::{Value, json};
+
     use super::*;
     use crate::entries::testing::{every_metric_has_an_entry, said, time};
 
     #[test]
     fn gpu_entries_have_a_series_for_each_gpu() {
-        let output = json!([
-            { "name": "Apple M4 Pro", "usage_percent": 31.0, "memory_used_bytes": 390_922_240 },
+        let gpus = [
+            Reading {
+                name: "Apple M4 Pro".to_string(),
+                usage_percent: Some(31.0),
+                memory_used_bytes: Some(390_922_240),
+            },
             // An older card that only says how busy it is.
-            { "name": "Radeon 2", "usage_percent": 7.0, "memory_used_bytes": null },
-        ]);
-        let entries = GpuCollector.entries(&output, time());
+            Reading {
+                name: "Radeon 2".to_string(),
+                usage_percent: Some(7.0),
+                memory_used_bytes: None,
+            },
+        ];
+        let entries = gpu_entries(&gpus, time());
         assert_eq!(
             said(&entries),
             [
@@ -224,7 +220,7 @@ mod tests {
         every_metric_has_an_entry(&GpuCollector, &entries);
 
         // With no GPUs, each metric says it has nothing.
-        let none = GpuCollector.entries(&json!([]), time());
+        let none = gpu_entries(&[], time());
         assert_eq!(
             said(&none),
             [
@@ -238,8 +234,8 @@ mod tests {
     /// What a real collection says is entries for exactly the collector's metrics.
     #[test]
     fn what_this_hosts_gpus_really_say_becomes_entries_for_their_metrics() {
-        let output = GpuCollector.collect().unwrap();
-        every_metric_has_an_entry(&GpuCollector, &GpuCollector.entries(&output, time()));
+        let entries = GpuCollector.read(time()).unwrap();
+        every_metric_has_an_entry(&GpuCollector, &entries);
     }
 
     fn statistics(pairs: &[(&str, i64)]) -> impl Fn(&str) -> Option<i64> {
@@ -318,20 +314,16 @@ mod tests {
 
     #[test]
     fn this_host_reports_a_list_of_gpus() {
-        let output = GpuCollector.collect().unwrap();
-        let gpus = output.as_array().unwrap();
-        for gpu in gpus {
-            assert!(
-                gpu["name"].as_str().is_some_and(|name| !name.is_empty()),
-                "{output}"
-            );
-            if let Some(usage) = gpu["usage_percent"].as_f64() {
-                assert!((0.0..=100.0).contains(&usage), "{output}");
+        let gpus = named_apart(platform::readings());
+        for gpu in &gpus {
+            assert!(!gpu.name.is_empty(), "{gpus:?}");
+            if let Some(usage) = gpu.usage_percent {
+                assert!((0.0..=100.0).contains(&usage), "{gpus:?}");
             }
         }
         // Every Mac has a GPU, though a virtual one may say nothing about it.
         if std::env::var_os("CI").is_none() {
-            assert!(!gpus.is_empty(), "{output}");
+            assert!(!gpus.is_empty(), "{gpus:?}");
         }
     }
 }
