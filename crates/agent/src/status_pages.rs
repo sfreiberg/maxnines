@@ -123,7 +123,7 @@ impl Software {
     /// only, as each is read apart from the others. It's apart from the collector
     /// so it can be tried without one, which would ask for a page.
     fn entries(self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time).described(self.descriptions());
+        let mut entries = Entries::at(time, self.descriptions());
         for (name, page) in named(rows_of(output), "name") {
             let series = [name];
             // A page that didn't answer is a value of whether it's up, and why is

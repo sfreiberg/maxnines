@@ -242,7 +242,7 @@ impl Collector for TimeSyncCollector {
 /// the error of whatever it has no value for. A time service that's stopped is a
 /// reading, not a failure: it says what it knows, and has nothing for the rest.
 fn clock_entries(output: &Value, time: DateTime<Utc>, fields: &[Field]) -> Vec<Entry> {
-    let mut entries = Entries::at(time).described(&TIME_SYNC_DESCRIPTIONS);
+    let mut entries = Entries::at(time, &TIME_SYNC_DESCRIPTIONS);
     let error = filled(at(output, "error")).as_str();
     for (metric, field) in fields {
         entries.read_or(metric, &[], at(output, field), error);

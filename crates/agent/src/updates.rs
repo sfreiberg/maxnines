@@ -101,7 +101,7 @@ impl Collector for UpdatesCollector {
 
 /// What a look's row says of each metric.
 fn look_entries(output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-    let mut entries = Entries::at(time).described(&UPDATES);
+    let mut entries = Entries::at(time, &UPDATES);
     // Why nothing could be asked is the error of the numbers this system's
     // package manager would have said and didn't. What was asked is still
     // known, and each system says its own numbers, so the others have nothing.

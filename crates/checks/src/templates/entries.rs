@@ -124,7 +124,8 @@ pub fn read(
     columns: &[String],
     time: DateTime<Utc>,
 ) -> Vec<Entry> {
-    let mut entries = Entries::at(time);
+    // A template describes what it reads, so no table here does.
+    let mut entries = Entries::undescribed(time);
     for row in rows {
         let mut series = vec![database.to_string()];
         series.extend(query.labels.iter().map(|label| label_value(row, label)));
@@ -155,7 +156,8 @@ pub fn failed(
     error: &str,
     time: DateTime<Utc>,
 ) -> Vec<Entry> {
-    let mut entries = Entries::at(time);
+    // A template describes what it reads, so no table here does.
+    let mut entries = Entries::undescribed(time);
     for metric in columns.iter().filter_map(|column| metric(template, column)) {
         entries.error(&metric, &[database], error);
     }
@@ -187,7 +189,8 @@ fn seen_by<'a>(seen: &'a BTreeMap<String, Vec<String>>, query: &str) -> &'a [Str
 
 /// Whether a database answered when it was last asked anything, at `time`.
 pub fn up(template: &str, database: &str, up: bool, time: DateTime<Utc>) -> Vec<Entry> {
-    let mut entries = Entries::at(time);
+    // A template describes what it reads, so no table here does.
+    let mut entries = Entries::undescribed(time);
     if let Some(metric) = metric(template, UP) {
         entries.read(&metric, &[database], &json!(up));
     }
@@ -197,7 +200,7 @@ pub fn up(template: &str, database: &str, up: bool, time: DateTime<Utc>) -> Vec<
 /// What a database's account may do beyond reading, as read at `time`, or why that
 /// couldn't be read.
 pub fn account(database: &str, read: Result<&Privileges, &str>, time: DateTime<Utc>) -> Vec<Entry> {
-    let mut entries = Entries::at(time);
+    let mut entries = Entries::at(time, &ACCOUNT_DESCRIPTIONS);
     match read {
         Ok(account) => {
             let flags = [

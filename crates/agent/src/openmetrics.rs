@@ -215,7 +215,7 @@ impl Collector for OpenMetricsCollector {
     /// up, and each of its lines is a row after it, which is a series under the
     /// page's: the page, then the line, labels and all.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time).described(&OPENMETRICS);
+        let mut entries = Entries::at(time, &OPENMETRICS);
         // A line's row is named by its page and the line, joined by a space.
         for page in owners(rows_of(output), "up", ' ') {
             let (name, row) = (page.name, page.item);

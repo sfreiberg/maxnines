@@ -118,7 +118,7 @@ mod tests {
         }
 
         fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-            let mut entries = Entries::at(time);
+            let mut entries = Entries::undescribed(time);
             entries.read("told.count", &[], &output["count"]);
             entries.done()
         }

@@ -747,7 +747,7 @@ mod tests {
         background.constant(json!("can't run"));
         let gate = gated(&mut background);
         let entries = |result: &Value, time: DateTime<Utc>| {
-            let mut entries = maxnines_collectors::entries::Entries::at(time);
+            let mut entries = maxnines_collectors::entries::Entries::undescribed(time);
             entries.read("round.said", &[], result);
             entries.done()
         };
@@ -813,7 +813,7 @@ mod tests {
         let mut background = Background::new();
         let gate = breaking_as_published(&mut background, None);
         let entries = |result: &Value, time: DateTime<Utc>| {
-            let mut entries = maxnines_collectors::entries::Entries::at(time);
+            let mut entries = maxnines_collectors::entries::Entries::undescribed(time);
             entries.read("round.number", &[], result);
             entries.done()
         };
@@ -821,7 +821,7 @@ mod tests {
             // What the round before left, as nothing was published for this one.
             assert_eq!(published, &json!(1));
             assert_eq!(why, Missed::Panicked);
-            maxnines_collectors::entries::failed(&["round.number"], time, "broke")
+            maxnines_collectors::entries::failed(&[], &["round.number"], time, "broke")
         };
         let said = |read: &[Entry]| -> Vec<Reading> {
             read.iter().map(|entry| entry.reading.clone()).collect()
@@ -883,14 +883,14 @@ mod tests {
         let mut background = Background::new();
         let gate = breaking_as_published(&mut background, None);
         let entries = |result: &Value, time: DateTime<Utc>| {
-            let mut entries = maxnines_collectors::entries::Entries::at(time);
+            let mut entries = maxnines_collectors::entries::Entries::undescribed(time);
             entries.read("round.number", &[], result);
             entries.done()
         };
         let missed = |published: &Value, why: Missed, time: DateTime<Utc>| {
             assert_eq!(published, &json!(1));
             assert_eq!(why, Missed::Panicked);
-            maxnines_collectors::entries::failed(&["round.number"], time, "broke")
+            maxnines_collectors::entries::failed(&[], &["round.number"], time, "broke")
         };
 
         gate.add_permits(2);
@@ -916,7 +916,7 @@ mod tests {
         let gate = breaking_as_published(&mut background, Some(json!("broke")));
         let other = gated(&mut background);
         let entries = |result: &Value, time: DateTime<Utc>| {
-            let mut entries = maxnines_collectors::entries::Entries::at(time);
+            let mut entries = maxnines_collectors::entries::Entries::undescribed(time);
             entries.read("round.said", &["item"], result);
             entries.done()
         };
@@ -984,7 +984,7 @@ mod tests {
         let missed = |published: &Value, why: Missed, time: DateTime<Utc>| {
             assert_eq!(published, &json!("what was known before"));
             assert_eq!(why, Missed::OutOfTime);
-            maxnines_collectors::entries::failed(&["round.number"], time, "too slow")
+            maxnines_collectors::entries::failed(&[], &["round.number"], time, "too slow")
         };
         // Every round runs out of time, so there may be another by the next read.
         let read = background.read_or(asked(), entries, missed);
@@ -997,7 +997,7 @@ mod tests {
         let mut background = Background::new();
         let gate = gated(&mut background);
         let entries = |result: &Value, time: DateTime<Utc>| {
-            let mut entries = maxnines_collectors::entries::Entries::at(time);
+            let mut entries = maxnines_collectors::entries::Entries::undescribed(time);
             entries.read("round.number", &[], result);
             entries.done()
         };

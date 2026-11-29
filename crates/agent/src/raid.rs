@@ -96,7 +96,7 @@ impl Collector for RaidCollector {
         let Some(rows) = output.as_array() else {
             return Vec::new();
         };
-        let mut entries = Entries::at(time).described(&RAID);
+        let mut entries = Entries::at(time, &RAID);
         let problem_of = |row| filled(at(row, "problem")).as_str();
         let unread_of = |row| at(row, "unread").as_str();
         let is_pool = |row: &Value| at(row, "kind") == "zfs";

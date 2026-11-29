@@ -142,7 +142,7 @@ impl Collector for OwnUsageCollector {
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time);
+        let mut entries = Entries::at(time, &AGENT);
         entries.read("agent.memory", &[], at(output, "memory_bytes"));
         entries.read("agent.cpu", &[], at(output, "cpu_percent"));
         entries.read("agent.uptime", &[], at(output, "uptime_secs"));

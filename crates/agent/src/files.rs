@@ -100,7 +100,7 @@ impl Collector for FileCollector {
     /// What one look at a path found, or each of a list, under its own path only,
     /// as each is looked at apart from the others.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time).described(&FILE);
+        let mut entries = Entries::at(time, &FILE);
         for (path, found) in named(rows_of(output), "path") {
             // A path that couldn't be looked at says why, which is the error of
             // everything about it, as it has nothing else.

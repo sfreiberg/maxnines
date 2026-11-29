@@ -89,7 +89,7 @@ impl Collector for SmartCollector {
             |result, time| self.entries(result, time),
             |_, missed, time| {
                 let why = format!("Drives couldn't be read: {}", missed.why(ROUND_LIMIT));
-                failed(&SMART_METRICS, time, &why)
+                failed(&SMART, &SMART_METRICS, time, &why)
             },
         ))
     }
@@ -104,9 +104,9 @@ impl Collector for SmartCollector {
             .iter()
             .find_map(|row| filled(at(row, "problem")).as_str());
         if let Some(problem) = problem {
-            return failed(&SMART_METRICS, time, problem);
+            return failed(&SMART, &SMART_METRICS, time, problem);
         }
-        let mut entries = Entries::at(time).described(&SMART);
+        let mut entries = Entries::at(time, &SMART);
         // A drive that can't be read is named by its device, and keeps the series
         // it was last read as, which is the one that has nothing now. Unless this
         // look read that series: the same drive under another device, which is

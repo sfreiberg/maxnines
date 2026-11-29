@@ -300,7 +300,7 @@ impl Collector for CheckCollector {
     /// What one check found, or each of a list, under its own name only and with
     /// the metrics of its kind only, as each runs apart from the others.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time).described(&CHECK);
+        let mut entries = Entries::at(time, &CHECK);
         for (name, check) in named(rows_of(output), "name") {
             let series = [name];
             // One that couldn't be run doesn't say its kind, so any metric might

@@ -261,7 +261,8 @@ pub fn entries(
         .iter()
         .filter_map(|metric| Some((template_metric(template, &metric.key)?, metric)))
         .collect();
-    let mut entries = Entries::at(time);
+    // A template describes what it reads, so no table here does.
+    let mut entries = Entries::undescribed(time);
     let failed = |mut entries: Entries, why: &str| {
         for (name, _) in &metrics {
             entries.error(name, &[], why);

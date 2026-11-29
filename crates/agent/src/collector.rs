@@ -321,14 +321,15 @@ fn status_pages(
 
 /// The entries of a collector that reads when asked and whose output is a list of
 /// items, each a series under what its `name` field says. With no named items, each
-/// metric says it has nothing.
+/// metric says it has nothing. `described` is what the collector says of them.
 fn item_entries<const METRICS: usize>(
+    described: &'static [Description],
     output: &Value,
     name: &str,
     fields: &[(&'static str, &'static str); METRICS],
     time: DateTime<Utc>,
 ) -> Vec<Entry> {
-    let mut entries = Entries::at(time);
+    let mut entries = Entries::at(time, described);
     entries.items(output, name, fields);
     entries.fill(&metrics_of::<METRICS>(&[], fields));
     entries.done()
@@ -377,7 +378,7 @@ impl Collector for SensorCollector {
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        item_entries(output, "label", &SENSOR_FIELDS, time)
+        item_entries(&descriptions::SENSOR, output, "label", &SENSOR_FIELDS, time)
     }
 }
 
@@ -552,7 +553,13 @@ impl Collector for ProcessCollector {
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        item_entries(output, "name", &PROCESS_FIELDS, time)
+        item_entries(
+            &descriptions::PROCESS,
+            output,
+            "name",
+            &PROCESS_FIELDS,
+            time,
+        )
     }
 }
 
@@ -598,7 +605,7 @@ impl Collector for TopProcessCollector {
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        item_entries(output, "name", &TOP_FIELDS, time)
+        item_entries(&descriptions::TOP, output, "name", &TOP_FIELDS, time)
     }
 }
 

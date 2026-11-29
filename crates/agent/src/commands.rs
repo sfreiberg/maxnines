@@ -162,7 +162,7 @@ impl Collector for CommandCollector {
     /// status, and each of its values is an item after it without one, which is a
     /// series under the plugin's: the plugin, then the value's label.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time).described(&COMMAND);
+        let mut entries = Entries::at(time, &COMMAND);
         // A value's item is named by its plugin and its label, joined by a dot.
         for plugin in owners(rows_of(output), "status", '.') {
             let (name, item) = (plugin.name, plugin.item);

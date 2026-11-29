@@ -64,7 +64,7 @@ impl Collector for SystemCollector {
             |result, time| self.entries(result, time),
             |_, _, time| {
                 let why = format!("The host couldn't be looked at: {FAILED_UNEXPECTEDLY}");
-                failed(&SYSTEM_METRICS, time, &why)
+                failed(&SYSTEM, &SYSTEM_METRICS, time, &why)
             },
         ))
     }
@@ -74,7 +74,7 @@ impl Collector for SystemCollector {
         if !output.is_object() {
             return Vec::new();
         }
-        let mut entries = Entries::at(time);
+        let mut entries = Entries::at(time, &SYSTEM);
         // Each system has its own limits, so the others have nothing.
         for (metric, share, series, field, limit) in LIMITS {
             let (used, most) = (at(output, field), at(output, limit));

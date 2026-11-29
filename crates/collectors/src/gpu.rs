@@ -92,7 +92,7 @@ impl Collector for GpuCollector {
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time);
+        let mut entries = Entries::at(time, &GPU);
         entries.items(output, "name", &GPU_FIELDS);
         // A host whose GPUs say nothing has nothing for either.
         entries.fill(&GPU_METRICS);

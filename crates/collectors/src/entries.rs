@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use maxnines_protocol::descriptions::{Description, Unit, find};
+use maxnines_protocol::descriptions::{Description, Unit};
 use maxnines_protocol::entries::{Entry, EntryValue, Reading};
 use serde_json::{Number, Value};
 
@@ -20,26 +20,37 @@ pub struct Entries {
     entries: Vec<Entry>,
     /// The series each metric has an entry for, by the metric's name.
     said: HashMap<String, HashSet<Vec<String>>>,
-    /// What the collector whose reading this is says of its metrics.
-    described: &'static [Description],
+    /// The metrics that are a yes or a no, as the collector whose reading this is
+    /// describes them. They're found once, here, as every number read is looked
+    /// up in them.
+    yes_or_no: HashSet<&'static str>,
 }
 
 impl Entries {
-    pub fn at(time: DateTime<Utc>) -> Self {
+    /// The entries of a reading at `time`, by a collector that says `described`
+    /// of its metrics, which is how a yes or a no is known from a number. Today's
+    /// message carries most of them as 1 or 0, and an entry for one says true or
+    /// false.
+    pub fn at(time: DateTime<Utc>, described: &'static [Description]) -> Self {
+        let yes_or_no = described
+            .iter()
+            .filter(|description| description.unit == Unit::YesOrNo)
+            .map(|description| description.name)
+            .collect();
         Self {
             time,
             entries: Vec::new(),
             said: HashMap::new(),
-            described: &[],
+            yes_or_no,
         }
     }
 
-    /// Says what the collector whose reading this is says of its metrics, which is
-    /// how a yes or a no is known from a number. Today's message carries most of
-    /// them as 1 or 0, and an entry for one says true or false.
-    pub fn described(mut self, descriptions: &'static [Description]) -> Self {
-        self.described = descriptions;
-        self
+    /// The entries of a reading at `time` whose metrics no table here describes,
+    /// as a template's aren't: they're named by what the template reads, and the
+    /// template says what they are. Nothing says which are a yes or a no, so each
+    /// value is said as it was read.
+    pub fn undescribed(time: DateTime<Utc>) -> Self {
+        Self::at(time, &[])
     }
 
     /// What was read for a metric and series: a number, a yes or no, or text. Nothing
@@ -63,7 +74,7 @@ impl Entries {
 
     /// Whether a metric is a yes or a no, as its collector says.
     fn is_yes_or_no(&self, metric: &str) -> bool {
-        find(self.described, metric).is_some_and(|description| description.unit == Unit::YesOrNo)
+        self.yes_or_no.contains(metric)
     }
 
     /// A number worked out from what was read, or nothing for one that can't be,
@@ -303,13 +314,15 @@ pub fn percent(part: &Value, whole: &Value) -> Option<f64> {
     (whole > 0.0).then(|| part / whole * 100.0)
 }
 
-/// The error every one of a collector's metrics has when collecting failed.
+/// The error every one of a collector's metrics has when collecting failed, for a
+/// collector that says `described` of them.
 pub fn failed<Metric: AsRef<str>>(
+    described: &'static [Description],
     metrics: &[Metric],
     time: DateTime<Utc>,
     error: &str,
 ) -> Vec<Entry> {
-    let mut entries = Entries::at(time);
+    let mut entries = Entries::at(time, described);
     for metric in metrics {
         entries.error(metric.as_ref(), &[], error);
     }
@@ -319,6 +332,7 @@ pub fn failed<Metric: AsRef<str>>(
 /// What the tests of collectors' entries share.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
+    use maxnines_protocol::descriptions::find;
     use serde_json::json;
 
     use super::*;
@@ -367,7 +381,8 @@ pub mod testing {
     /// A collector that describes its metrics describes every one it reads here,
     /// and no entry's series has more parts than its metric's description names.
     /// It can have fewer, as an error or a nothing that speaks for every series
-    /// under its own does.
+    /// under its own does. A value is of the kind its metric's unit says: true or
+    /// false for a yes or a no, text for text or a time, and a number otherwise.
     pub fn every_entry_is_as_described(collector: &dyn crate::Collector, entries: &[Entry]) {
         let described = collector.descriptions();
         if described.is_empty() {
@@ -392,6 +407,31 @@ pub mod testing {
                 entry.series,
                 description.labels
             );
+            let Reading::Value(value) = &entry.reading else {
+                continue;
+            };
+            assert!(
+                is_of(value, description.unit),
+                "{}{:?} is {value:?}, which isn't {:?}",
+                entry.metric,
+                entry.series,
+                description.unit
+            );
+        }
+    }
+
+    /// Whether a value is of the kind a unit's values are.
+    pub(super) fn is_of(value: &EntryValue, unit: Unit) -> bool {
+        match unit {
+            Unit::YesOrNo => matches!(value, EntryValue::Bool(_)),
+            Unit::Text | Unit::Time => matches!(value, EntryValue::Text(_)),
+            Unit::Percent
+            | Unit::Number
+            | Unit::Bytes
+            | Unit::BytesPerSecond
+            | Unit::PerSecond
+            | Unit::Seconds
+            | Unit::Celsius => matches!(value, EntryValue::Number(_)),
         }
     }
 
@@ -447,7 +487,7 @@ mod tests {
             Description::new("service.running", "Services running", Unit::YesOrNo),
             Description::new("raid.devices", "RAID devices", Unit::Number),
         ];
-        let mut entries = Entries::at(time()).described(&DESCRIBED);
+        let mut entries = Entries::at(time(), &DESCRIBED);
         entries.read("service.running", &["a"], &json!(1));
         entries.read("service.running", &["b"], &json!(0));
         entries.read("service.running", &["c"], &json!(true));
@@ -476,25 +516,121 @@ mod tests {
         );
     }
 
+    /// Says what it's told to of metrics it describes, as a collector whose
+    /// entries may not be what its table says.
+    struct Described(Vec<Entry>);
+
+    const DESCRIBED: [Description; 4] = [
+        Description::new("a.up", "Up", Unit::YesOrNo),
+        Description::new("a.state", "State", Unit::Text),
+        Description::new("a.since", "Since", Unit::Time),
+        Description::new("a.size", "Size", Unit::Bytes),
+    ];
+
+    impl crate::Collector for Described {
+        fn name(&self) -> &'static str {
+            "described"
+        }
+
+        fn collect(&mut self) -> anyhow::Result<Value> {
+            Ok(Value::Null)
+        }
+
+        fn descriptions(&self) -> &'static [Description] {
+            &DESCRIBED
+        }
+
+        fn entries(&self, _: &Value, _: DateTime<Utc>) -> Vec<Entry> {
+            self.0.clone()
+        }
+    }
+
+    fn entry(metric: &str, reading: Reading) -> Entry {
+        Entry {
+            metric: metric.to_string(),
+            series: Vec::new(),
+            time: time(),
+            reading,
+        }
+    }
+
+    #[test]
+    fn a_value_of_the_kind_its_metrics_unit_says_is_as_described() {
+        let mut entries = Entries::at(time(), &DESCRIBED);
+        entries.read("a.up", &[], &json!(1));
+        entries.read("a.state", &[], &json!("running"));
+        entries.read("a.since", &[], &json!("2026-11-28T09:00:00Z"));
+        entries.read("a.size", &[], &json!(4096));
+        let entries = entries.done();
+        every_metric_has_an_entry(&Described(entries.clone()), &entries);
+        // Nothing, and why there's nothing, are of no kind.
+        let none = [
+            entry("a.up", Reading::Nothing),
+            entry("a.size", Reading::Error("no".to_string())),
+        ];
+        every_entry_is_for_its_metrics(&Described(none.to_vec()), &none);
+    }
+
+    /// What a builder that wasn't told of the collector's table would say.
+    #[test]
+    #[should_panic(expected = "which isn't YesOrNo")]
+    fn a_yes_or_no_said_as_a_number_is_not_as_described() {
+        let mut entries = Entries::undescribed(time());
+        entries.read("a.up", &[], &json!(1));
+        let entries = entries.done();
+        every_entry_is_for_its_metrics(&Described(entries.clone()), &entries);
+    }
+
+    #[test]
+    fn a_value_is_only_of_the_kind_its_unit_says() {
+        let values = [
+            EntryValue::Bool(true),
+            EntryValue::Text("1".to_string()),
+            EntryValue::Number(1.into()),
+        ];
+        // Which of those each unit's values are.
+        for (unit, kind) in [
+            (Unit::YesOrNo, 0),
+            (Unit::Text, 1),
+            (Unit::Time, 1),
+            (Unit::Percent, 2),
+            (Unit::Number, 2),
+            (Unit::Bytes, 2),
+            (Unit::BytesPerSecond, 2),
+            (Unit::PerSecond, 2),
+            (Unit::Seconds, 2),
+            (Unit::Celsius, 2),
+        ] {
+            for (at, value) in values.iter().enumerate() {
+                assert_eq!(is_of(value, unit), at == kind, "{unit:?}: {value:?}");
+            }
+        }
+    }
+
     /// Only the collector whose reading it is says which metrics are a yes or a
     /// no, so a number is a number unless it's described as one.
     #[test]
     fn a_number_is_a_yes_or_no_only_where_its_collector_says() {
-        let mut entries = Entries::at(time());
-        entries.read("service.running", &["a"], &json!(1));
-        entries.read("service.up", &["a"], &json!(true));
-        assert_eq!(
-            said(&entries.done()),
-            [
-                ("service.running[a]".to_string(), json!(1)),
-                ("service.up[a]".to_string(), json!(true)),
-            ]
-        );
+        const OTHERS: [Description; 2] = [
+            Description::new("service.state", "Service state", Unit::Text),
+            Description::new("service.restarts", "Service restarts", Unit::YesOrNo),
+        ];
+        for mut entries in [Entries::undescribed(time()), Entries::at(time(), &OTHERS)] {
+            entries.read("service.running", &["a"], &json!(1));
+            entries.read("service.up", &["a"], &json!(true));
+            assert_eq!(
+                said(&entries.done()),
+                [
+                    ("service.running[a]".to_string(), json!(1)),
+                    ("service.up[a]".to_string(), json!(true)),
+                ]
+            );
+        }
     }
 
     #[test]
     fn what_was_read_keeps_its_kind_and_anything_else_is_nothing() {
-        let mut entries = Entries::at(time());
+        let mut entries = Entries::undescribed(time());
         entries.read("a.count", &[], &json!(3));
         entries.read("a.share", &["x"], &json!(12.5));
         entries.read("a.up", &["x", "y"], &json!(true));
@@ -530,7 +666,7 @@ mod tests {
 
     #[test]
     fn a_metric_without_an_entry_is_filled_in_with_nothing() {
-        let mut entries = Entries::at(time());
+        let mut entries = Entries::undescribed(time());
         entries.read("a.count", &["x"], &json!(3));
         entries.error("a.failed", &["x"], "no");
         entries.fill(&["a.count", "a.failed", "a.missing"]);
@@ -546,7 +682,7 @@ mod tests {
 
     #[test]
     fn a_metric_and_series_has_one_entry_and_the_first_is_kept() {
-        let mut entries = Entries::at(time());
+        let mut entries = Entries::undescribed(time());
         entries.read("a.heat", &["core"], &json!(40));
         entries.read("a.heat", &["core"], &json!(50));
         entries.error("a.heat", &["core"], "no");
@@ -566,7 +702,7 @@ mod tests {
 
     #[test]
     fn a_metric_without_an_entry_is_filled_in_with_nothing_under_a_series() {
-        let mut entries = Entries::at(time());
+        let mut entries = Entries::undescribed(time());
         entries.read("a.count", &["main", "x"], &json!(3));
         entries.error("a.failed", &["other"], "no");
         entries.fill_under(
@@ -587,7 +723,7 @@ mod tests {
     /// An empty name would be read as no series at all, which speaks for every one.
     #[test]
     fn a_series_with_an_empty_name_has_no_entry() {
-        let mut entries = Entries::at(time());
+        let mut entries = Entries::undescribed(time());
         entries.read("a.cpu", &[""], &json!(1));
         entries.read("a.cpu", &["  "], &json!(2));
         entries.error("a.cpu", &["page", ""], "no");
@@ -600,7 +736,7 @@ mod tests {
 
     #[test]
     fn an_error_that_says_nothing_still_is_one_and_empty_text_is_nothing() {
-        let mut entries = Entries::at(time());
+        let mut entries = Entries::undescribed(time());
         entries.error("a.one", &[], "");
         entries.error("a.two", &[], " \n");
         entries.read("a.model", &[], &json!(""));
@@ -615,14 +751,14 @@ mod tests {
             ]
         );
         assert_eq!(
-            said(&failed(&["a.one"], time(), "")),
+            said(&failed(&[], &["a.one"], time(), "")),
             [("a.one".to_string(), json!({ "error": NO_REASON }))]
         );
     }
 
     #[test]
     fn why_something_could_not_be_read_is_the_error_of_what_it_has_nothing_for() {
-        let mut entries = Entries::at(time());
+        let mut entries = Entries::undescribed(time());
         entries.read_or("a.up", &["x"], &json!(0), Some("refused"));
         entries.read_or("a.took", &["x"], &Value::Null, Some("refused"));
         entries.read_or("a.version", &["x"], &json!(""), Some("refused"));
@@ -652,7 +788,7 @@ mod tests {
             { "label": "core", "celsius": 60 },
             { "label": "board", "celsius": 30 },
         ]);
-        let mut entries = Entries::at(time());
+        let mut entries = Entries::undescribed(time());
         entries.items(&items, "label", &FIELDS);
         entries.fill(&METRICS);
         assert_eq!(
@@ -667,7 +803,7 @@ mod tests {
         );
 
         for none in [json!([]), Value::Null, json!({ "label": "core" })] {
-            let mut entries = Entries::at(time());
+            let mut entries = Entries::undescribed(time());
             entries.items(&none, "label", &FIELDS);
             entries.fill(&METRICS);
             let said = said(&entries.done());
@@ -799,7 +935,16 @@ mod tests {
 
     #[test]
     fn a_failed_collection_is_an_error_on_each_of_its_metrics() {
-        let entries = failed(&["a.one", "a.two"], time(), "couldn't read /proc");
+        const DESCRIBED: [Description; 2] = [
+            Description::new("a.one", "One", Unit::YesOrNo),
+            Description::new("a.two", "Two", Unit::Number),
+        ];
+        let entries = failed(
+            &DESCRIBED,
+            &["a.one", "a.two"],
+            time(),
+            "couldn't read /proc",
+        );
         assert_eq!(
             said(&entries),
             [

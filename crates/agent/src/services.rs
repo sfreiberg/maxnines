@@ -80,7 +80,7 @@ impl Collector for ServiceCollector {
     /// What was said of one service, or of each in a list, under its own name
     /// only, as each is asked about apart from the others.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time).described(&SERVICE);
+        let mut entries = Entries::at(time, &SERVICE);
         for (name, service) in named(rows_of(output), "name") {
             let (running, state) = (at(service, "running"), at(service, "state"));
             // One that couldn't be asked about has why as its state, which is the

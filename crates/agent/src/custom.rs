@@ -162,7 +162,7 @@ impl Collector for CustomCollector {
     /// it worked. One value is on that item, and several are each an item after it,
     /// which is a series under the command's: the command, then the value's name.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time).described(&CUSTOM);
+        let mut entries = Entries::at(time, &CUSTOM);
         // One of several values is named by its command and its own name, joined
         // by a dot, and says nothing of whether the command worked.
         for command in owners(rows_of(output), "ok", '.') {

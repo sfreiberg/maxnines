@@ -155,12 +155,12 @@ fn unreadable(error: &str) -> Value {
 /// tried without one, which would look for Docker.
 fn container_entries(output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
     if let Some(why) = at(output, "error").as_str() {
-        return failed(&CONTAINER_METRICS, time, why);
+        return failed(&CONTAINER, &CONTAINER_METRICS, time, why);
     }
     let Some(containers) = output.as_array() else {
         return Vec::new();
     };
-    let mut entries = Entries::at(time).described(&CONTAINER);
+    let mut entries = Entries::at(time, &CONTAINER);
     for (name, container) in named(containers, "name") {
         let series = [name];
         let of_limit = percent(

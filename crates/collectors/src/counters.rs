@@ -184,7 +184,7 @@ impl Collector for CounterCollector {
     /// of their own, which is a series under the path's: the path, then the
     /// instance.
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time).described(&COUNTER_DESCRIPTIONS);
+        let mut entries = Entries::at(time, &COUNTER_DESCRIPTIONS);
         let items = output.as_array().map(Vec::as_slice).unwrap_or_default();
         let named = || named(items, "name");
         // The wildcard paths that were read, which are what the other items can be

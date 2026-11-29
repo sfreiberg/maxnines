@@ -43,7 +43,7 @@ impl Collector for HostCollector {
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time);
+        let mut entries = Entries::at(time, &HOST_DESCRIPTIONS);
         entries.read("host.uptime", &[], at(output, "uptime_secs"));
         entries.read("host.booted_at", &[], at(output, "booted_at"));
         entries.done()
@@ -127,7 +127,7 @@ impl Collector for CpuCollector {
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time);
+        let mut entries = Entries::at(time, &CPU_DESCRIPTIONS);
         entries.read("cpu.usage", &[], at(output, "usage_percent"));
         match at(output, "per_core_percent").as_array() {
             Some(cores) if !cores.is_empty() => {
@@ -254,7 +254,7 @@ impl Collector for MemoryCollector {
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time);
+        let mut entries = Entries::at(time, &MEMORY_DESCRIPTIONS);
         let memory = percent(at(output, "used_bytes"), at(output, "total_bytes"));
         entries.number("memory.usage", &["Memory"], memory);
         // A host with no swap has no share of it in use.
@@ -423,7 +423,7 @@ impl Collector for DiskCollector {
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time).described(&DISK_DESCRIPTIONS);
+        let mut entries = Entries::at(time, &DISK_DESCRIPTIONS);
         let disks = output.as_array().map(Vec::as_slice).unwrap_or_default();
         for (mount_point, disk) in named(disks, "mount_point") {
             let series = [mount_point];
@@ -643,7 +643,7 @@ impl Collector for NetworkCollector {
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time).described(&NETWORK_DESCRIPTIONS);
+        let mut entries = Entries::at(time, &NETWORK_DESCRIPTIONS);
         for (name, interface) in output.as_object().into_iter().flatten() {
             for (metric, field) in NETWORK_FIELDS {
                 entries.read(metric, &[name], at(interface, field));
