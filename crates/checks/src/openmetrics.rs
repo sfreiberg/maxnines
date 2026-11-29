@@ -246,14 +246,6 @@ fn read(text: &str, page: &Page) -> Result<Vec<Value>, &'static str> {
     Ok(rows)
 }
 
-/// Leaves out of a sample's rows each running total seen for the first time,
-/// which [`Totals::settle_with_totals`] keeps with its total and no change yet.
-/// Its entries are read from that, but a sample as it's sent and stored today has
-/// a row for a total only once it has a change to say.
-pub fn without_new_totals(rows: &mut Vec<Value>) {
-    rows.retain(|row| row.get("change_total").is_none() || row.get("change").is_some());
-}
-
 /// The last total seen for each series, which is what turns the next one into a
 /// change.
 #[derive(Default)]
@@ -595,7 +587,7 @@ jobs_created 1700000000
 
         // Kept, its total is known before its change is.
         let mut totals = Totals::default();
-        let mut first = totals.settle_with_totals(kept(100.0));
+        let first = totals.settle_with_totals(kept(100.0));
         assert_eq!(
             first,
             [
@@ -604,13 +596,6 @@ jobs_created 1700000000
                 queue.clone(),
             ]
         );
-        // Which a sample as it's stored leaves out, as it does without totals.
-        without_new_totals(&mut first);
-        assert_eq!(first, [page.clone(), queue.clone()]);
-        let mut second = totals.settle_with_totals(kept(130.0));
-        let with_change = second.clone();
-        without_new_totals(&mut second);
-        assert_eq!(second, with_change);
         let mut totals = Totals::default();
         totals.settle_with_totals(kept(100.0));
         assert_eq!(

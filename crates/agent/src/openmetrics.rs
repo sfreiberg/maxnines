@@ -15,9 +15,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use maxnines_checks::Login;
-use maxnines_checks::openmetrics::{
-    MAX_SERIES, Page, TIMED_OUT, TIMEOUT, Totals, without_new_totals,
-};
+use maxnines_checks::openmetrics::{MAX_SERIES, Page, TIMED_OUT, TIMEOUT, Totals};
 use maxnines_collectors::descriptions::OPENMETRICS;
 use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
@@ -25,7 +23,7 @@ use maxnines_protocol::{check_metrics_pages, is_page_name};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::background::{Background, FAILED_UNEXPECTEDLY, Missed, rows_of};
+use crate::background::{Background, FAILED_UNEXPECTEDLY, Missed};
 use crate::collector::Collector;
 
 /// How many pages the agent's config can define.
@@ -112,8 +110,10 @@ pub fn check_page_definitions(pages: &PageDefinitions) -> Result<()> {
     Ok(())
 }
 
+/// Each page's rows, as reading pages gives them, which the server reads its own
+/// pages into too.
 pub struct OpenMetricsCollector {
-    background: Background,
+    background: Background<Vec<Value>>,
 }
 
 impl OpenMetricsCollector {
@@ -141,11 +141,11 @@ impl OpenMetricsCollector {
                     let page = Page::named(name.clone(), url, wanted, max_series, Some(login));
                     pages.push(Arc::new(page));
                 }
-                None => missing.push(json!({
+                None => missing.push(vec![json!({
                     "name": name,
                     "up": 0,
                     "error": format!("the agent's config has no OpenMetrics page named {name:?}"),
-                })),
+                })]),
             }
         }
         for page in pages {
@@ -155,7 +155,7 @@ impl OpenMetricsCollector {
             let read = page.clone();
             // A page that couldn't be read is its own row alone, which is the same
             // whatever was read of it before.
-            let panicked = Value::Array(page.failed(FAILED_UNEXPECTEDLY));
+            let panicked = page.failed(FAILED_UNEXPECTEDLY);
             background.repeat_one(
                 interval,
                 Some(TIMEOUT),
@@ -170,7 +170,7 @@ impl OpenMetricsCollector {
                             Missed::Panicked => FAILED_UNEXPECTEDLY,
                         })
                     });
-                    Value::Array(totals.settle_with_totals(rows))
+                    totals.settle_with_totals(rows)
                 },
                 panicked,
             )?;
@@ -189,16 +189,6 @@ impl Collector for OpenMetricsCollector {
         "openmetrics"
     }
 
-    fn collect(&mut self) -> Result<Value> {
-        // A counter read for the first time has a total and no change yet, which
-        // is a row only its entries are read from.
-        let mut rows = self.background.rows();
-        if let Some(rows) = rows.as_array_mut() {
-            without_new_totals(rows);
-        }
-        Ok(rows)
-    }
-
     fn descriptions(&self) -> &'static [Description] {
         &OPENMETRICS
     }
@@ -207,16 +197,12 @@ impl Collector for OpenMetricsCollector {
         true
     }
 
+    /// Each read of a page, as reading pages says it, which the server says the
+    /// same way of the pages it reads itself.
     fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
         Ok(self
             .background
-            .read(|result, time| self.entries(result, time)))
-    }
-
-    /// One read of a page, or each row of a list, as reading pages says it, which
-    /// the server says the same way of the pages it reads itself.
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        maxnines_checks::openmetrics::entries(rows_of(output), time)
+            .read(|rows, time| maxnines_checks::openmetrics::entries(rows, time)))
     }
 }
 
@@ -289,11 +275,14 @@ mod tests {
         Served { address, showing }
     }
 
-    fn collect_until(collector: &mut OpenMetricsCollector, done: impl Fn(&Value) -> bool) -> Value {
+    /// Every page's newest rows together, once `done` says they're what's waited
+    /// for.
+    fn rows_until(collector: &OpenMetricsCollector, done: impl Fn(&Value) -> bool) -> Value {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let output = collector.collect().unwrap();
-            if done(&output) {
+            let newest = collector.background.newest();
+            let output = Value::Array(newest.into_iter().flatten().flatten().collect());
+            if done(&output) && !output.as_array().is_some_and(Vec::is_empty) {
                 return output;
             }
             assert!(Instant::now() < deadline, "gave up waiting: {output}");
@@ -306,13 +295,13 @@ mod tests {
     }
 
     #[test]
-    fn totals_become_the_change_since_the_page_was_last_read() {
+    fn totals_are_kept_with_the_change_since_the_page_was_last_read() {
         let first = "# TYPE jobs_total counter\njobs_total 100\n# TYPE restarts_total counter\nrestarts_total 7\nqueue 1\n";
         let second = "# TYPE jobs_total counter\njobs_total 130\n# TYPE restarts_total counter\nrestarts_total 2\nqueue 2\n";
         let served = serve(vec![first, second]);
         let address = &served.address;
         let url = format!("http://{address}/metrics");
-        let mut collector = OpenMetricsCollector::new(
+        let collector = OpenMetricsCollector::new(
             vec![url],
             &[],
             &[],
@@ -322,18 +311,21 @@ mod tests {
         .unwrap();
         let named = |series: &str| format!("{address} {series}");
 
-        let output = collect_until(&mut collector, |output| {
+        let output = rows_until(&collector, |output| {
             row(output, &named("queue")).is_some_and(|queue| queue["value"] == 1.0)
         });
         assert_eq!(
             row(&output, address),
             Some(&json!({ "name": address, "up": 1, "dropped": 0 }))
         );
-        // Nothing to compare with yet, so there's no change to say.
-        assert_eq!(row(&output, &named("jobs_total")), None);
+        // Nothing to compare with yet, so there's only the total.
+        assert_eq!(
+            row(&output, &named("jobs_total")),
+            Some(&json!({ "name": named("jobs_total"), "change_total": 100.0 }))
+        );
 
         served.showing.store(1, Ordering::Relaxed);
-        let output = collect_until(&mut collector, |output| {
+        let output = rows_until(&collector, |output| {
             row(output, &named("queue")).is_some_and(|queue| queue["value"] == 2.0)
         });
         assert_eq!(
@@ -379,7 +371,7 @@ mod tests {
             { "name": "idle late", "value": 2.0 },
             { "value": 2.0 },
         ]);
-        let entries = collector.entries(&output, time());
+        let entries = maxnines_checks::openmetrics::entries(output.as_array().unwrap(), time());
         let of = |name: &str| name.to_string();
         assert_eq!(
             said(&entries),
@@ -425,12 +417,6 @@ mod tests {
         );
         every_metric_has_an_entry(&collector, &entries);
         each_is_for_a_series(&entries);
-
-        // With no pages, or none read yet, nothing is said, as nothing one page
-        // says is about the others.
-        for output in [json!([]), Value::Null] {
-            assert_eq!(collector.entries(&output, time()), []);
-        }
     }
 
     #[test]
@@ -440,8 +426,8 @@ mod tests {
         let mut totals = Totals::default();
         let collector = reading_nothing();
         for jobs in [100.0, 130.0] {
-            let rows = Value::Array(totals.settle_with_totals(read(jobs)));
-            let entries = collector.entries(&rows, time());
+            let rows = totals.settle_with_totals(read(jobs));
+            let entries = maxnines_checks::openmetrics::entries(&rows, time());
             assert!(
                 said(&entries).contains(&(
                     "openmetrics.total[app:9100, jobs_total]".to_string(),
@@ -457,12 +443,12 @@ mod tests {
     fn each_pages_read_is_its_own_and_handed_over_once() {
         let mut collector = OpenMetricsCollector {
             background: Background::holding([
-                json!([
-                    { "name": "app:9100", "up": 1, "dropped": 0 },
-                    { "name": "app:9100 queue", "value": 1.5 },
-                ]),
+                vec![
+                    json!({ "name": "app:9100", "up": 1, "dropped": 0 }),
+                    json!({ "name": "app:9100 queue", "value": 1.5 }),
+                ],
                 // One the agent's config doesn't have is a row of its own.
-                json!({ "name": "nowhere", "up": 0, "error": "no page named that" }),
+                vec![json!({ "name": "nowhere", "up": 0, "error": "no page named that" })],
             ]),
         };
         let read = read_once(&mut collector);
@@ -475,19 +461,19 @@ mod tests {
     /// before's, which is handed over too if it hadn't been.
     #[test]
     fn a_read_that_panics_as_it_is_published_is_an_error_on_what_the_page_says() {
-        let known = json!([
-            { "name": "app:9100", "up": 1, "dropped": 0 },
-            { "name": "app:9100 queue", "value": 1.5 },
-        ]);
+        let known = vec![
+            json!({ "name": "app:9100", "up": 1, "dropped": 0 }),
+            json!({ "name": "app:9100 queue", "value": 1.5 }),
+        ];
         let page = Page::new("http://app:9100/metrics".to_string(), &[], 10, None);
-        let broke = Value::Array(page.failed(FAILED_UNEXPECTEDLY));
+        let broke = page.failed(FAILED_UNEXPECTEDLY);
         assert_eq!(broke[0]["name"], "app:9100");
         let mut collector = OpenMetricsCollector {
             background: Background::unpublished_after(known.clone(), broke),
         };
-        assert_eq!(collector.collect().unwrap(), known);
-        let broke = read_after_breaking(&mut collector, |collector, time| {
-            collector.entries(&known, time)
+        assert_eq!(collector.background.newest(), [Some(known.clone())]);
+        let broke = read_after_breaking(&mut collector, |_, time| {
+            maxnines_checks::openmetrics::entries(&known, time)
         });
         every_metric_has_an_entry(&collector, &broke);
         assert_eq!(broke.len(), OPENMETRICS.len());
@@ -526,9 +512,8 @@ mod tests {
     }
 
     #[test]
-    fn reading_no_pages_collects_and_says_nothing() {
+    fn reading_no_pages_says_nothing() {
         let mut collector = reading_nothing();
-        assert_eq!(collector.collect().unwrap(), json!([]));
         assert_eq!(collector.read(time()).unwrap(), []);
     }
 
@@ -541,7 +526,7 @@ mod tests {
             format!("http://{address}/metrics"),
             format!("http://{closed}/metrics"),
         ];
-        let mut collector = OpenMetricsCollector::new(
+        let collector = OpenMetricsCollector::new(
             urls,
             &[],
             &[],
@@ -550,7 +535,7 @@ mod tests {
         )
         .unwrap();
 
-        let output = collect_until(&mut collector, |output| {
+        let output = rows_until(&collector, |output| {
             output.as_array().is_some_and(|rows| rows.len() == 2)
         });
 
@@ -584,9 +569,9 @@ mod tests {
     fn read(urls: Vec<String>, local: &[&str], definitions: &PageDefinitions) -> Value {
         let local: Vec<String> = local.iter().map(|name| (*name).to_string()).collect();
         let interval = Duration::from_millis(200);
-        let mut collector =
+        let collector =
             OpenMetricsCollector::new(urls, &local, &[], definitions, interval).unwrap();
-        collect_until(&mut collector, |output| output.is_array())
+        rows_until(&collector, |_| true)
     }
 
     #[test]
