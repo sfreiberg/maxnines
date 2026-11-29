@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use maxnines_protocol::descriptions::{Description, Unit};
 use maxnines_protocol::entries::{Entry, EntryValue, Reading};
 use serde_json::{Number, Value};
@@ -95,6 +95,54 @@ impl Entries {
     /// such as a share of nothing.
     pub fn number(&mut self, metric: &str, series: &[&str], value: Option<f64>) {
         self.put(metric, series, number_read(value));
+    }
+
+    /// A count, or anything else read as a whole number, or nothing where the
+    /// system has none.
+    pub fn count<Whole: Into<Number>>(
+        &mut self,
+        metric: &str,
+        series: &[&str],
+        value: Option<Whole>,
+    ) {
+        let reading = match value {
+            Some(value) => Reading::Value(EntryValue::Number(value.into())),
+            None => Reading::Nothing,
+        };
+        self.put(metric, series, reading);
+    }
+
+    /// A yes or a no, or nothing where the system doesn't say.
+    pub fn flag(&mut self, metric: &str, series: &[&str], value: Option<bool>) {
+        let reading = match value {
+            Some(yes) => Reading::Value(EntryValue::Bool(yes)),
+            None => Reading::Nothing,
+        };
+        self.put(metric, series, reading);
+    }
+
+    /// Text that was read. Text with nothing in it says nothing, as there's
+    /// nothing there.
+    pub fn text(&mut self, metric: &str, series: &[&str], value: Option<&str>) {
+        let reading = match value {
+            Some(text) if !text.trim().is_empty() => {
+                Reading::Value(EntryValue::Text(text.to_string()))
+            }
+            _ => Reading::Nothing,
+        };
+        self.put(metric, series, reading);
+    }
+
+    /// A moment, said as text: `2026-11-28T09:00:00Z`.
+    pub fn moment(&mut self, metric: &str, series: &[&str], value: Option<DateTime<Utc>>) {
+        let text = value.map(|moment| moment.to_rfc3339_opts(SecondsFormat::AutoSi, true));
+        self.text(metric, series, text.as_deref());
+    }
+
+    /// What a reading says that's already worked out: a value, an error, or
+    /// nothing.
+    pub fn said(&mut self, metric: &str, series: &[&str], reading: Reading) {
+        self.put(metric, series, reading);
     }
 
     /// As [`Self::number`], for a series that's a row's labels, which is kept
@@ -343,6 +391,12 @@ pub fn filled(value: &Value) -> &Value {
 pub fn percent(part: &Value, whole: &Value) -> Option<f64> {
     let (part, whole) = (part.as_f64()?, whole.as_f64()?);
     (whole > 0.0).then(|| part / whole * 100.0)
+}
+
+/// `part` as a percentage of `whole`, or nothing when there's no whole to be a
+/// share of.
+pub fn share(part: u64, whole: u64) -> Option<f64> {
+    (whole > 0).then(|| part as f64 / whole as f64 * 100.0)
 }
 
 /// The error every one of a collector's metrics has when collecting failed, for a
@@ -995,6 +1049,13 @@ mod tests {
         assert_eq!(percent(&Value::Null, &json!(4)), None);
         assert_eq!(percent(&json!(1), &Value::Null), None);
         assert_eq!(percent(&json!("1"), &json!(4)), None);
+    }
+
+    #[test]
+    fn a_share_needs_a_whole() {
+        assert_eq!(share(1, 4), Some(25.0));
+        assert_eq!(share(0, 4), Some(0.0));
+        assert_eq!(share(1, 0), None);
     }
 
     #[test]

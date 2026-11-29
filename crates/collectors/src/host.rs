@@ -1,7 +1,6 @@
 //! What can be read about a host from inside it, which needs nothing installed.
 //! Agents report these, and so does the server about the host it's on.
 
-use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -9,17 +8,15 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use maxnines_protocol::descriptions::{Description, Unit, names_of};
 use maxnines_protocol::entries::Entry;
-use maxnines_protocol::totals::{Change, change};
-use serde_json::{Value, json};
 use sysinfo::{Disk, Disks, InterfaceOperationalState, Networks, System};
 use systemstat::Platform;
 
 use crate::Collector;
-use crate::disk_activity::DiskActivity;
-use crate::entries::{Entries, at, named, percent};
+use crate::disk_activity::{Activity, DiskActivity};
+use crate::entries::{Entries, share};
 use crate::file_systems;
-use crate::interface_drops::{self, Drops};
-use crate::system::{self, CpuTime};
+use crate::interface_drops;
+use crate::system::{self, CpuShares, CpuTime, MemoryDetail};
 
 pub struct HostCollector;
 
@@ -28,26 +25,28 @@ impl Collector for HostCollector {
         "host"
     }
 
-    fn collect(&mut self) -> Result<Value> {
-        let booted_at = System::boot_time()
-            .ok()
-            .and_then(|seconds| DateTime::from_timestamp(i64::try_from(seconds).ok()?, 0));
-        Ok(json!({
-            "uptime_secs": System::uptime().ok(),
-            "booted_at": booted_at,
-        }))
-    }
-
     fn descriptions(&self) -> &'static [Description] {
         &HOST_DESCRIPTIONS
     }
 
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time, &HOST_DESCRIPTIONS);
-        entries.read("host.uptime", &[], at(output, "uptime_secs"));
-        entries.read("host.booted_at", &[], at(output, "booted_at"));
-        entries.done()
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+        let booted_at = System::boot_time()
+            .ok()
+            .and_then(|seconds| DateTime::from_timestamp(i64::try_from(seconds).ok()?, 0));
+        Ok(host_entries(System::uptime().ok(), booted_at, time))
     }
+}
+
+/// How long the host has been up, in seconds, and when it started, as entries.
+fn host_entries(
+    uptime: Option<u64>,
+    booted_at: Option<DateTime<Utc>>,
+    time: DateTime<Utc>,
+) -> Vec<Entry> {
+    let mut entries = Entries::at(time, &HOST_DESCRIPTIONS);
+    entries.count("host.uptime", &[], uptime);
+    entries.moment("host.booted_at", &[], booted_at);
+    entries.done()
 }
 
 /// The host's metrics.
@@ -60,36 +59,53 @@ pub const HOST_DESCRIPTIONS: [Description; 2] = [
 pub struct CpuCollector {
     system: System,
     time: CpuTime,
-    context_switches: Change,
-    interrupts: Change,
 }
 
 impl CpuCollector {
     pub fn new() -> Result<Self> {
         let mut system = System::new()?;
         system.refresh_cpu_usage();
-        let mut collector = Self {
+        Ok(Self {
             system,
             time: CpuTime::new(),
-            context_switches: Change::default(),
-            interrupts: Change::default(),
-        };
-        collector.count();
-        Ok(collector)
+        })
     }
 
-    /// Reads the context switches and interrupts counted since the host started,
-    /// giving for each the change since the last call and then the count itself.
-    fn count(&mut self) -> [(Option<u64>, Option<u64>); 2] {
+    /// How busy the processors have been since the last look.
+    fn measure(&mut self) -> CpuReading {
+        self.system.refresh_cpu_usage();
         let (context_switches, interrupts) = system::cpu_counters();
-        [
-            (
-                self.context_switches.update(context_switches),
-                context_switches,
-            ),
-            (self.interrupts.update(interrupts), interrupts),
-        ]
+        CpuReading {
+            usage: Some(f64::from(self.system.global_cpu_usage())),
+            cores: self
+                .system
+                .cpus()
+                .iter()
+                .map(|core| f64::from(core.usage()))
+                .collect(),
+            load: System::load_average()
+                .ok()
+                .map(|load| [load.one, load.five, load.fifteen]),
+            time: self.time.measure(),
+            context_switches,
+            interrupts,
+        }
     }
+}
+
+/// One look at the processors.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct CpuReading {
+    usage: Option<f64>,
+    /// Each core's usage, by its number.
+    cores: Vec<f64>,
+    /// Over the last 1, 5 and 15 minutes. Windows has none.
+    load: Option<[f64; 3]>,
+    /// None on a first look, which has nothing to measure from.
+    time: Option<CpuShares>,
+    /// Running totals since the host started.
+    context_switches: Option<u64>,
+    interrupts: Option<u64>,
 }
 
 impl Collector for CpuCollector {
@@ -97,66 +113,37 @@ impl Collector for CpuCollector {
         "cpu"
     }
 
-    fn collect(&mut self) -> Result<Value> {
-        self.system.refresh_cpu_usage();
-        let per_core: Vec<f32> = self.system.cpus().iter().map(|c| c.usage()).collect();
-        let load = System::load_average().ok();
-        let [
-            (context_switches, context_switches_total),
-            (interrupts, interrupts_total),
-        ] = self.count();
-
-        Ok(json!({
-            "context_switches_total": context_switches_total,
-            "interrupts_total": interrupts_total,
-            "usage_percent": self.system.global_cpu_usage(),
-            "per_core_percent": per_core,
-            "time_percent": self.time.measure(),
-            "context_switches": context_switches,
-            "interrupts": interrupts,
-            "load_average": load.map(|l| json!({
-                "one": l.one,
-                "five": l.five,
-                "fifteen": l.fifteen,
-            })),
-        }))
-    }
-
     fn descriptions(&self) -> &'static [Description] {
         &CPU_DESCRIPTIONS
     }
 
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time, &CPU_DESCRIPTIONS);
-        entries.read("cpu.usage", &[], at(output, "usage_percent"));
-        match at(output, "per_core_percent").as_array() {
-            Some(cores) if !cores.is_empty() => {
-                for (index, core) in cores.iter().enumerate() {
-                    entries.read("cpu.cores", &[&index.to_string()], core);
-                }
-            }
-            _ => entries.nothing("cpu.cores", &[]),
-        }
-        // Windows has no load average.
-        for (series, field) in [
-            ("1 minute", "load_average.one"),
-            ("5 minutes", "load_average.five"),
-            ("15 minutes", "load_average.fifteen"),
-        ] {
-            entries.read("cpu.load", &[series], at(output, field));
-        }
-        for (series, field) in CPU_TIMES {
-            entries.read("cpu.time", &[series], at(output, field));
-        }
-        // Running totals since the host started.
-        entries.read(
-            "cpu.context_switches",
-            &[],
-            at(output, "context_switches_total"),
-        );
-        entries.read("cpu.interrupts", &[], at(output, "interrupts_total"));
-        entries.done()
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+        Ok(cpu_entries(&self.measure(), time))
     }
+}
+
+fn cpu_entries(cpu: &CpuReading, time: DateTime<Utc>) -> Vec<Entry> {
+    let mut entries = Entries::at(time, &CPU_DESCRIPTIONS);
+    entries.number("cpu.usage", &[], cpu.usage);
+    if cpu.cores.is_empty() {
+        entries.nothing("cpu.cores", &[]);
+    }
+    for (index, core) in cpu.cores.iter().enumerate() {
+        entries.number("cpu.cores", &[&index.to_string()], Some(*core));
+    }
+    for (at, series) in ["1 minute", "5 minutes", "15 minutes"]
+        .into_iter()
+        .enumerate()
+    {
+        entries.number("cpu.load", &[series], cpu.load.map(|load| load[at]));
+    }
+    let shares = cpu.time.unwrap_or_default();
+    for (series, share) in CPU_TIMES {
+        entries.number("cpu.time", &[series], share(&shares));
+    }
+    entries.count("cpu.context_switches", &[], cpu.context_switches);
+    entries.count("cpu.interrupts", &[], cpu.interrupts);
+    entries.done()
 }
 
 /// The processors' metrics.
@@ -186,45 +173,61 @@ pub const CPU_DESCRIPTIONS: [Description; 6] = [
         .described("Hardware interrupts, counted since the host started. Linux and FreeBSD"),
 ];
 
-/// The kinds of processor time, as a series is called and as it's read.
-const CPU_TIMES: [(&str, &str); 7] = [
-    ("User", "time_percent.user"),
-    ("System", "time_percent.system"),
-    ("Nice", "time_percent.nice"),
-    ("Interrupt", "time_percent.interrupt"),
-    ("I/O wait", "time_percent.iowait"),
-    ("Steal", "time_percent.steal"),
-    ("Idle", "time_percent.idle"),
+/// One kind of processor time's share of it all.
+type Share = fn(&CpuShares) -> Option<f64>;
+
+/// The kinds of processor time, as a series is called, and each one's share.
+const CPU_TIMES: [(&str, Share); 7] = [
+    ("User", |time| time.user),
+    ("System", |time| time.system),
+    ("Nice", |time| time.nice),
+    ("Interrupt", |time| time.interrupt),
+    ("I/O wait", |time| time.iowait),
+    ("Steal", |time| time.steal),
+    ("Idle", |time| time.idle),
 ];
 
 pub struct MemoryCollector {
     system: System,
     stats: systemstat::System,
-    swap_in: Change,
-    swap_out: Change,
 }
 
 impl MemoryCollector {
     pub fn new() -> Result<Self> {
-        let mut collector = Self {
+        Ok(Self {
             system: System::new()?,
             stats: systemstat::System::new(),
-            swap_in: Change::default(),
-            swap_out: Change::default(),
-        };
-        collector.count();
-        Ok(collector)
+        })
     }
 
-    /// Reads the pages swapped in and out since the host started, giving for each
-    /// the change since the last call and then the count itself.
-    fn count(&mut self) -> [(Option<u64>, Option<u64>); 2] {
+    fn measure(&mut self) -> MemoryReading {
+        self.system.refresh_memory();
         let (swap_in, swap_out) = system::swap_counters();
-        [
-            (self.swap_in.update(swap_in), swap_in),
-            (self.swap_out.update(swap_out), swap_out),
-        ]
+        MemoryReading {
+            total: self.system.total_memory(),
+            used: self.system.used_memory(),
+            available: self.system.available_memory(),
+            swap_total: self.system.total_swap(),
+            swap_used: self.system.used_swap(),
+            detail: system::memory_detail(&self.stats),
+            swap_in,
+            swap_out,
+        }
     }
+}
+
+/// One look at memory, in bytes.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct MemoryReading {
+    total: u64,
+    used: u64,
+    available: u64,
+    swap_total: u64,
+    swap_used: u64,
+    detail: Option<MemoryDetail>,
+    /// Pages swapped in and out, counted since the host started.
+    swap_in: Option<u64>,
+    swap_out: Option<u64>,
 }
 
 impl Collector for MemoryCollector {
@@ -232,63 +235,38 @@ impl Collector for MemoryCollector {
         "memory"
     }
 
-    fn collect(&mut self) -> Result<Value> {
-        self.system.refresh_memory();
-        let [(swap_in, swap_in_total), (swap_out, swap_out_total)] = self.count();
-        Ok(json!({
-            "swap_in_pages_total": swap_in_total,
-            "swap_out_pages_total": swap_out_total,
-            "detail": system::memory_detail(&self.stats),
-            "swap_in_pages": swap_in,
-            "swap_out_pages": swap_out,
-            "total_bytes": self.system.total_memory(),
-            "used_bytes": self.system.used_memory(),
-            "available_bytes": self.system.available_memory(),
-            "swap_total_bytes": self.system.total_swap(),
-            "swap_used_bytes": self.system.used_swap(),
-        }))
-    }
-
     fn descriptions(&self) -> &'static [Description] {
         &MEMORY_DESCRIPTIONS
     }
 
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time, &MEMORY_DESCRIPTIONS);
-        let memory = percent(at(output, "used_bytes"), at(output, "total_bytes"));
-        entries.number("memory.usage", &["Memory"], memory);
-        // A host with no swap has no share of it in use.
-        let swap = percent(
-            at(output, "swap_used_bytes"),
-            at(output, "swap_total_bytes"),
-        );
-        entries.number("memory.usage", &["Swap"], swap);
-        for (metric, field) in [
-            ("memory.total", "total_bytes"),
-            ("memory.used", "used_bytes"),
-            ("memory.available", "available_bytes"),
-            ("memory.swap_total", "swap_total_bytes"),
-            ("memory.swap_used", "swap_used_bytes"),
-        ] {
-            entries.read(metric, &[], at(output, field));
-        }
-        // Each system has its own kinds, so the others have nothing.
-        for (series, field) in MEMORY_KINDS {
-            entries.read("memory.detail", &[series], at(output, field));
-        }
-        // Running totals since the host started.
-        entries.read(
-            "memory.swap_activity",
-            &["Pages in"],
-            at(output, "swap_in_pages_total"),
-        );
-        entries.read(
-            "memory.swap_activity",
-            &["Pages out"],
-            at(output, "swap_out_pages_total"),
-        );
-        entries.done()
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+        Ok(memory_entries(&self.measure(), time))
     }
+}
+
+fn memory_entries(memory: &MemoryReading, time: DateTime<Utc>) -> Vec<Entry> {
+    let mut entries = Entries::at(time, &MEMORY_DESCRIPTIONS);
+    entries.number(
+        "memory.usage",
+        &["Memory"],
+        share(memory.used, memory.total),
+    );
+    // A host with no swap has no share of it in use.
+    let swap = share(memory.swap_used, memory.swap_total);
+    entries.number("memory.usage", &["Swap"], swap);
+    entries.count("memory.total", &[], Some(memory.total));
+    entries.count("memory.used", &[], Some(memory.used));
+    entries.count("memory.available", &[], Some(memory.available));
+    entries.count("memory.swap_total", &[], Some(memory.swap_total));
+    entries.count("memory.swap_used", &[], Some(memory.swap_used));
+    // Each system has its own kinds, so the others have nothing.
+    let detail = memory.detail.unwrap_or_default();
+    for (series, bytes) in MEMORY_KINDS {
+        entries.count("memory.detail", &[series], bytes(&detail));
+    }
+    entries.count("memory.swap_activity", &["Pages in"], memory.swap_in);
+    entries.count("memory.swap_activity", &["Pages out"], memory.swap_out);
+    entries.done()
 }
 
 /// Memory's metrics.
@@ -320,21 +298,24 @@ pub const MEMORY_DESCRIPTIONS: [Description; 8] = [
         ),
 ];
 
-/// The kinds of memory use, as a series is called and as it's read.
-const MEMORY_KINDS: [(&str, &str); 13] = [
-    ("Active", "detail.active_bytes"),
-    ("Inactive", "detail.inactive_bytes"),
-    ("Wired", "detail.wired_bytes"),
-    ("Cached", "detail.cached_bytes"),
-    ("Buffers", "detail.buffers_bytes"),
-    ("Slab", "detail.slab_bytes"),
-    ("Shared", "detail.shared_bytes"),
-    ("Compressed", "detail.compressed_bytes"),
-    ("Speculative", "detail.speculative_bytes"),
-    ("Purgeable", "detail.purgeable_bytes"),
-    ("ZFS cache", "detail.zfs_arc_bytes"),
-    ("Page file", "detail.page_file_bytes"),
-    ("Free", "detail.free_bytes"),
+/// How much memory one kind of use has.
+type Used = fn(&MemoryDetail) -> Option<u64>;
+
+/// The kinds of memory use, as a series is called, and how much each has.
+const MEMORY_KINDS: [(&str, Used); 13] = [
+    ("Active", |detail| detail.active),
+    ("Inactive", |detail| detail.inactive),
+    ("Wired", |detail| detail.wired),
+    ("Cached", |detail| detail.cached),
+    ("Buffers", |detail| detail.buffers),
+    ("Slab", |detail| detail.slab),
+    ("Shared", |detail| detail.shared),
+    ("Compressed", |detail| detail.compressed),
+    ("Speculative", |detail| detail.speculative),
+    ("Purgeable", |detail| detail.purgeable),
+    ("ZFS cache", |detail| detail.zfs_arc),
+    ("Page file", |detail| detail.page_file),
+    ("Free", |detail| detail.free),
 ];
 
 pub struct DiskCollector {
@@ -360,14 +341,8 @@ impl DiskCollector {
             None => file_systems::is_real(disk),
         }
     }
-}
 
-impl Collector for DiskCollector {
-    fn name(&self) -> &'static str {
-        "disk"
-    }
-
-    fn collect(&mut self) -> Result<Value> {
+    fn measure(&mut self) -> Vec<DiskReading> {
         self.disks.refresh(true);
 
         let wanted: Vec<&Disk> = self.disks.iter().filter(|disk| self.wanted(disk)).collect();
@@ -380,64 +355,102 @@ impl Collector for DiskCollector {
             ),
         };
         let activity = self.activity.measure(&disks);
-        let disks: Vec<Value> = disks
+        disks
             .into_iter()
             .map(|disk| {
-                let mount_point = disk.mount_point().to_string_lossy();
-                let total = disk.total_space();
-                let available = disk.available_space();
+                let mount_point = disk.mount_point().to_string_lossy().into_owned();
+                let (total, available) = (disk.total_space(), disk.available_space());
                 let usage = disk.usage();
-                let mut output = json!({
-                    "name": disk.name().to_string_lossy(),
-                    "mount_point": mount_point,
-                    "file_system": disk.file_system().to_string_lossy(),
-                    "total_bytes": total,
-                    "available_bytes": available,
-                    "used_bytes": total.saturating_sub(available),
-                    "removable": disk.is_removable(),
-                    "read_only": disk.is_read_only(),
-                    "kind": disk.kind().to_string(),
-                    "read_bytes": usage.read_bytes,
-                    "written_bytes": usage.written_bytes,
-                    "read_bytes_total": usage.total_read_bytes,
-                    "written_bytes_total": usage.total_written_bytes,
-                });
-                if let Some((total, free)) = inodes(disk.mount_point()) {
-                    output["inodes_total"] = json!(total);
-                    output["inodes_used"] = json!(total.saturating_sub(free));
+                DiskReading {
+                    device: disk.name().to_string_lossy().into_owned(),
+                    file_system: disk.file_system().to_string_lossy().into_owned(),
+                    kind: disk.kind().to_string(),
+                    total,
+                    available,
+                    used: total.saturating_sub(available),
+                    removable: disk.is_removable(),
+                    read_only: disk.is_read_only(),
+                    read: usage.total_read_bytes,
+                    written: usage.total_written_bytes,
+                    inodes: inodes(disk.mount_point())
+                        .map(|(total, free)| (total, total.saturating_sub(free))),
+                    activity: activity.get(&mount_point).copied(),
+                    mount_point,
                 }
-                if let (Some(measured), Some(fields)) =
-                    (activity.get(mount_point.as_ref()), output.as_object_mut())
-                {
-                    measured.add_to(fields);
-                }
-                output
             })
-            .collect();
+            .collect()
+    }
+}
 
-        Ok(Value::Array(disks))
+/// One look at a disk. Sizes are in bytes.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct DiskReading {
+    mount_point: String,
+    /// The device it's on, as the system names it.
+    device: String,
+    file_system: String,
+    /// An SSD or a hard disk, where the system says.
+    kind: String,
+    total: u64,
+    available: u64,
+    used: u64,
+    removable: bool,
+    read_only: bool,
+    /// Read and written, counted since the disk appeared.
+    read: u64,
+    written: u64,
+    /// How many inodes it has, and how many are used, where it has them.
+    inodes: Option<(u64, u64)>,
+    /// What it did since the last look, from the second look on, where it's measured.
+    activity: Option<Activity>,
+}
+
+impl Collector for DiskCollector {
+    fn name(&self) -> &'static str {
+        "disk"
     }
 
     fn descriptions(&self) -> &'static [Description] {
         &DISK_DESCRIPTIONS
     }
 
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time, &DISK_DESCRIPTIONS);
-        let disks = output.as_array().map(Vec::as_slice).unwrap_or_default();
-        for (mount_point, disk) in named(disks, "mount_point") {
-            let series = [mount_point];
-            let used = percent(at(disk, "used_bytes"), at(disk, "total_bytes"));
-            entries.number("disk.usage", &series, used);
-            let inodes = percent(at(disk, "inodes_used"), at(disk, "inodes_total"));
-            entries.number("disk.inodes", &series, inodes);
-            for (metric, field) in DISK_FIELDS {
-                entries.read(metric, &series, at(disk, field));
-            }
-        }
-        entries.fill(&DISK_METRICS);
-        entries.done()
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+        Ok(disk_entries(&self.measure(), time))
     }
+}
+
+fn disk_entries(disks: &[DiskReading], time: DateTime<Utc>) -> Vec<Entry> {
+    let mut entries = Entries::at(time, &DISK_DESCRIPTIONS);
+    for disk in disks {
+        let series = [disk.mount_point.as_str()];
+        entries.number("disk.usage", &series, share(disk.used, disk.total));
+        let inodes = disk.inodes.and_then(|(total, used)| share(used, total));
+        entries.number("disk.inodes", &series, inodes);
+        entries.count("disk.total", &series, Some(disk.total));
+        entries.count("disk.used", &series, Some(disk.used));
+        entries.count("disk.available", &series, Some(disk.available));
+        entries.count("disk.read", &series, Some(disk.read));
+        entries.count("disk.written", &series, Some(disk.written));
+        let activity = disk.activity;
+        let measured = |pick: fn(&Activity) -> Option<f64>| activity.as_ref().and_then(pick);
+        entries.number("disk.busy", &series, measured(|done| done.busy_percent));
+        let read_ops = measured(|done| Some(done.read_ops_per_sec));
+        entries.number("disk.read_ops", &series, read_ops);
+        let write_ops = measured(|done| Some(done.write_ops_per_sec));
+        entries.number("disk.write_ops", &series, write_ops);
+        let read_latency = measured(|done| done.read_latency_secs);
+        entries.number("disk.read_latency", &series, read_latency);
+        let write_latency = measured(|done| done.write_latency_secs);
+        entries.number("disk.write_latency", &series, write_latency);
+        entries.number("disk.queue", &series, measured(|done| done.queue_length));
+        entries.text("disk.device", &series, Some(&disk.device));
+        entries.text("disk.file_system", &series, Some(&disk.file_system));
+        entries.text("disk.kind", &series, Some(&disk.kind));
+        entries.flag("disk.removable", &series, Some(disk.removable));
+        entries.flag("disk.read_only", &series, Some(disk.read_only));
+    }
+    entries.fill(&DISK_METRICS);
+    entries.done()
 }
 
 /// A disk's metrics, each with a series for every mount point.
@@ -496,27 +509,6 @@ pub const DISK_DESCRIPTIONS: [Description; 18] = [
         .described("Whether it's mounted so nothing can be written"),
 ];
 
-/// A disk's metrics that are read as they are, and what each is read from. What's
-/// read and written are running totals since the disk appeared.
-const DISK_FIELDS: [(&str, &str); 16] = [
-    ("disk.total", "total_bytes"),
-    ("disk.used", "used_bytes"),
-    ("disk.available", "available_bytes"),
-    ("disk.read", "read_bytes_total"),
-    ("disk.written", "written_bytes_total"),
-    ("disk.busy", "busy_percent"),
-    ("disk.read_ops", "read_ops_per_sec"),
-    ("disk.write_ops", "write_ops_per_sec"),
-    ("disk.read_latency", "read_latency_secs"),
-    ("disk.write_latency", "write_latency_secs"),
-    ("disk.queue", "queue_length"),
-    ("disk.device", "name"),
-    ("disk.file_system", "file_system"),
-    ("disk.kind", "kind"),
-    ("disk.removable", "removable"),
-    ("disk.read_only", "read_only"),
-];
-
 /// Every metric a disk has.
 const DISK_METRICS: [&str; 18] = names_of(&DISK_DESCRIPTIONS);
 
@@ -555,30 +547,19 @@ fn is_reported(addresses: &[IpAddr], macos: bool) -> bool {
 
 pub struct NetworkCollector {
     networks: Networks,
-    /// Drops at the last sample, as the system keeps running totals.
-    drops: HashMap<String, Drops>,
 }
 
 impl NetworkCollector {
     pub fn new() -> Result<Self> {
         Ok(Self {
             networks: Networks::new_with_refreshed_list()?,
-            drops: interface_drops::totals(),
         })
     }
-}
 
-impl Collector for NetworkCollector {
-    fn name(&self) -> &'static str {
-        "network"
-    }
-
-    fn collect(&mut self) -> Result<Value> {
+    fn measure(&mut self) -> Vec<InterfaceReading> {
         self.networks.refresh(true);
         let drops = interface_drops::totals();
-
-        let interfaces: serde_json::Map<String, Value> = self
-            .networks
+        self.networks
             .iter()
             .filter(|(_, data)| {
                 let addresses: Vec<IpAddr> = data
@@ -589,69 +570,85 @@ impl Collector for NetworkCollector {
                 is_reported(&addresses, cfg!(target_os = "macos"))
             })
             .map(|(name, data)| {
-                let mut stats = json!({
-                    "received_bytes": data.received(),
-                    "transmitted_bytes": data.transmitted(),
-                    "packets_received": data.packets_received(),
-                    "packets_transmitted": data.packets_transmitted(),
-                    "receive_errors": data.errors_on_received(),
-                    "transmit_errors": data.errors_on_transmitted(),
-                    "total_received_bytes": data.total_received(),
-                    "total_transmitted_bytes": data.total_transmitted(),
-                    "total_receive_errors": data.total_errors_on_received(),
-                    "total_transmit_errors": data.total_errors_on_transmitted(),
-                    "total_packets_received": data.total_packets_received(),
-                    "total_packets_transmitted": data.total_packets_transmitted(),
-                    "link_up": link_up(data.operational_state()),
-                });
                 let name = name.to_string_lossy().into_owned();
-                let (before, after) = (self.drops.get(&name), drops.get(&name));
-                if let (Some(after), Some(fields)) = (after, stats.as_object_mut()) {
-                    let totals = [
-                        ("total_receive_drops", after.received),
-                        ("total_transmit_drops", after.transmitted),
-                    ];
-                    for (field, total) in totals {
-                        if let Some(total) = total {
-                            fields.insert(field.into(), json!(total));
-                        }
-                    }
+                let dropped = drops.get(&name);
+                InterfaceReading {
+                    received: data.total_received(),
+                    transmitted: data.total_transmitted(),
+                    packets_received: data.total_packets_received(),
+                    packets_transmitted: data.total_packets_transmitted(),
+                    receive_errors: data.total_errors_on_received(),
+                    transmit_errors: data.total_errors_on_transmitted(),
+                    receive_drops: dropped.and_then(|drops| drops.received),
+                    transmit_drops: dropped.and_then(|drops| drops.transmitted),
+                    link: link_up(data.operational_state()),
+                    name,
                 }
-                if let (Some(before), Some(after), Some(fields)) =
-                    (before, after, stats.as_object_mut())
-                {
-                    let received = before.received.zip(after.received);
-                    let received = received.map(|(last, total)| change(last, total));
-                    let sent = before.transmitted.zip(after.transmitted);
-                    let sent = sent.map(|(last, total)| change(last, total));
-                    for (field, value) in [("receive_drops", received), ("transmit_drops", sent)] {
-                        if let Some(value) = value {
-                            fields.insert(field.into(), json!(value));
-                        }
-                    }
-                }
-                (name, stats)
             })
-            .collect();
-        self.drops = drops;
+            .collect()
+    }
+}
 
-        Ok(Value::Object(interfaces))
+/// One look at an interface: running totals since it appeared, and whether its
+/// link is up.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct InterfaceReading {
+    name: String,
+    /// Bytes.
+    received: u64,
+    transmitted: u64,
+    packets_received: u64,
+    packets_transmitted: u64,
+    receive_errors: u64,
+    transmit_errors: u64,
+    /// Not every system counts both.
+    receive_drops: Option<u64>,
+    transmit_drops: Option<u64>,
+    /// Where the system says.
+    link: Option<bool>,
+}
+
+impl Collector for NetworkCollector {
+    fn name(&self) -> &'static str {
+        "network"
     }
 
     fn descriptions(&self) -> &'static [Description] {
         &NETWORK_DESCRIPTIONS
     }
 
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time, &NETWORK_DESCRIPTIONS);
-        for (name, interface) in output.as_object().into_iter().flatten() {
-            for (metric, field) in NETWORK_FIELDS {
-                entries.read(metric, &[name], at(interface, field));
-            }
-        }
-        entries.fill(&NETWORK_METRICS);
-        entries.done()
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+        Ok(network_entries(&self.measure(), time))
     }
+}
+
+fn network_entries(interfaces: &[InterfaceReading], time: DateTime<Utc>) -> Vec<Entry> {
+    let mut entries = Entries::at(time, &NETWORK_DESCRIPTIONS);
+    for interface in interfaces {
+        let series = [interface.name.as_str()];
+        let totals = [
+            ("network.received", Some(interface.received)),
+            ("network.transmitted", Some(interface.transmitted)),
+            ("network.packets.received", Some(interface.packets_received)),
+            (
+                "network.packets.transmitted",
+                Some(interface.packets_transmitted),
+            ),
+            ("network.errors.received", Some(interface.receive_errors)),
+            (
+                "network.errors.transmitted",
+                Some(interface.transmit_errors),
+            ),
+            ("network.drops.received", interface.receive_drops),
+            ("network.drops.transmitted", interface.transmit_drops),
+        ];
+        for (metric, total) in totals {
+            entries.count(metric, &series, total);
+        }
+        entries.flag("network.link", &series, interface.link);
+    }
+    entries.fill(&NETWORK_METRICS);
+    entries.done()
 }
 
 /// An interface's metrics, each with a series for every interface.
@@ -699,28 +696,14 @@ pub const NETWORK_DESCRIPTIONS: [Description; 9] = [
         .described("Whether its link is up, where the system says"),
 ];
 
-/// An interface's metrics, and what each is read from: running totals since the
-/// interface appeared, and whether its link is up, where the system says.
-const NETWORK_FIELDS: [(&str, &str); 9] = [
-    ("network.received", "total_received_bytes"),
-    ("network.transmitted", "total_transmitted_bytes"),
-    ("network.packets.received", "total_packets_received"),
-    ("network.packets.transmitted", "total_packets_transmitted"),
-    ("network.errors.received", "total_receive_errors"),
-    ("network.errors.transmitted", "total_transmit_errors"),
-    ("network.drops.received", "total_receive_drops"),
-    ("network.drops.transmitted", "total_transmit_drops"),
-    ("network.link", "link_up"),
-];
-
 const NETWORK_METRICS: [&str; 9] = names_of(&NETWORK_DESCRIPTIONS);
 
-/// 1 or 0 where the system says, and nothing where it doesn't, so that an
-/// interface with no known state can't set off an alert.
-fn link_up(state: InterfaceOperationalState) -> Option<u8> {
+/// Whether the link is up where the system says, and nothing where it doesn't, so
+/// that an interface with no known state can't set off an alert.
+fn link_up(state: InterfaceOperationalState) -> Option<bool> {
     match state {
-        InterfaceOperationalState::Up => Some(1),
-        InterfaceOperationalState::Down | InterfaceOperationalState::LowerLayerDown => Some(0),
+        InterfaceOperationalState::Up => Some(true),
+        InterfaceOperationalState::Down | InterfaceOperationalState::LowerLayerDown => Some(false),
         _ => None,
     }
 }
@@ -740,32 +723,28 @@ pub fn all() -> Result<Vec<Box<dyn Collector + Send>>> {
 mod tests {
     use std::time::Duration;
 
+    use serde_json::{Value, json};
+
     use super::*;
     use crate::entries::testing::{every_metric_has_an_entry, said, time};
-
-    /// So none is described and never read, or read under a name nothing describes.
-    #[test]
-    fn every_field_of_a_disk_and_an_interface_is_a_metric_it_describes() {
-        for (metric, _) in DISK_FIELDS {
-            assert!(DISK_METRICS.contains(&metric), "{metric}");
-        }
-        assert_eq!(NETWORK_FIELDS.map(|(metric, _)| metric), NETWORK_METRICS);
-    }
 
     #[test]
     fn cpu_time_adds_up_to_the_whole_of_the_time_measured() {
         let mut collector = CpuCollector::new().unwrap();
         std::thread::sleep(Duration::from_millis(250));
-        let output = collector.collect().unwrap();
         // Linux also reports iowait and steal, so every part counts.
-        let time = &output["time_percent"];
-        let total: f64 = time
-            .as_object()
-            .unwrap()
-            .values()
-            .map(|part| part.as_f64().unwrap())
-            .sum();
-        assert!((99.0..=101.0).contains(&total), "{time}");
+        let time = collector.measure().time.unwrap();
+        let parts = [
+            time.user,
+            time.nice,
+            time.system,
+            time.interrupt,
+            time.iowait,
+            time.steal,
+            time.idle,
+        ];
+        let total: f64 = parts.into_iter().flatten().sum();
+        assert!((99.0..=101.0).contains(&total), "{time:?}");
     }
 
     #[test]
@@ -779,28 +758,33 @@ mod tests {
 
     #[test]
     fn memory_reports_what_it_is_used_for() {
-        let output = MemoryCollector::new().unwrap().collect().unwrap();
+        let detail = MemoryCollector::new().unwrap().measure().detail.unwrap();
         // Windows has no figure for truly free memory, only for its page files.
         let reported = if cfg!(windows) {
-            "page_file_bytes"
+            detail.page_file
         } else {
-            "free_bytes"
+            detail.free
         };
-        assert!(output["detail"][reported].as_u64().is_some(), "{output}");
+        assert!(reported.is_some(), "{detail:?}");
     }
 
     #[test]
     fn cpu_entries_are_its_metrics_with_a_series_for_each_part() {
-        let output = json!({
-            "usage_percent": 12.5,
-            "per_core_percent": [10.0, 15.0],
-            "time_percent": { "user": 8.0, "system": 4.5, "idle": 87.5 },
-            "context_switches": 40, "context_switches_total": 9000,
-            "interrupts": 7, "interrupts_total": 800,
-            "load_average": { "one": 1.5, "five": 1.0, "fifteen": 0.5 },
-        });
+        let cpu = CpuReading {
+            usage: Some(12.5),
+            cores: vec![10.0, 15.0],
+            time: Some(CpuShares {
+                user: Some(8.0),
+                system: Some(4.5),
+                idle: Some(87.5),
+                ..CpuShares::default()
+            }),
+            context_switches: Some(9000),
+            interrupts: Some(800),
+            load: Some([1.5, 1.0, 0.5]),
+        };
         let collector = CpuCollector::new().unwrap();
-        let entries = collector.entries(&output, time());
+        let entries = cpu_entries(&cpu, time());
         assert_eq!(
             said(&entries),
             [
@@ -826,8 +810,11 @@ mod tests {
         every_metric_has_an_entry(&collector, &entries);
 
         // Windows has no load average, and a first sample no times.
-        let bare = collector.entries(&json!({ "usage_percent": 3.0 }), time());
-        let bare = said(&bare);
+        let bare = CpuReading {
+            usage: Some(3.0),
+            ..CpuReading::default()
+        };
+        let bare = said(&cpu_entries(&bare, time()));
         assert!(bare.contains(&("cpu.cores".to_string(), Value::Null)));
         assert!(bare.contains(&("cpu.load[1 minute]".to_string(), Value::Null)));
         assert!(bare.contains(&("cpu.interrupts".to_string(), Value::Null)));
@@ -835,15 +822,22 @@ mod tests {
 
     #[test]
     fn memory_entries_work_out_how_much_is_used() {
-        let output = json!({
-            "total_bytes": 1000, "used_bytes": 250, "available_bytes": 700,
-            "swap_total_bytes": 0, "swap_used_bytes": 0,
-            "detail": { "active_bytes": 100, "free_bytes": 600 },
-            "swap_in_pages": 1, "swap_in_pages_total": 50,
-            "swap_out_pages": 2, "swap_out_pages_total": 60,
-        });
+        let memory = MemoryReading {
+            total: 1000,
+            used: 250,
+            available: 700,
+            swap_total: 0,
+            swap_used: 0,
+            detail: Some(MemoryDetail {
+                active: Some(100),
+                free: Some(600),
+                ..MemoryDetail::default()
+            }),
+            swap_in: Some(50),
+            swap_out: Some(60),
+        };
         let collector = MemoryCollector::new().unwrap();
-        let entries = collector.entries(&output, time());
+        let entries = memory_entries(&memory, time());
         let said = said(&entries);
         assert_eq!(said[0], ("memory.usage[Memory]".to_string(), json!(25.0)));
         // With no swap there's no share of it in use.
@@ -870,34 +864,51 @@ mod tests {
     #[test]
     fn what_disks_interfaces_and_the_host_really_say_becomes_entries_for_their_metrics() {
         let mut disk = DiskCollector::new(None).unwrap();
-        let output = disk.collect().unwrap();
-        every_metric_has_an_entry(&disk, &disk.entries(&output, time()));
+        let entries = disk.read(time()).unwrap();
+        every_metric_has_an_entry(&disk, &entries);
         let mut network = NetworkCollector::new().unwrap();
-        let output = network.collect().unwrap();
-        every_metric_has_an_entry(&network, &network.entries(&output, time()));
+        let entries = network.read(time()).unwrap();
+        every_metric_has_an_entry(&network, &entries);
         let mut host = HostCollector;
-        let output = host.collect().unwrap();
-        let entries = host.entries(&output, time());
+        let entries = host.read(time()).unwrap();
         every_metric_has_an_entry(&host, &entries);
         assert!(said(&entries)[0].1.is_number());
     }
 
     #[test]
     fn disk_entries_have_a_series_for_each_mount_point() {
-        let output = json!([
-            { "name": "/dev/sda1", "mount_point": "/", "file_system": "ext4", "kind": "SSD",
-              "total_bytes": 1000, "available_bytes": 400, "used_bytes": 600,
-              "removable": false, "read_only": false,
-              "read_bytes": 5, "written_bytes": 6,
-              "read_bytes_total": 5000, "written_bytes_total": 6000,
-              "inodes_total": 200, "inodes_used": 50,
-              "read_ops_per_sec": 1.5, "busy_percent": 12.0 },
-            { "name": "C:", "mount_point": "C:\\", "file_system": "NTFS", "kind": "HDD",
-              "total_bytes": 0, "available_bytes": 0, "used_bytes": 0,
-              "removable": true, "read_only": true },
-        ]);
+        let disks = [
+            DiskReading {
+                device: "/dev/sda1".to_string(),
+                mount_point: "/".to_string(),
+                file_system: "ext4".to_string(),
+                kind: "SSD".to_string(),
+                total: 1000,
+                available: 400,
+                used: 600,
+                removable: false,
+                read_only: false,
+                read: 5000,
+                written: 6000,
+                inodes: Some((200, 50)),
+                activity: Some(Activity {
+                    read_ops_per_sec: 1.5,
+                    busy_percent: Some(12.0),
+                    ..Activity::default()
+                }),
+            },
+            DiskReading {
+                device: "C:".to_string(),
+                mount_point: "C:\\".to_string(),
+                file_system: "NTFS".to_string(),
+                kind: "HDD".to_string(),
+                removable: true,
+                read_only: true,
+                ..DiskReading::default()
+            },
+        ];
         let collector = DiskCollector::new(None).unwrap();
-        let entries = collector.entries(&output, time());
+        let entries = disk_entries(&disks, time());
         let said = said(&entries);
         for (name, value) in [
             ("disk.usage[/]", json!(60.0)),
@@ -932,7 +943,7 @@ mod tests {
         every_metric_has_an_entry(&collector, &entries);
 
         // With no disks, each metric says it has nothing.
-        let none = collector.entries(&json!([]), time());
+        let none = disk_entries(&[], time());
         assert_eq!(none.len(), 18);
         assert!(none.iter().all(|entry| entry.series.is_empty()));
         every_metric_has_an_entry(&collector, &none);
@@ -940,18 +951,27 @@ mod tests {
 
     #[test]
     fn network_entries_have_a_series_for_each_interface() {
-        let output = json!({
-            "en0": {
-                "received_bytes": 1, "transmitted_bytes": 2,
-                "total_received_bytes": 1000, "total_transmitted_bytes": 2000,
-                "total_packets_received": 30, "total_packets_transmitted": 40,
-                "total_receive_errors": 1, "total_transmit_errors": 0,
-                "total_receive_drops": 7, "link_up": 1,
+        let interfaces = [
+            InterfaceReading {
+                name: "en0".to_string(),
+                received: 1000,
+                transmitted: 2000,
+                packets_received: 30,
+                packets_transmitted: 40,
+                receive_errors: 1,
+                transmit_errors: 0,
+                receive_drops: Some(7),
+                transmit_drops: None,
+                link: Some(true),
             },
-            "en1": { "total_received_bytes": 5 },
-        });
+            InterfaceReading {
+                name: "en1".to_string(),
+                received: 5,
+                ..InterfaceReading::default()
+            },
+        ];
         let collector = NetworkCollector::new().unwrap();
-        let entries = collector.entries(&output, time());
+        let entries = network_entries(&interfaces, time());
         let said = said(&entries);
         for (name, value) in [
             ("network.received[en0]", json!(1000)),
@@ -975,7 +995,7 @@ mod tests {
         assert_eq!(said.len(), 2 * 9);
         every_metric_has_an_entry(&collector, &entries);
 
-        let none = collector.entries(&json!({}), time());
+        let none = network_entries(&[], time());
         assert_eq!(none.len(), 9);
         every_metric_has_an_entry(&collector, &none);
     }
@@ -983,8 +1003,8 @@ mod tests {
     #[test]
     fn host_entries_are_how_long_it_has_been_up_and_since_when() {
         let collector = HostCollector;
-        let output = json!({ "uptime_secs": 3600, "booted_at": "2026-11-28T08:00:00Z" });
-        let entries = collector.entries(&output, time());
+        let booted_at = "2026-11-28T08:00:00Z".parse().unwrap();
+        let entries = host_entries(Some(3600), Some(booted_at), time());
         assert_eq!(
             said(&entries),
             [
@@ -999,8 +1019,7 @@ mod tests {
     #[test]
     fn what_cpu_and_memory_really_collect_becomes_entries_for_their_metrics() {
         let mut cpu = CpuCollector::new().unwrap();
-        let output = cpu.collect().unwrap();
-        let entries = cpu.entries(&output, time());
+        let entries = cpu.read(time()).unwrap();
         every_metric_has_an_entry(&cpu, &entries);
         assert!(
             said(&entries)
@@ -1009,8 +1028,7 @@ mod tests {
         );
 
         let mut memory = MemoryCollector::new().unwrap();
-        let output = memory.collect().unwrap();
-        let entries = memory.entries(&output, time());
+        let entries = memory.read(time()).unwrap();
         every_metric_has_an_entry(&memory, &entries);
         let said = said(&entries);
         assert!(
@@ -1025,65 +1043,50 @@ mod tests {
 
     #[test]
     fn link_state_is_only_reported_when_known() {
-        assert_eq!(link_up(InterfaceOperationalState::Up), Some(1));
-        assert_eq!(link_up(InterfaceOperationalState::Down), Some(0));
+        assert_eq!(link_up(InterfaceOperationalState::Up), Some(true));
+        assert_eq!(link_up(InterfaceOperationalState::Down), Some(false));
         assert_eq!(link_up(InterfaceOperationalState::Unknown), None);
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn a_mac_reports_its_start_up_disk_once_as_root() {
-        let output = DiskCollector::new(None).unwrap().collect().unwrap();
-        let mount_points: Vec<&str> = output
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|disk| disk["mount_point"].as_str())
-            .collect();
-        assert!(mount_points.contains(&"/"), "{output}");
-        assert!(!mount_points.contains(&"/System/Volumes/Data"), "{output}");
+        let disks = DiskCollector::new(None).unwrap().measure();
+        let mount_points: Vec<&str> = disks.iter().map(|disk| &*disk.mount_point).collect();
+        assert!(mount_points.contains(&"/"), "{mount_points:?}");
+        assert!(
+            !mount_points.contains(&"/System/Volumes/Data"),
+            "{mount_points:?}"
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn disks_say_how_hard_they_are_working_from_the_second_sample() {
         let mut collector = DiskCollector::new(None).unwrap();
-        let first = collector.collect().unwrap();
+        let first = collector.measure();
         // Linux and macOS keep running totals, so the first sample has nothing to
         // compare with. Windows' counters take their first look when they're set up.
         if cfg!(not(windows)) {
-            assert!(
-                first
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|disk| disk["read_ops_per_sec"].is_null())
-            );
+            assert!(first.iter().all(|disk| disk.activity.is_none()));
         }
 
         std::thread::sleep(Duration::from_millis(200));
-        let output = collector.collect().unwrap();
-
-        let disks = output.as_array().unwrap();
+        let disks = collector.measure();
         assert!(
-            disks.iter().any(|disk| disk["read_ops_per_sec"].is_f64()),
-            "{output}"
+            disks.iter().any(|disk| disk
+                .activity
+                .is_some_and(|done| done.read_ops_per_sec.is_finite())),
+            "{disks:?}"
         );
     }
 
     #[test]
     fn disks_report_their_activity_and_inodes() {
-        let mut collector = DiskCollector::new(None).unwrap();
-        let output = collector.collect().unwrap();
-        let disks = output.as_array().unwrap();
-
+        let disks = DiskCollector::new(None).unwrap().measure();
         assert!(!disks.is_empty());
-        assert!(disks.iter().all(|disk| disk["read_bytes"].is_u64()));
         if cfg!(unix) {
-            assert!(
-                disks.iter().any(|disk| disk["inodes_total"].is_u64()),
-                "{output}"
-            );
+            assert!(disks.iter().any(|disk| disk.inodes.is_some()), "{disks:?}");
         }
     }
 
@@ -1107,22 +1110,16 @@ mod tests {
 
     #[test]
     fn interfaces_report_packets_and_errors() {
-        let mut collector = NetworkCollector::new().unwrap();
-        let output = collector.collect().unwrap();
-        let interfaces = output.as_object().unwrap();
-
+        let interfaces = NetworkCollector::new().unwrap().measure();
         assert!(!interfaces.is_empty());
-        assert!(!interfaces.contains_key("lo") && !interfaces.contains_key("lo0"));
-        for stats in interfaces.values() {
-            assert!(stats["packets_received"].is_u64(), "{stats}");
-            assert!(stats["receive_errors"].is_u64(), "{stats}");
-        }
+        let names: Vec<&str> = interfaces.iter().map(|one| &*one.name).collect();
+        assert!(!names.contains(&"lo") && !names.contains(&"lo0"));
     }
 
     #[test]
     fn everything_on_a_host_can_be_read() {
         for mut collector in all().unwrap() {
-            collector.collect().unwrap();
+            collector.read(time()).unwrap();
         }
     }
 }

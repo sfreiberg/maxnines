@@ -34,7 +34,12 @@ pub const WARMUP: Duration = sysinfo::MINIMUM_CPU_UPDATE_INTERVAL;
 /// CPU usage and network deltas are measured against the previous sample.
 pub trait Collector {
     fn name(&self) -> &'static str;
-    fn collect(&mut self) -> Result<Value>;
+
+    /// What one reading found, for a collector that hasn't been moved to building
+    /// its entries in [`Collector::read`] yet.
+    fn collect(&mut self) -> Result<Value> {
+        anyhow::bail!("{} builds its entries itself", self.name())
+    }
 
     /// What it says of each metric it can read, on any system: its own table, kept
     /// beside what it reads them from. None for templates, whose metrics their

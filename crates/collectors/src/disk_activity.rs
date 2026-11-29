@@ -14,7 +14,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use maxnines_protocol::totals::change;
-use serde_json::{Map, Value, json};
 use sysinfo::Disk;
 
 /// A disk's activity over the time since the last sample.
@@ -28,29 +27,6 @@ pub struct Activity {
     pub busy_percent: Option<f64>,
     /// How many operations were waiting or under way, on average.
     pub queue_length: Option<f64>,
-}
-
-impl Activity {
-    /// Adds itself to a disk's output.
-    pub fn add_to(&self, output: &mut Map<String, Value>) {
-        let finite = |value: f64| value.is_finite().then_some(value);
-        let fields = [
-            ("read_ops_per_sec", finite(self.read_ops_per_sec)),
-            ("write_ops_per_sec", finite(self.write_ops_per_sec)),
-            ("read_latency_secs", self.read_latency_secs.and_then(finite)),
-            (
-                "write_latency_secs",
-                self.write_latency_secs.and_then(finite),
-            ),
-            ("busy_percent", self.busy_percent.and_then(finite)),
-            ("queue_length", self.queue_length.and_then(finite)),
-        ];
-        for (name, value) in fields {
-            if let Some(value) = value {
-                output.insert(name.into(), json!(value));
-            }
-        }
-    }
 }
 
 /// Running totals since a disk appeared, as Linux and macOS keep them.
@@ -504,20 +480,6 @@ mod tests {
             None
         );
         assert_eq!(activity(&Totals::default(), &before, Duration::ZERO), None);
-    }
-
-    #[test]
-    fn what_a_platform_does_not_have_is_left_out() {
-        let mut output = Map::new();
-        Activity {
-            read_ops_per_sec: 3.0,
-            busy_percent: None,
-            ..Activity::default()
-        }
-        .add_to(&mut output);
-        assert_eq!(output["read_ops_per_sec"], 3.0);
-        assert!(!output.contains_key("busy_percent"));
-        assert!(!output.contains_key("queue_length"));
     }
 
     #[test]

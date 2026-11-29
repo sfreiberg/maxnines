@@ -37,6 +37,19 @@ pub struct Limits {
     conntrack: Option<u64>,
 }
 
+/// How the processors' time was spent between two looks, as percentages of all of
+/// it. A part a system doesn't tell apart from the others is none.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CpuShares {
+    pub user: Option<f64>,
+    pub nice: Option<f64>,
+    pub system: Option<f64>,
+    pub interrupt: Option<f64>,
+    pub iowait: Option<f64>,
+    pub steal: Option<f64>,
+    pub idle: Option<f64>,
+}
+
 /// Measures how CPU time is spent between one call and the next.
 #[cfg(not(any(target_os = "linux", windows)))]
 pub struct CpuTime {
@@ -53,18 +66,17 @@ impl CpuTime {
         Self { stats, started }
     }
 
-    pub fn measure(&mut self) -> Option<Value> {
+    pub fn measure(&mut self) -> Option<CpuShares> {
         let load = self.started.as_ref()?.done().ok();
         self.started = self.stats.cpu_load_aggregate().ok();
-        let percent = |fraction: f32| fraction * 100.0;
-        load.map(|load| {
-            json!({
-                "user": percent(load.user),
-                "nice": percent(load.nice),
-                "system": percent(load.system),
-                "interrupt": percent(load.interrupt),
-                "idle": percent(load.idle),
-            })
+        let percent = |fraction: f32| Some(f64::from(fraction * 100.0));
+        load.map(|load| CpuShares {
+            user: percent(load.user),
+            nice: percent(load.nice),
+            system: percent(load.system),
+            interrupt: percent(load.interrupt),
+            idle: percent(load.idle),
+            ..CpuShares::default()
         })
     }
 }
@@ -109,7 +121,7 @@ impl CpuTicks {
     /// Linux's iowait can go backwards, as time waiting is moved to idle when the task
     /// wakes on another CPU, so a part that went down counts as none rather than
     /// losing the whole reading.
-    fn percent_since(&self, old: &Self) -> Option<Value> {
+    fn percent_since(&self, old: &Self) -> Option<CpuShares> {
         let spent = |new: u64, old: u64| new.saturating_sub(old);
         let parts = [
             spent(self.user, old.user),
@@ -124,16 +136,16 @@ impl CpuTicks {
         if total == 0 {
             return None;
         }
-        let percent = |part: u64| part as f64 * 100.0 / total as f64;
-        Some(json!({
-            "user": percent(parts[0]),
-            "nice": percent(parts[1]),
-            "system": percent(parts[2]),
-            "idle": percent(parts[3]),
-            "iowait": percent(parts[4]),
-            "interrupt": percent(parts[5]),
-            "steal": percent(parts[6]),
-        }))
+        let percent = |part: u64| Some(part as f64 * 100.0 / total as f64);
+        Some(CpuShares {
+            user: percent(parts[0]),
+            nice: percent(parts[1]),
+            system: percent(parts[2]),
+            idle: percent(parts[3]),
+            iowait: percent(parts[4]),
+            interrupt: percent(parts[5]),
+            steal: percent(parts[6]),
+        })
     }
 }
 
@@ -183,7 +195,7 @@ impl CpuTime {
         })
     }
 
-    pub fn measure(&mut self) -> Option<Value> {
+    pub fn measure(&mut self) -> Option<CpuShares> {
         let now = Self::read();
         let time = now
             .zip(self.previous)
@@ -195,18 +207,20 @@ impl CpuTime {
 
 /// Linux measures every part of CPU time.
 #[cfg(target_os = "linux")]
-fn only_what_is_measured(time: Value) -> Value {
+fn only_what_is_measured(time: CpuShares) -> CpuShares {
     time
 }
 
 /// Windows only tells user, system and idle time apart, so the parts Linux has
 /// are left out rather than reported as none.
 #[cfg(windows)]
-fn only_what_is_measured(mut time: Value) -> Value {
-    if let Some(parts) = time.as_object_mut() {
-        parts.retain(|name, _| matches!(name.as_str(), "user" | "system" | "idle"));
+fn only_what_is_measured(time: CpuShares) -> CpuShares {
+    CpuShares {
+        user: time.user,
+        system: time.system,
+        idle: time.idle,
+        ..CpuShares::default()
     }
-    time
 }
 
 impl Default for CpuTime {
@@ -444,17 +458,39 @@ pub fn limits() -> Limits {
     }
 }
 
+/// What memory is being used for, in bytes, in the categories each system keeps.
+/// One a system doesn't keep is none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryDetail {
+    pub active: Option<u64>,
+    pub inactive: Option<u64>,
+    pub wired: Option<u64>,
+    pub cached: Option<u64>,
+    pub buffers: Option<u64>,
+    pub slab: Option<u64>,
+    pub shared: Option<u64>,
+    pub compressed: Option<u64>,
+    pub speculative: Option<u64>,
+    pub purgeable: Option<u64>,
+    pub zfs_arc: Option<u64>,
+    pub page_file: Option<u64>,
+    pub free: Option<u64>,
+}
+
 /// What memory is being used for, in the categories each system keeps.
 #[cfg(not(windows))]
-pub fn memory_detail(stats: &System) -> Option<Value> {
+pub fn memory_detail(stats: &System) -> Option<MemoryDetail> {
     Some(describe_memory(&stats.memory().ok()?.platform_memory))
 }
 
 /// Windows says how much of its page files is in use. It has no figure for memory
 /// that's truly free, only what's available, which is reported already.
 #[cfg(windows)]
-pub fn memory_detail(_stats: &System) -> Option<Value> {
-    Some(json!({ "page_file_bytes": page_file_in_use() }))
+pub fn memory_detail(_stats: &System) -> Option<MemoryDetail> {
+    Some(MemoryDetail {
+        page_file: page_file_in_use(),
+        ..MemoryDetail::default()
+    })
 }
 
 /// How much of every page file is in use. What Windows calls its page file total
@@ -488,42 +524,45 @@ fn page_file_in_use() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn describe_memory(memory: &systemstat::PlatformMemory) -> Value {
+fn describe_memory(memory: &systemstat::PlatformMemory) -> MemoryDetail {
     let bytes = |name: &str| memory.meminfo.get(name).map(|size| size.as_u64());
-    json!({
-        "active_bytes": bytes("Active"),
-        "inactive_bytes": bytes("Inactive"),
-        "free_bytes": bytes("MemFree"),
-        "cached_bytes": bytes("Cached"),
-        "buffers_bytes": bytes("Buffers"),
-        "slab_bytes": bytes("Slab"),
-        "shared_bytes": bytes("Shmem"),
-    })
+    MemoryDetail {
+        active: bytes("Active"),
+        inactive: bytes("Inactive"),
+        free: bytes("MemFree"),
+        cached: bytes("Cached"),
+        buffers: bytes("Buffers"),
+        slab: bytes("Slab"),
+        shared: bytes("Shmem"),
+        ..MemoryDetail::default()
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn describe_memory(memory: &systemstat::PlatformMemory) -> Value {
-    json!({
-        "active_bytes": memory.active.as_u64(),
-        "inactive_bytes": memory.inactive.as_u64(),
-        "wired_bytes": memory.wired.as_u64(),
-        "free_bytes": memory.free.as_u64(),
-        "compressed_bytes": memory.compressor.as_u64(),
-        "speculative_bytes": memory.speculative.as_u64(),
-        "purgeable_bytes": memory.purgeable.as_u64(),
-    })
+fn describe_memory(memory: &systemstat::PlatformMemory) -> MemoryDetail {
+    MemoryDetail {
+        active: Some(memory.active.as_u64()),
+        inactive: Some(memory.inactive.as_u64()),
+        wired: Some(memory.wired.as_u64()),
+        free: Some(memory.free.as_u64()),
+        compressed: Some(memory.compressor.as_u64()),
+        speculative: Some(memory.speculative.as_u64()),
+        purgeable: Some(memory.purgeable.as_u64()),
+        ..MemoryDetail::default()
+    }
 }
 
 #[cfg(target_os = "freebsd")]
-fn describe_memory(memory: &systemstat::PlatformMemory) -> Value {
-    json!({
-        "active_bytes": memory.active.as_u64(),
-        "inactive_bytes": memory.inactive.as_u64(),
-        "wired_bytes": memory.wired.as_u64(),
-        "free_bytes": memory.free.as_u64(),
-        "cached_bytes": memory.cache.as_u64(),
-        "zfs_arc_bytes": memory.zfs_arc.as_u64(),
-    })
+fn describe_memory(memory: &systemstat::PlatformMemory) -> MemoryDetail {
+    MemoryDetail {
+        active: Some(memory.active.as_u64()),
+        inactive: Some(memory.inactive.as_u64()),
+        wired: Some(memory.wired.as_u64()),
+        free: Some(memory.free.as_u64()),
+        cached: Some(memory.cache.as_u64()),
+        zfs_arc: Some(memory.zfs_arc.as_u64()),
+        ..MemoryDetail::default()
+    }
 }
 
 /// `who` prints one line per session, so one person with two terminals counts
@@ -686,9 +725,9 @@ pgpgin 900
             nice: 0,
         };
         let time = new.percent_since(&old).unwrap();
-        assert_eq!(time["steal"], 20.0);
-        assert_eq!(time["user"], 40.0);
-        assert_eq!(time["iowait"], 5.0);
+        assert_eq!(time.steal, Some(20.0));
+        assert_eq!(time.user, Some(40.0));
+        assert_eq!(time.iowait, Some(5.0));
     }
 
     #[test]
@@ -706,8 +745,8 @@ pgpgin 900
             ..CpuTicks::default()
         };
         let time = new.percent_since(&old).unwrap();
-        assert_eq!(time["iowait"], 0.0);
-        assert_eq!(time["idle"], 200.0 / 3.0);
+        assert_eq!(time.iowait, Some(0.0));
+        assert_eq!(time.idle, Some(200.0 / 3.0));
     }
 
     #[test]
@@ -813,14 +852,16 @@ pgpgin 900
     #[test]
     fn this_macs_memory_categories_fit_inside_its_memory() {
         let detail = memory_detail(&System::new()).unwrap();
-        let bytes = |name: &str| detail[name].as_u64().unwrap();
         let total = sysctl_number("hw.memsize").unwrap();
-        let counted = bytes("active_bytes")
-            + bytes("inactive_bytes")
-            + bytes("wired_bytes")
-            + bytes("free_bytes")
-            + bytes("compressed_bytes");
-        assert!(counted > total / 2 && counted <= total, "{detail}");
+        let parts = [
+            detail.active,
+            detail.inactive,
+            detail.wired,
+            detail.free,
+            detail.compressed,
+        ];
+        let counted: u64 = parts.into_iter().map(Option::unwrap).sum();
+        assert!(counted > total / 2 && counted <= total, "{detail:?}");
     }
 
     #[cfg(unix)]
