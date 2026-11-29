@@ -17,7 +17,7 @@ use crate::events::EventInput;
 use crate::facts::unflatten;
 use crate::maintenance::{self, MaintenanceWindowInput};
 use crate::metric_errors::MetricErrors;
-use crate::metrics::Metrics;
+use crate::metrics::{Metric, Metrics};
 use crate::metrics_pages::{self, MetricsPageInput, PageReads, SignIn};
 use crate::models::{Database, NewEvent, RuleInput};
 use crate::notifier::Senders;
@@ -267,6 +267,28 @@ impl AppState {
     /// The metrics there are now.
     pub fn catalog(&self) -> Arc<Catalog> {
         self.database.catalog()
+    }
+
+    /// The metrics a host has said that nothing describes, each to be read as it
+    /// was said, in order of name.
+    pub async fn undescribed_metrics(&self, host_id: &str) -> Result<Vec<Arc<Metric>>> {
+        let stored = self.metrics.stored_metrics(host_id).await?;
+        let catalog = self.catalog();
+        let undescribed = stored
+            .into_iter()
+            .filter(|stored| !catalog.describes(&stored.name))
+            .filter_map(|stored| Catalog::raw(&stored.name, stored.kind));
+        Ok(undescribed.map(Arc::new).collect())
+    }
+
+    /// The metric of this name to read for a host: one that's listed, or one the
+    /// host has said that nothing describes.
+    pub async fn metric_for(&self, host_id: &str, name: &str) -> Result<Option<Arc<Metric>>> {
+        if let Some(listed) = self.catalog().find(name) {
+            return Ok(Some(listed.clone()));
+        }
+        let undescribed = self.undescribed_metrics(host_id).await?;
+        Ok(undescribed.into_iter().find(|metric| metric.name == name))
     }
 
     /// The same, for a rule that's already saved: one of a template's alerts is

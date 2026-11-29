@@ -170,17 +170,12 @@ pub trait MetricsReader: Send + Sync {
     /// What each series of these metrics was last read as on one host, from what
     /// was said as entries: by the metrics' names, and whatever kind of value each
     /// holds. However old a reading is, it's current, and a series its metric's
-    /// newest run left out isn't. In order of metric and then series. A store that
-    /// keeps no entries has none.
-    fn current(&self, _host_id: &str, _metrics: &[&Metric]) -> Result<Vec<Current>> {
-        Ok(Vec::new())
-    }
+    /// newest run left out isn't. In order of metric and then series.
+    fn current(&self, host_id: &str, metrics: &[&Metric]) -> Result<Vec<Current>>;
 
     /// The metrics a host has sent entries for, in order of name, so that one
-    /// nothing describes can still be read. A store that keeps no entries has none.
-    fn stored_metrics(&self, _host_id: &str) -> Result<Vec<StoredMetric>> {
-        Ok(Vec::new())
-    }
+    /// nothing describes can still be read.
+    fn stored_metrics(&self, host_id: &str) -> Result<Vec<StoredMetric>>;
 
     /// Each reading of these metrics between two times, as it was stored: a running
     /// total is the total, and a yes or no is 1 or 0. It's what a metric that's
@@ -850,6 +845,14 @@ pub mod testing {
 
         fn calculate(&self, _query: &CalculationQuery) -> Result<SeriesResult> {
             Ok(SeriesResult::default())
+        }
+
+        fn current(&self, _host_id: &str, _metrics: &[&Metric]) -> Result<Vec<Current>> {
+            Ok(Vec::new())
+        }
+
+        fn stored_metrics(&self, _host_id: &str) -> Result<Vec<StoredMetric>> {
+            Ok(Vec::new())
         }
     }
 

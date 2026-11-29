@@ -351,13 +351,23 @@ pub(super) async fn host_page(
         return not_found(&state, &token);
     };
 
-    // Every metric there is that's charted, a template's after the built-in ones.
+    // Every metric there is that's charted, a template's after the built-in ones,
+    // and then what the host has said that nothing describes, under its own name.
+    let undescribed = match state.undescribed_metrics(&host.id).await {
+        Ok(undescribed) => undescribed,
+        Err(error) => return server_error(&error),
+    };
     let shown: Vec<Arc<Metric>> = state
         .catalog()
         .all()
         .iter()
         .filter(|metric| metric.chart != ShowChart::Never)
         .cloned()
+        .chain(
+            undescribed
+                .into_iter()
+                .filter(|metric| metric.has_numbers()),
+        )
         .collect();
     let charts = match charts_for(&state, &host.id, &shown, range, viewer_zone()).await {
         Ok(charts) => charts,
@@ -504,10 +514,15 @@ async fn data(
     Query(params): Query<DataParams>,
     token: CsrfToken,
 ) -> Response {
-    let catalog = state.catalog();
-    let (Some(host), Some(metric)) = (state.registry.get(&id).await, catalog.find(&name)) else {
+    let Some(host) = state.registry.get(&id).await else {
         return not_found(&state, &token);
     };
+    let metric = match state.metric_for(&host.id, &name).await {
+        Ok(Some(metric)) => metric,
+        Ok(None) => return not_found(&state, &token),
+        Err(error) => return server_error(&error),
+    };
+    let metric = &metric;
     let range_params = RangeParams {
         range: params.range,
     };

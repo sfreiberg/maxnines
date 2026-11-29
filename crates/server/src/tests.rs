@@ -4393,6 +4393,18 @@ async fn the_metrics_api_refuses_what_it_can_not_answer() {
 struct BrokenReader;
 
 impl MetricsReader for BrokenReader {
+    fn current(
+        &self,
+        _host_id: &str,
+        _metrics: &[&crate::metrics::Metric],
+    ) -> anyhow::Result<Vec<crate::store::Current>> {
+        anyhow::bail!("deliberate test failure with a secret in it");
+    }
+
+    fn stored_metrics(&self, _host_id: &str) -> anyhow::Result<Vec<crate::store::StoredMetric>> {
+        anyhow::bail!("deliberate test failure with a secret in it");
+    }
+
     fn series(
         &self,
         _query: &crate::metrics::SeriesQuery,

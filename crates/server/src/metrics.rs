@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::calculations::CalculationQuery;
-use crate::store::{MetricsReader, StoreStats, latest_sample};
+use crate::store::{MetricsReader, StoreStats, StoredMetric, latest_sample};
 use crate::times::Timestamp;
 
 /// The most points a series is split into. Charts can't show more than this
@@ -2498,6 +2498,39 @@ fn described_only(collector: &str, description: &Description) -> Metric {
     }
 }
 
+/// A metric nothing describes, to read as it was said: called by its name, with
+/// its numbers as they are, and whatever series it was said with. `kind` is what a
+/// store says its values are, if it's had one. Nothing for what isn't a metric's
+/// name.
+pub fn raw(name: &str, kind: Option<StoredKind>) -> Option<Metric> {
+    let (prefix, _) = split_metric(name)?;
+    let unit = match kind {
+        Some(StoredKind::Flag) => Unit::YesOrNo,
+        Some(StoredKind::Text) => Unit::Text,
+        Some(StoredKind::Number) | None => Unit::Number,
+    };
+    Some(Metric {
+        name: name.to_string(),
+        title: name.to_string(),
+        unit,
+        collector: prefix.to_string(),
+        description: None,
+        template: None,
+        kind: Kind::Unknown,
+        source: Source::Unsent,
+        chart: ShowChart::WithData,
+        stored: Some(Stored {
+            // Nothing says what the parts of its series are, so a series is
+            // named by its values alone, and the one with none by the metric.
+            labels: Vec::new(),
+            total: false,
+            kind,
+            per_item: false,
+            worked_out: None,
+        }),
+    })
+}
+
 /// The metrics named here in code, as they're read, each stored as its
 /// description says, and with them every metric that's only described, after the
 /// last of its collector's that's named here.
@@ -3023,6 +3056,15 @@ impl Metrics {
         tokio::task::spawn_blocking(move || reader.series_count()).await?
     }
 
+    /// The metrics a host has said as entries, in order of name.
+    pub async fn stored_metrics(&self, host_id: &str) -> Result<Vec<StoredMetric>> {
+        let reader = self.reader.clone();
+        let host_id = host_id.to_string();
+        tokio::task::spawn_blocking(move || reader.stored_metrics(&host_id))
+            .await
+            .context("reading metrics")?
+    }
+
     pub async fn current(&self, now: Timestamp) -> Result<BTreeMap<String, CurrentValues>> {
         let reader = self.reader.clone();
         tokio::task::spawn_blocking(move || {
@@ -3263,6 +3305,31 @@ mod tests {
         assert_eq!(up.stored.as_ref().unwrap().kind, Some(StoredKind::Flag));
         let received = find("network.received").unwrap();
         assert!(received.stored.as_ref().unwrap().total && received.is_rate());
+    }
+
+    #[test]
+    fn a_metric_nothing_describes_is_read_as_it_was_said() {
+        let depth = raw("myapp.queue_depth", Some(StoredKind::Number)).unwrap();
+        assert_eq!(
+            (depth.title.as_str(), depth.unit),
+            ("myapp.queue_depth", Unit::Number)
+        );
+        assert_eq!(depth.collector, "myapp");
+        assert_eq!(depth.source, Source::Unsent);
+        assert!(depth.has_numbers() && depth.named_by_title() && !depth.is_rate());
+        let stored = depth.stored.as_ref().unwrap();
+        assert!(!stored.total && !stored.per_item && stored.worked_out.is_none());
+
+        let mode = raw("myapp.mode", Some(StoredKind::Text)).unwrap();
+        assert_eq!(mode.unit, Unit::Text);
+        assert!(!mode.has_numbers());
+        assert_eq!(
+            raw("myapp.on", Some(StoredKind::Flag)).unwrap().unit,
+            Unit::YesOrNo
+        );
+        // One with no value yet.
+        assert_eq!(raw("myapp.idle", None).unwrap().unit, Unit::Number);
+        assert_eq!(raw("nodots", None), None);
     }
 
     #[test]

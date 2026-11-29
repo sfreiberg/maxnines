@@ -1254,6 +1254,18 @@ mod calculation_alerts {
 struct FailingReader;
 
 impl MetricsReader for FailingReader {
+    fn current(
+        &self,
+        _host_id: &str,
+        _metrics: &[&crate::metrics::Metric],
+    ) -> anyhow::Result<Vec<crate::store::Current>> {
+        Ok(Vec::new())
+    }
+
+    fn stored_metrics(&self, _host_id: &str) -> anyhow::Result<Vec<crate::store::StoredMetric>> {
+        Ok(Vec::new())
+    }
+
     fn series(
         &self,
         _query: &crate::metrics::SeriesQuery,

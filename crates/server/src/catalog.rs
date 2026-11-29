@@ -11,7 +11,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use maxnines_protocol::templates::Template;
 use tracing::warn;
 
-use crate::metrics::{self, Metric};
+use crate::metrics::{self, Metric, StoredKind};
 
 /// The metrics there are, by name.
 #[derive(Debug, Clone)]
@@ -133,6 +133,18 @@ impl Catalog {
     /// template, query or counters were turned on.
     pub fn find_known(&self, name: &str) -> Option<&Arc<Metric>> {
         self.find(name).or_else(|| self.off.get(name))
+    }
+
+    /// Whether anything describes a metric of this name, on or off. One nothing
+    /// describes is read as [`Self::raw`] has it.
+    pub fn describes(&self, name: &str) -> bool {
+        self.find_known(name).is_some()
+    }
+
+    /// A metric nothing describes, to read as it was said, as
+    /// [`metrics::raw`] makes it.
+    pub fn raw(name: &str, kind: Option<StoredKind>) -> Option<Metric> {
+        metrics::raw(name, kind)
     }
 
     /// The metrics of one template, on or off, in no particular order.

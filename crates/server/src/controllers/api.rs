@@ -111,6 +111,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/hosts/{id}/updates", get(host_updates))
         .route("/hosts/{id}/time-sync", get(host_time_sync))
         .route("/hosts/{id}/services", get(host_services))
+        .route("/hosts/{id}/metrics", get(host_undescribed_metrics))
         .route("/hosts/{id}/metrics/{metric}", get(host_metric))
         .route("/metrics", get(metric_catalog))
         .route("/metrics/current", get(current_metrics))
@@ -1059,15 +1060,35 @@ impl MetricView {
     }
 }
 
+/// What a host has said that nothing describes, which its page charts under each
+/// one's own name.
+async fn host_undescribed_metrics(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    let Some(host) = state.registry.get(&id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match state.undescribed_metrics(&host.id).await {
+        Ok(undescribed) => Json(undescribed).into_response(),
+        Err(error) => server_error(&error),
+    }
+}
+
 async fn host_metric(
     State(state): State<AppState>,
     UrlPath((id, name)): UrlPath<(String, String)>,
     Query(params): Query<MetricParams>,
 ) -> Response {
-    let catalog = state.catalog();
-    let (Some(host), Some(metric)) = (state.registry.get(&id).await, catalog.find(&name)) else {
+    let Some(host) = state.registry.get(&id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let metric = match state.metric_for(&host.id, &name).await {
+        Ok(Some(metric)) => metric,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return server_error(&error),
+    };
+    let metric = &metric;
 
     let Some(range) = params.usual_range() else {
         return StatusCode::BAD_REQUEST.into_response();

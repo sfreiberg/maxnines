@@ -96,7 +96,7 @@ Each part has a page of its own:
 | [Host readings](api-host-readings.md) | What a host's newest readings say about its drives, RAID arrays and ZFS pools, updates, time sync and services |
 | [Metrics pages](api-metrics-pages.md) | The OpenMetrics pages the server reads for hosts without an agent |
 | [Filters](api-filters.md) | How to pick hosts by their facts, as the Hosts list does |
-| [Metrics](api-metrics.md) | The catalog of metrics, and current values |
+| [Metrics](api-metrics.md) | The catalog of metrics, what a host sends that nothing describes, and current values |
 | [Config rules](api-config-rules.md) | The rules that decide what each agent collects |
 | [Alerts](api-alerts.md) | What is firing and what has ended, and acknowledging |
 | [Actions](api-actions.md) | What a host can run, running it, and what it printed |

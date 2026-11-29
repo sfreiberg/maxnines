@@ -319,3 +319,135 @@ async fn when_a_host_started_is_taken_from_its_entry() {
         sleep(Duration::from_millis(10)).await;
     }
 }
+
+/// A moment a little before now, to the millisecond, as an agent's readings are
+/// dated, so that a chart of the last hour has it.
+pub(super) fn lately(secs_ago: i64) -> Timestamp {
+    at(crate::times::now().timestamp_millis()) - TimeDelta::seconds(secs_ago)
+}
+
+#[tokio::test]
+async fn what_a_host_says_is_charted_whether_or_not_anything_describes_it() {
+    let (server, _reader) = start_storing().await;
+    let host = identity();
+    let id = host.id();
+    let mut client = server.connect_approved(&host, "web-1").await;
+    let other = identity();
+    let _other_client = server.connect_approved(&other, "web-2").await;
+
+    let read = lately(30);
+    let sample = entries(
+        lately(0),
+        vec![
+            // Named in code, only described, and described by nothing at all.
+            entry("cpu.usage", &[], read, number("12.5")),
+            entry("memory.total", &[], read, number("8000000000")),
+            entry("smart.model", &["disk0"], read, text("Samsung SSD 990")),
+            entry("myapp.queue_depth", &["jobs"], read, number("7")),
+            entry("myapp.workers", &[], read, number("3")),
+            entry("myapp.mode", &[], read, text("busy")),
+        ],
+    );
+    let AgentMessage::Sample(EitherSample::Entries(sent)) = &sample else {
+        unreachable!();
+    };
+    let sent_at = sent.time;
+    send(&mut client, &sample).await;
+    wait_for_ack(&mut client, sent_at).await;
+
+    let key = Some(server.api_key.as_str());
+    let get = async |path: String| json_body(&server.http("GET", &path, key).await);
+    let series = async |metric: &str| {
+        let body = get(format!("/api/v1/hosts/{id}/metrics/{metric}")).await;
+        let names: Vec<String> = body["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|series| series["name"].as_str().unwrap().to_string())
+            .collect();
+        let value = body["series"][0]["points"][0]["avg"].as_f64();
+        (body["unit"].as_str().unwrap().to_string(), names, value)
+    };
+
+    // A metric with one value has no series of its own to name, so it goes by
+    // its title, as it does when it's read from collectors' output.
+    let (unit, names, value) = series("cpu.usage").await;
+    assert_eq!((unit.as_str(), value), ("percent", Some(12.5)));
+    assert_eq!(names, ["CPU usage"]);
+    let (unit, names, value) = series("memory.total").await;
+    assert_eq!((unit.as_str(), value), ("bytes", Some(8_000_000_000.0)));
+    assert_eq!(names, ["Memory installed"]);
+
+    // What nothing describes is listed for the host that said it, and read under
+    // its own name.
+    let undescribed = get(format!("/api/v1/hosts/{id}/metrics")).await;
+    let listed: Vec<(&str, &str)> = undescribed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|metric| {
+            (
+                metric["name"].as_str().unwrap(),
+                metric["unit"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("myapp.mode", "text"),
+            ("myapp.queue_depth", "number"),
+            ("myapp.workers", "number"),
+        ]
+    );
+    assert_eq!(undescribed[1]["title"], "myapp.queue_depth");
+    assert_eq!(undescribed[1]["collector"], "myapp");
+    let (unit, names, value) = series("myapp.queue_depth").await;
+    assert_eq!((unit.as_str(), value), ("number", Some(7.0)));
+    assert_eq!(names, ["jobs"]);
+    let (_, names, value) = series("myapp.workers").await;
+    assert_eq!(
+        (names, value),
+        (vec!["myapp.workers".to_string()], Some(3.0))
+    );
+
+    // Nobody else has it, and nor is there anything nobody said.
+    let none = get(format!("/api/v1/hosts/{}/metrics", other.id())).await;
+    assert_eq!(none, json!([]));
+    for path in [
+        format!("/api/v1/hosts/{}/metrics/myapp.queue_depth", other.id()),
+        format!("/api/v1/hosts/{id}/metrics/myapp.nothing"),
+        "/api/v1/hosts/nope/metrics".to_string(),
+    ] {
+        let response = server.http("GET", &path, key).await;
+        assert!(response.starts_with("HTTP/1.1 404"), "{path}: {response}");
+    }
+
+    // The host's page charts each under its name, after what's described, and
+    // text isn't charted.
+    let mut browser = Browser::default();
+    let page = browser.get(&server, &format!("/hosts/{id}/metrics")).await;
+    assert_eq!(page.status, 200);
+    for charted in [
+        "CPU usage",
+        "Memory installed",
+        "myapp.queue_depth",
+        "myapp.workers",
+    ] {
+        assert!(page.body.contains(charted), "{charted}");
+    }
+    assert!(!page.body.contains("myapp.mode"));
+    assert!(!page.body.contains("Drive model"));
+    let described = page.body.find("Memory installed").unwrap();
+    assert!(described < page.body.find("myapp.queue_depth").unwrap());
+    let data = format!("/hosts/{id}/metrics/myapp.queue_depth");
+    let page = browser.get(&server, &data).await;
+    assert_eq!(page.status, 200);
+    assert!(page.body.contains("myapp.queue_depth"));
+    let missing = format!("/hosts/{}/metrics/myapp.queue_depth", other.id());
+    assert_eq!(browser.get(&server, &missing).await.status, 404);
+    let page = browser
+        .get(&server, &format!("/hosts/{}/metrics", other.id()))
+        .await;
+    assert!(!page.body.contains("myapp.queue_depth"));
+}

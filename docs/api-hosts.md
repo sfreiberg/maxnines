@@ -260,12 +260,12 @@ curl -H "Authorization: Bearer $MAXNINES_API_KEY" \
 
 `GET /api/v1/hosts/{id}/metrics/{metric}`
 
-One metric from the [catalog](api-metrics.md#list-metrics) over a period of time. The server
+One metric from the [catalog](api-metrics.md#list-metrics), or one the host sends that
+[nothing describes](api-metrics.md#list-a-hosts-undescribed-metrics), over a period of time. The server
 chooses `step_secs` to suit the period. Each point covers one step from its `time`: `avg` is the average
-of what was reported in it, and `min` and `max` the lowest and highest, so a short spike
-shows in `max` however long the step. Long periods are read from what's
-[kept](databases.md#how-long-metrics-are-kept) 5 minutes or an hour at a time. A metric can
-have several series, such as one for each disk, and `hidden` says how many were left out.
+of what was reported in it, and `min` and `max` the lowest and highest, so a short spike shows in `max`
+however long the step. Long periods are read from what's [kept](databases.md#how-long-metrics-are-kept)
+5 minutes or an hour at a time. A metric can have a series for each disk, and `hidden` says how many were left out.
 
 | Parameter | Description |
 | --- | --- |

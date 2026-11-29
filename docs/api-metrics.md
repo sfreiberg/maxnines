@@ -39,6 +39,36 @@ curl -H "Authorization: Bearer $MAXNINES_API_KEY" "$MAXNINES_URL/api/v1/metrics"
 ]
 ```
 
+## List a host's undescribed metrics
+
+`GET /api/v1/hosts/{id}/metrics`
+
+The metrics the host has sent that nothing describes: neither MaxNines nor a
+[template](templates.md) says what they are, as when a template was deleted. The
+host's page charts each under its own name, and each can be read by that name
+[as any metric can](api-hosts.md#get-a-hosts-metric). They're in the shape the
+[catalog](#list-metrics) lists metrics in, with the name as the `title`, the
+first part of the name as the `collector`, and the `unit` only saying whether the values
+are a `number`, `yes_or_no` or `text`. A host with none has an empty list.
+
+```sh
+curl -H "Authorization: Bearer $MAXNINES_API_KEY" \
+  "$MAXNINES_URL/api/v1/hosts/$HOST_ID/metrics"
+```
+
+```json
+[
+  {
+    "name": "myapp.queue_depth",
+    "title": "myapp.queue_depth",
+    "unit": "number",
+    "collector": "myapp",
+    "description": null,
+    "template": null
+  }
+]
+```
+
 ## Get current values
 
 `GET /api/v1/metrics/current`
