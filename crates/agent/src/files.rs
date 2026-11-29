@@ -12,12 +12,11 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
 use maxnines_collectors::descriptions::FILE;
-use maxnines_collectors::entries::{Entries, at, filled, named};
+use maxnines_collectors::entries::{Entries, values};
 use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
-use serde_json::{Value, json};
 
-use crate::background::{Background, Busy, FAILED_UNEXPECTEDLY, rows_of};
+use crate::background::{Background, Busy, FAILED_UNEXPECTEDLY};
 use crate::collector::Collector;
 
 /// Network drives can hang, which shows as this much delay and then a failure.
@@ -28,7 +27,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ENTRIES: usize = 100_000;
 
 pub struct FileCollector {
-    background: Background,
+    background: Background<Look>,
 }
 
 struct WatchedPath {
@@ -36,11 +35,37 @@ struct WatchedPath {
     busy: Arc<AtomicBool>,
 }
 
+/// What one look at a path found. What a look couldn't tell is none.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Look {
+    path: String,
+    exists: Option<bool>,
+    is_folder: Option<bool>,
+    /// How long since it changed.
+    age_secs: Option<f64>,
+    size_bytes: Option<u64>,
+    /// What's directly inside a folder.
+    entries: Option<u64>,
+    /// Why it couldn't be looked at, which says nothing of whether it exists.
+    error: Option<String>,
+}
+
+impl Look {
+    /// A path that couldn't be looked at, and why.
+    fn failed(path: &str, error: impl Into<String>) -> Self {
+        Self {
+            path: path.to_string(),
+            error: Some(error.into()),
+            ..Self::default()
+        }
+    }
+}
+
 /// There's no async way to ask about a file, so each path gets a thread of its own
 /// for the call. A time limit can stop waiting but can't stop the call, so a path
 /// that's still stuck from before isn't asked again, and a dead mount holds one
 /// thread per path on it rather than starving the paths that work.
-async fn check_path(watched: Arc<WatchedPath>) -> Value {
+async fn check_path(watched: Arc<WatchedPath>) -> Look {
     let Some(busy) = Busy::try_start(&watched.busy) else {
         return timed_out(&watched);
     };
@@ -83,10 +108,6 @@ impl Collector for FileCollector {
         "files"
     }
 
-    fn collect(&mut self) -> Result<Value> {
-        Ok(self.background.rows())
-    }
-
     fn descriptions(&self) -> &'static [Description] {
         &FILE
     }
@@ -96,47 +117,41 @@ impl Collector for FileCollector {
     }
 
     fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(self
-            .background
-            .read(|result, time| self.entries(result, time)))
-    }
-
-    /// What one look at a path found, or each of a list, under its own path only,
-    /// as each is looked at apart from the others.
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time, &FILE);
-        for (path, found) in named(rows_of(output), "path") {
-            // A path that couldn't be looked at says why, which is the error of
-            // everything about it, as it has nothing else.
-            let why = filled(at(found, "error")).as_str();
-            for (metric, field) in FILE_FIELDS {
-                entries.read_or(metric, &[path], at(found, field), why);
-            }
-        }
-        entries.done()
+        Ok(self.background.read(look_entries))
     }
 }
 
-/// A path's metrics, and what each is read from. Only a folder has entries, and a
-/// path that's missing only says so.
-const FILE_FIELDS: [(&str, &str); 5] = [
-    ("file.exists", "exists"),
-    ("file.size", "size_bytes"),
-    ("file.age", "age_secs"),
-    ("file.folder", "is_folder"),
-    ("file.entries", "entries"),
-];
+/// What one look at a path found, under its own path only, as each is looked at
+/// apart from the others. Only a folder has entries, and a path that's missing
+/// only says so.
+fn look_entries(look: &Look, time: DateTime<Utc>) -> Vec<Entry> {
+    let mut entries = Entries::at(time, &FILE);
+    // A path that couldn't be looked at says why, which is the error of
+    // everything about it, as it has nothing else.
+    let why = look.error.as_deref().filter(|why| !why.trim().is_empty());
+    let said = [
+        ("file.exists", values::flag(look.exists)),
+        ("file.size", values::count(look.size_bytes)),
+        ("file.age", values::number(look.age_secs)),
+        ("file.folder", values::flag(look.is_folder)),
+        ("file.entries", values::count(look.entries)),
+    ];
+    for (metric, value) in said {
+        entries.value_or(metric, &[&look.path], value, why);
+    }
+    entries.done()
+}
 
 /// A path that can't be reached in time says nothing about whether it exists,
 /// so it has no `exists` value, and an alert on it holds its state.
-fn timed_out(watched: &WatchedPath) -> Value {
-    json!({ "path": watched.path, "error": "timed out" })
+fn timed_out(watched: &WatchedPath) -> Look {
+    Look::failed(&watched.path, "timed out")
 }
 
 /// A look that panicked says no more about the path than one that ran out of
 /// time does.
-fn panicked(path: &str) -> Value {
-    json!({ "path": path, "error": FAILED_UNEXPECTEDLY })
+fn panicked(path: &str) -> Look {
+    Look::failed(path, FAILED_UNEXPECTEDLY)
 }
 
 fn age_secs(metadata: &Metadata, now: DateTime<Utc>) -> Option<f64> {
@@ -162,35 +177,39 @@ fn folder_totals(path: &Path) -> Option<(u64, u64)> {
 
 /// Missing is a clear answer. Anything else, such as a dead network mount or a
 /// path through a file, says nothing about whether it exists, so it says why.
-fn unreadable(path: &String, error: &io::Error) -> Value {
+fn unreadable(path: &str, error: &io::Error) -> Look {
     match error.kind() {
-        io::ErrorKind::NotFound => json!({ "path": path, "exists": 0 }),
-        io::ErrorKind::PermissionDenied => json!({ "path": path, "error": "not allowed" }),
-        _ => json!({ "path": path, "error": error.to_string() }),
+        io::ErrorKind::NotFound => Look {
+            path: path.to_string(),
+            exists: Some(false),
+            ..Look::default()
+        },
+        io::ErrorKind::PermissionDenied => Look::failed(path, "not allowed"),
+        _ => Look::failed(path, error.to_string()),
     }
 }
 
-fn inspect(path: &String, now: DateTime<Utc>) -> Value {
+fn inspect(path: &str, now: DateTime<Utc>) -> Look {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) => return unreadable(path, &error),
     };
-
-    let mut output = json!({
-        "path": path,
-        "exists": 1,
-        "is_folder": metadata.is_dir(),
-        "age_secs": age_secs(&metadata, now),
-    });
+    let mut look = Look {
+        path: path.to_string(),
+        exists: Some(true),
+        is_folder: Some(metadata.is_dir()),
+        age_secs: age_secs(&metadata, now),
+        ..Look::default()
+    };
     if metadata.is_dir() {
         if let Some((entries, size)) = folder_totals(Path::new(path)) {
-            output["entries"] = json!(entries);
-            output["size_bytes"] = json!(size);
+            look.entries = Some(entries);
+            look.size_bytes = Some(size);
         }
     } else {
-        output["size_bytes"] = json!(metadata.len());
+        look.size_bytes = Some(metadata.len());
     }
-    output
+    look
 }
 
 #[cfg(test)]
@@ -200,6 +219,7 @@ mod tests {
     use maxnines_collectors::entries::testing::{
         every_entry_is_for_its_metrics, every_metric_has_an_entry, said, time,
     };
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::background::testing::{
@@ -210,8 +230,16 @@ mod tests {
 
     /// So none is described and never read, or read under a name nothing describes.
     #[test]
-    fn every_field_of_a_path_is_a_metric_it_describes() {
-        assert_eq!(FILE_FIELDS.map(|(metric, _)| metric), FILE_METRICS);
+    fn every_value_of_a_path_is_a_metric_it_describes() {
+        let look = Look {
+            path: "/srv".to_string(),
+            ..Look::default()
+        };
+        let said: Vec<String> = look_entries(&look, time())
+            .into_iter()
+            .map(|entry| entry.metric)
+            .collect();
+        assert_eq!(said, FILE_METRICS);
     }
 
     fn path_of(path: &Path) -> String {
@@ -223,20 +251,43 @@ mod tests {
         FileCollector::new(Vec::new(), Duration::from_secs(3600)).unwrap()
     }
 
+    /// What each of these looks says.
+    fn entries_of(looks: &[Look]) -> Vec<Entry> {
+        looks
+            .iter()
+            .flat_map(|look| look_entries(look, time()))
+            .collect()
+    }
+
     #[test]
     fn file_entries_have_a_series_for_each_path() {
         let collector = watching_nothing();
-        let output = json!([
-            { "path": "/srv/backup.tar", "exists": 1, "is_folder": false,
-              "age_secs": 90.5, "size_bytes": 5 },
-            { "path": "/srv/backups", "exists": 1, "is_folder": true,
-              "age_secs": 0.0, "entries": 3, "size_bytes": 12 },
-            { "path": "/srv/nope", "exists": 0 },
-            { "path": "/mnt/nfs", "error": "timed out" },
-            // One without a path can't be told from the others.
-            { "exists": 1 },
-        ]);
-        let entries = collector.entries(&output, time());
+        let looks = [
+            Look {
+                path: "/srv/backup.tar".into(),
+                exists: Some(true),
+                is_folder: Some(false),
+                age_secs: Some(90.5),
+                size_bytes: Some(5),
+                ..Look::default()
+            },
+            Look {
+                path: "/srv/backups".into(),
+                exists: Some(true),
+                is_folder: Some(true),
+                age_secs: Some(0.0),
+                entries: Some(3),
+                size_bytes: Some(12),
+                ..Look::default()
+            },
+            Look {
+                path: "/srv/nope".into(),
+                exists: Some(false),
+                ..Look::default()
+            },
+            Look::failed("/mnt/nfs", "timed out"),
+        ];
+        let entries = entries_of(&looks);
         let timed_out = json!({ "error": "timed out" });
         assert_eq!(
             said(&entries),
@@ -268,21 +319,17 @@ mod tests {
         every_metric_has_an_entry(&collector, &entries);
 
         each_is_for_a_series(&entries);
-
-        // With no paths, or none looked at yet, nothing is said, as nothing one
-        // path says is about the others.
-        for output in [json!([]), Value::Null] {
-            assert_eq!(collector.entries(&output, time()), []);
-        }
     }
 
     #[test]
     fn each_look_at_a_path_is_its_own_and_handed_over_once() {
+        let missing = Look {
+            path: "/srv/nope".into(),
+            exists: Some(false),
+            ..Look::default()
+        };
         let mut collector = FileCollector {
-            background: Background::holding([
-                json!({ "path": "/srv/nope", "exists": 0 }),
-                json!({ "path": "/mnt/nfs", "error": "timed out" }),
-            ]),
+            background: Background::holding([missing, Look::failed("/mnt/nfs", "timed out")]),
         };
         let read = read_once(&mut collector);
         assert_eq!(read.len(), 2 * FILE_METRICS.len());
@@ -290,16 +337,20 @@ mod tests {
         every_entry_is_for_its_metrics(&collector, &read);
     }
 
-    /// Nothing was published for it, so the path's row is still the look before's,
+    /// Nothing was published for it, so the path's look is still the one before,
     /// which is handed over too if it hadn't been.
     #[test]
     fn a_look_that_panics_as_it_is_published_is_an_error_on_the_paths_metrics() {
-        let known = json!({ "path": "/srv/nope", "exists": 0 });
+        let known = Look {
+            path: "/srv/nope".into(),
+            exists: Some(false),
+            ..Look::default()
+        };
         let mut collector = FileCollector {
             background: Background::unpublished_after(known.clone(), panicked("/srv/nope")),
         };
-        assert_eq!(collector.collect().unwrap(), json!([known]));
-        let broke = read_after_breaking(&mut collector, &known);
+        assert_eq!(collector.background.newest(), [Some(known.clone())]);
+        let broke = read_after_breaking(&mut collector, |_, time| look_entries(&known, time));
         every_entry_is_for_its_metrics(&collector, &broke);
         assert_eq!(broke.len(), FILE_METRICS.len());
         for metric in FILE_METRICS {
@@ -321,12 +372,12 @@ mod tests {
         // An hour on, so the file's age is known whatever its clock says.
         let later = maxnines_protocol::time::now() + TimeDelta::hours(1);
         let refused = io::Error::from(io::ErrorKind::PermissionDenied);
-        let output = json!([
+        let looks = [
             inspect(&file, later),
             inspect(&missing, later),
-            unreadable(&"/srv/secret".to_string(), &refused),
-        ]);
-        let entries = collector.entries(&output, time());
+            unreadable("/srv/secret", &refused),
+        ];
+        let entries = entries_of(&looks);
         every_metric_has_an_entry(&collector, &entries);
         let said = said(&entries);
         assert_eq!(said.len(), 3 * 5);
@@ -352,9 +403,8 @@ mod tests {
     }
 
     #[test]
-    fn watching_no_paths_collects_and_says_nothing() {
+    fn watching_no_paths_says_nothing() {
         let mut collector = watching_nothing();
-        assert_eq!(collector.collect().unwrap(), json!([]));
         assert_eq!(collector.read(time()).unwrap(), []);
     }
 
@@ -365,25 +415,25 @@ mod tests {
         fs::write(&file, "12345").unwrap();
 
         let later = maxnines_protocol::time::now() + TimeDelta::hours(1);
-        let output = inspect(&path_of(&file), later);
+        let look = inspect(&path_of(&file), later);
 
-        assert_eq!(output["exists"], 1);
-        assert_eq!(output["is_folder"], false);
-        assert_eq!(output["size_bytes"], 5);
-        let age = output["age_secs"].as_f64().unwrap();
+        assert_eq!(look.exists, Some(true));
+        assert_eq!(look.is_folder, Some(false));
+        assert_eq!(look.size_bytes, Some(5));
+        let age = look.age_secs.unwrap();
         assert!((3590.0..3700.0).contains(&age), "{age}");
     }
 
     #[test]
     fn a_missing_path_is_a_clear_answer() {
         let folder = tempfile::tempdir().unwrap();
-        let output = inspect(
+        let look = inspect(
             &path_of(&folder.path().join("nope")),
             maxnines_protocol::time::now(),
         );
 
-        assert_eq!(output["exists"], 0);
-        assert!(output.get("error").is_none());
+        assert_eq!(look.exists, Some(false));
+        assert_eq!(look.error, None);
     }
 
     #[test]
@@ -394,11 +444,11 @@ mod tests {
         fs::create_dir(folder.path().join("sub")).unwrap();
         fs::write(folder.path().join("sub/deep"), "ignored").unwrap();
 
-        let output = inspect(&path_of(folder.path()), maxnines_protocol::time::now());
+        let look = inspect(&path_of(folder.path()), maxnines_protocol::time::now());
 
-        assert_eq!(output["is_folder"], true);
-        assert_eq!(output["entries"], 3);
-        assert_eq!(output["size_bytes"], 5);
+        assert_eq!(look.is_folder, Some(true));
+        assert_eq!(look.entries, Some(3));
+        assert_eq!(look.size_bytes, Some(5));
     }
 
     #[test]
@@ -407,8 +457,8 @@ mod tests {
         let file = folder.path().join("secret.txt");
         fs::write(&file, "the-password").unwrap();
 
-        let output = inspect(&path_of(&file), maxnines_protocol::time::now());
-        assert!(!output.to_string().contains("the-password"));
+        let look = inspect(&path_of(&file), maxnines_protocol::time::now());
+        assert!(!format!("{look:?}").contains("the-password"));
     }
 
     #[test]
@@ -418,7 +468,7 @@ mod tests {
         fs::write(&file, "").unwrap();
 
         let past = maxnines_protocol::time::now() - TimeDelta::hours(1);
-        assert_eq!(inspect(&path_of(&file), past)["age_secs"], 0.0);
+        assert_eq!(inspect(&path_of(&file), past).age_secs, Some(0.0));
     }
 
     #[cfg(unix)]
@@ -429,15 +479,14 @@ mod tests {
         let file = folder.path().join("file");
         fs::write(&file, "").unwrap();
 
-        let output = inspect(
+        let look = inspect(
             &path_of(&file.join("inside")),
             maxnines_protocol::time::now(),
         );
-        assert!(output.get("exists").is_none(), "{output}");
+        assert_eq!(look.exists, None, "{look:?}");
         // Says what's wrong, which isn't a matter of permissions.
-        let error = output["error"].as_str().unwrap();
         assert_eq!(
-            error,
+            look.error.unwrap(),
             io::Error::from_raw_os_error(libc::ENOTDIR).to_string()
         );
     }
@@ -445,11 +494,17 @@ mod tests {
     #[test]
     fn only_a_refusal_is_called_not_allowed() {
         let refused = io::Error::from(io::ErrorKind::PermissionDenied);
-        let path = "/srv/backups".to_string();
-        assert_eq!(unreadable(&path, &refused)["error"], "not allowed");
+        let path = "/srv/backups";
+        assert_eq!(
+            unreadable(path, &refused).error.as_deref(),
+            Some("not allowed")
+        );
         let stale = io::Error::other("Stale NFS file handle");
-        assert_eq!(unreadable(&path, &stale)["error"], "Stale NFS file handle");
-        assert!(unreadable(&path, &stale).get("exists").is_none());
+        assert_eq!(
+            unreadable(path, &stale).error.as_deref(),
+            Some("Stale NFS file handle")
+        );
+        assert_eq!(unreadable(path, &stale).exists, None);
     }
 
     #[test]
@@ -458,8 +513,7 @@ mod tests {
             path: "/mnt/nfs".to_string(),
             busy: Arc::default(),
         };
-        let output = timed_out(&watched);
-        assert!(output.get("exists").is_none());
+        assert_eq!(timed_out(&watched).exists, None);
     }
 
     #[tokio::test]
@@ -470,18 +524,19 @@ mod tests {
             busy: Arc::new(AtomicBool::new(true)),
         });
 
-        assert_eq!(check_path(watched.clone()).await["error"], "timed out");
+        let stuck = check_path(watched.clone()).await;
+        assert_eq!(stuck.error.as_deref(), Some("timed out"));
 
         watched
             .busy
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(check_path(watched).await["exists"], 1);
+        assert_eq!(check_path(watched).await.exists, Some(true));
     }
 
     #[test]
     fn the_collector_reports_each_path() {
         let folder = tempfile::tempdir().unwrap();
-        let mut collector = FileCollector::new(
+        let collector = FileCollector::new(
             vec![path_of(folder.path()), path_of(&folder.path().join("nope"))],
             Duration::from_millis(20),
         )
@@ -489,13 +544,13 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let output = collector.collect().unwrap();
-            if output.as_array().is_some_and(|items| items.len() == 2) {
-                assert_eq!(output[0]["exists"], 1);
-                assert_eq!(output[1]["exists"], 0);
+            let looks = collector.background.newest();
+            if let [Some(there), Some(missing)] = looks.as_slice() {
+                assert_eq!(there.exists, Some(true));
+                assert_eq!(missing.exists, Some(false));
                 break;
             }
-            assert!(Instant::now() < deadline, "{output}");
+            assert!(Instant::now() < deadline, "{looks:?}");
             std::thread::sleep(Duration::from_millis(10));
         }
     }

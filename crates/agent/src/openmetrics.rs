@@ -486,7 +486,9 @@ mod tests {
             background: Background::unpublished_after(known.clone(), broke),
         };
         assert_eq!(collector.collect().unwrap(), known);
-        let broke = read_after_breaking(&mut collector, &known);
+        let broke = read_after_breaking(&mut collector, |collector, time| {
+            collector.entries(&known, time)
+        });
         every_metric_has_an_entry(&collector, &broke);
         assert_eq!(broke.len(), OPENMETRICS.len());
         assert_eq!(

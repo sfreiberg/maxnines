@@ -507,7 +507,9 @@ mod tests {
             background: Background::unpublished_after(known.clone(), broke),
         };
         assert_eq!(collector.collect().unwrap(), known);
-        let broke = read_after_breaking(&mut collector, &known);
+        let broke = read_after_breaking(&mut collector, |collector, time| {
+            collector.entries(&known, time)
+        });
         every_metric_has_an_entry(&collector, &broke);
         // Which the plugin's own series speaks for, the value it gave before too.
         assert_eq!(

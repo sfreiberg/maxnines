@@ -598,18 +598,19 @@ pub mod testing {
     }
 
     /// What a collector reads of a round that panicked as it was published, for an
-    /// item whose result `known` it hadn't handed over yet: that result's entries
-    /// first, as they'd be read of any round, then the entries of the round that
-    /// broke, which are what's given. All of it is handed over once, and the round
-    /// that broke speaks only for the item's own series.
+    /// item whose result it hadn't handed over yet: that result's entries first,
+    /// which are what `known` says of it at the time it was read, as they'd be
+    /// read of any round, then the entries of the round that broke, which are
+    /// what's given. All of it is handed over once, and the round that broke
+    /// speaks only for the item's own series.
     pub fn read_after_breaking(
         collector: &mut dyn maxnines_collectors::Collector,
-        known: &Value,
+        known: impl FnOnce(&dyn maxnines_collectors::Collector, DateTime<Utc>) -> Vec<Entry>,
     ) -> Vec<Entry> {
         let asked = DateTime::UNIX_EPOCH;
         let read = collector.read(asked).unwrap();
         assert_eq!(collector.read(asked).unwrap(), []);
-        let before = collector.entries(known, read[0].time);
+        let before = known(collector, read[0].time);
         assert!(!before.is_empty());
         assert!(read.starts_with(&before), "{read:?}");
         let broke = read[before.len()..].to_vec();

@@ -419,7 +419,9 @@ mod tests {
             background: Background::unpublished_after(known.clone(), broke),
         };
         assert_eq!(collector.collect().unwrap(), json!([known]));
-        let broke = read_after_breaking(&mut collector, &known);
+        let broke = read_after_breaking(&mut collector, |collector, time| {
+            collector.entries(&known, time)
+        });
         every_entry_is_for_its_metrics(&collector, &broke);
         assert_eq!(broke.len(), SERVICE_METRICS.len());
         for metric in SERVICE_METRICS {

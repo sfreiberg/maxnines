@@ -740,7 +740,9 @@ mod tests {
             ),
         };
         assert_eq!(collector.collect().unwrap(), json!([known]));
-        let broke = read_after_breaking(&mut collector, &known);
+        let broke = read_after_breaking(&mut collector, |collector, time| {
+            collector.entries(&known, time)
+        });
         every_metric_has_an_entry(&collector, &broke);
         assert_eq!(
             broke[0].reading,
