@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use maxnines_protocol::descriptions::{Description, Unit};
 use maxnines_protocol::entries::{Entry, EntryValue, Reading};
 use serde_json::{Number, Value};
@@ -105,38 +105,44 @@ impl Entries {
         series: &[&str],
         value: Option<Whole>,
     ) {
-        let reading = match value {
-            Some(value) => Reading::Value(EntryValue::Number(value.into())),
-            None => Reading::Nothing,
-        };
-        self.put(metric, series, reading);
+        self.value(metric, series, values::count(value));
     }
 
     /// A yes or a no, or nothing where the system doesn't say.
     pub fn flag(&mut self, metric: &str, series: &[&str], value: Option<bool>) {
-        let reading = match value {
-            Some(yes) => Reading::Value(EntryValue::Bool(yes)),
-            None => Reading::Nothing,
-        };
-        self.put(metric, series, reading);
+        self.value(metric, series, values::flag(value));
     }
 
     /// Text that was read. Text with nothing in it says nothing, as there's
     /// nothing there.
     pub fn text(&mut self, metric: &str, series: &[&str], value: Option<&str>) {
-        let reading = match value {
-            Some(text) if !text.trim().is_empty() => {
-                Reading::Value(EntryValue::Text(text.to_string()))
-            }
-            _ => Reading::Nothing,
-        };
-        self.put(metric, series, reading);
+        self.value(metric, series, values::text(value));
     }
 
     /// A moment, said as text: `2026-11-28T09:00:00Z`.
     pub fn moment(&mut self, metric: &str, series: &[&str], value: Option<DateTime<Utc>>) {
-        let text = value.map(|moment| moment.to_rfc3339_opts(SecondsFormat::AutoSi, true));
-        self.text(metric, series, text.as_deref());
+        self.value(metric, series, values::moment(value));
+    }
+
+    /// A value that was read, or nothing where there's none.
+    pub fn value(&mut self, metric: &str, series: &[&str], value: Option<EntryValue>) {
+        self.value_or(metric, series, value, None);
+    }
+
+    /// A value that was read, or `why` it couldn't be where there's none: the
+    /// error of each metric an item that couldn't be read has no value for.
+    pub fn value_or(
+        &mut self,
+        metric: &str,
+        series: &[&str],
+        value: Option<EntryValue>,
+        why: Option<&str>,
+    ) {
+        match (value, why) {
+            (Some(value), _) => self.put(metric, series, Reading::Value(value)),
+            (None, Some(why)) => self.error(metric, series, why),
+            (None, None) => self.put(metric, series, Reading::Nothing),
+        }
     }
 
     /// What a reading says that's already worked out: a value, an error, or
@@ -259,9 +265,44 @@ impl Entries {
 /// A number worked out from what was read, as an entry says it: nothing for one
 /// that can't be a number, such as a share of nothing.
 fn number_read(value: Option<f64>) -> Reading {
-    match value.and_then(Number::from_f64) {
-        Some(number) => Reading::Value(EntryValue::Number(number)),
+    match values::number(value) {
+        Some(number) => Reading::Value(number),
         None => Reading::Nothing,
+    }
+}
+
+/// Values as entries say them, from what was read, or none where there's nothing
+/// to say.
+pub mod values {
+    use chrono::{DateTime, SecondsFormat, Utc};
+    use maxnines_protocol::entries::EntryValue;
+    use serde_json::Number;
+
+    /// A number, or none for one that can't be, such as a share of nothing.
+    pub fn number(value: Option<f64>) -> Option<EntryValue> {
+        value.and_then(Number::from_f64).map(EntryValue::Number)
+    }
+
+    /// A whole number.
+    pub fn count<Whole: Into<Number>>(value: Option<Whole>) -> Option<EntryValue> {
+        value.map(|value| EntryValue::Number(value.into()))
+    }
+
+    pub fn flag(value: Option<bool>) -> Option<EntryValue> {
+        value.map(EntryValue::Bool)
+    }
+
+    /// Text, or none for text with nothing in it.
+    pub fn text(value: Option<&str>) -> Option<EntryValue> {
+        value
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| EntryValue::Text(text.to_string()))
+    }
+
+    /// A moment, as text: `2026-11-28T09:00:00Z`.
+    pub fn moment(value: Option<DateTime<Utc>>) -> Option<EntryValue> {
+        let text = value.map(|moment| moment.to_rfc3339_opts(SecondsFormat::AutoSi, true));
+        self::text(text.as_deref())
     }
 }
 

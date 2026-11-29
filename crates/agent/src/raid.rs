@@ -16,11 +16,10 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use maxnines_collectors::descriptions::RAID;
-use maxnines_collectors::entries::{Entries, at, filled, metrics_of, named};
+use maxnines_collectors::entries::{Entries, values};
 use maxnines_protocol::descriptions::{Description, names_of};
-use maxnines_protocol::entries::Entry;
+use maxnines_protocol::entries::{Entry, EntryValue};
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
 
 use crate::background::{Background, Missed};
 use crate::collector::Collector;
@@ -45,14 +44,14 @@ const ROUND_LIMIT: Duration = Duration::from_secs(3 * 60);
 const _: () = assert!(ROUND_LIMIT.as_secs() > 2 * RUN_LIMIT.as_secs());
 
 pub struct RaidCollector {
-    background: Background,
+    background: Background<Found>,
 }
 
 impl RaidCollector {
     pub fn new() -> Result<Self> {
         let mut background = Background::new();
         background.repeat_from(FIRST_WITHIN, EVERY, Some(ROUND_LIMIT), read, |found| {
-            found.unwrap_or_else(Found::unfinished).to_value()
+            found.unwrap_or_else(Found::unfinished)
         })?;
         Ok(Self { background })
     }
@@ -61,10 +60,6 @@ impl RaidCollector {
 impl Collector for RaidCollector {
     fn name(&self) -> &'static str {
         "raid"
-    }
-
-    fn collect(&mut self) -> Result<Value> {
-        Ok(self.background.rows())
     }
 
     fn descriptions(&self) -> &'static [Description] {
@@ -78,113 +73,84 @@ impl Collector for RaidCollector {
     fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
         // A look that didn't finish is published as that problem, which is also
         // what's said of one that panicked as it was published, when nothing was.
-        Ok(self.background.read_or(
-            |result, time| self.entries(result, time),
-            |_, missed, time| self.entries(&Found::unfinished(missed).to_value(), time),
-        ))
-    }
-
-    /// One look at every array and pool: a row for each, and for each problem.
-    ///
-    /// What couldn't be asked says why, as the error of the metrics it would have
-    /// read. Whichever arrays or pools those are of isn't known, so it's every
-    /// series', unless some were read all the same: an error never speaks for a
-    /// series the same look read. Then it's the error of what's known to be
-    /// missing, which is the rest of each pool `zpool list` named when `zpool
-    /// status` couldn't be asked, and otherwise of a series named by what was
-    /// asked, as the problem's row is, which is never an array's name. Pools that
-    /// couldn't be listed are missing what every array has as well as what only
-    /// ZFS says, as a pool is an array too.
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let Some(rows) = output.as_array() else {
-            return Vec::new();
-        };
-        let mut entries = Entries::at(time, &RAID);
-        let problem_of = |row| filled(at(row, "problem")).as_str();
-        let unread_of = |row| at(row, "unread").as_str();
-        let is_pool = |row: &Value| at(row, "kind") == "zfs";
-        let read = || named(rows, "name").filter(|(_, row)| problem_of(row).is_none());
-        let (any_read, any_pool) = (read().next().is_some(), read().any(|(_, row)| is_pool(row)));
-        // Why zpool said no more of the pools it listed.
-        let undescribed = rows
-            .iter()
-            .filter(|row| any_pool && unread_of(row) == Some(Unread::Pools.as_str()))
-            .find_map(problem_of);
-        for (name, row) in read() {
-            let why = undescribed.filter(|_| is_pool(row));
-            for (metric, field) in RAID_FIELDS {
-                entries.read_or(metric, &[name], at(row, field), why);
-            }
-            if is_pool(row) {
-                for (metric, field) in ZFS_FIELDS {
-                    entries.read_or(metric, &[name], at(row, field), why);
-                }
-            }
-        }
-        for row in rows {
-            let Some(problem) = problem_of(row) else {
-                continue;
-            };
-            let unread = unread_of(row);
-            let asked = [at(row, "name").as_str().unwrap_or_default()];
-            let series = |some_read: bool| if some_read { &asked[..] } else { &[] };
-            // Said of each pool above, when it's why they have no more.
-            let said = any_pool && unread == Some(Unread::Pools.as_str());
-            // A pool is an array too, so pools that couldn't be asked about are
-            // missing what every array has as well as what only ZFS says.
-            if !said {
-                for metric in ARRAY_METRICS {
-                    entries.error(metric, series(any_read), problem);
-                }
-            }
-            if unread != Some(Unread::Arrays.as_str()) && !said {
-                for metric in ZFS_METRICS {
-                    entries.error(metric, series(any_pool), problem);
-                }
-            }
-        }
-        // With no arrays each metric has nothing, as do ZFS's own on a host whose
-        // arrays are all something else.
-        entries.fill(&RAID_METRICS);
-        entries.done()
+        Ok(self.background.read_or(found_entries, |_, missed, time| {
+            found_entries(&Found::unfinished(missed), time)
+        }))
     }
 }
 
-/// The metrics every array has, and what each is read from: how it is, then what it
-/// is and what its system says of it. The devices that aren't working are one text,
-/// each with what's wrong with it, as that's all that's known of them.
-const RAID_FIELDS: [(&str, &str); 13] = [
-    ("raid.degraded", "degraded"),
-    ("raid.failed", "failed"),
-    ("raid.rebuilding", "rebuilding"),
-    ("raid.rebuild_progress", "rebuild_percent"),
-    ("raid.scrub_progress", "scrub_percent"),
-    ("raid.speed", "speed_bytes_per_sec"),
-    ("raid.devices", "devices"),
-    ("raid.working_devices", "working_devices"),
-    ("raid.kind", "kind"),
-    ("raid.level", "level"),
-    ("raid.state", "state"),
-    ("raid.not_working", "not_working"),
-    ("raid.note", "note"),
-];
+/// One look at every array and pool: a series for each.
+///
+/// What couldn't be asked says why, as the error of the metrics it would have
+/// read. Whichever arrays or pools those are of isn't known, so it's every
+/// series', unless some were read all the same: an error never speaks for a
+/// series the same look read. Then it's the error of what's known to be missing,
+/// which is the rest of each pool `zpool list` named when `zpool status` couldn't
+/// be asked, and otherwise of a series named by what was asked, which is never an
+/// array's name. Pools that couldn't be listed are missing what every array has as
+/// well as what only ZFS says, as a pool is an array too.
+fn found_entries(found: &Found, time: DateTime<Utc>) -> Vec<Entry> {
+    let mut entries = Entries::at(time, &RAID);
+    let any_read = !found.arrays.is_empty();
+    let any_pool = found.arrays.iter().any(Array::is_pool);
+    // Why zpool said no more of the pools it listed.
+    let undescribed = found
+        .problems
+        .iter()
+        .find(|(_, unread, _)| any_pool && *unread == Unread::Pools)
+        .map(|(_, _, problem)| problem.as_str());
+    for array in &found.arrays {
+        let why = undescribed.filter(|_| array.is_pool());
+        let name = [array.name.as_str()];
+        for (metric, value) in array.values() {
+            entries.value_or(metric, &name, value, why);
+        }
+        if array.is_pool() {
+            for (metric, value) in array.pool_values() {
+                entries.value_or(metric, &name, value, why);
+            }
+        }
+    }
+    for (asked, unread, problem) in &found.problems {
+        let asked = [*asked];
+        let series = |some_read: bool| if some_read { &asked[..] } else { &[] };
+        // Said of each pool above, when it's why they have no more.
+        let said = any_pool && *unread == Unread::Pools;
+        // A pool is an array too, so pools that couldn't be asked about are
+        // missing what every array has as well as what only ZFS says.
+        if !said {
+            for metric in array_metrics() {
+                entries.error(metric, series(any_read), problem);
+            }
+        }
+        if *unread != Unread::Arrays && !said {
+            for metric in pool_metrics() {
+                entries.error(metric, series(any_pool), problem);
+            }
+        }
+    }
+    // With no arrays each metric has nothing, as do ZFS's own on a host whose
+    // arrays are all something else.
+    entries.fill(&RAID_METRICS);
+    entries.done()
+}
+
+/// The metrics every array has.
+fn array_metrics() -> impl Iterator<Item = &'static str> {
+    Array::default()
+        .values()
+        .into_iter()
+        .map(|(metric, _)| metric)
+}
 
 /// What only a ZFS pool has.
-const ZFS_FIELDS: [(&str, &str); 10] = [
-    ("zfs.size", "size_bytes"),
-    ("zfs.used", "used_percent"),
-    ("zfs.fragmentation", "fragmentation_percent"),
-    ("zfs.read_errors", "read_errors"),
-    ("zfs.write_errors", "write_errors"),
-    ("zfs.checksum_errors", "checksum_errors"),
-    ("zfs.data_errors", "data_errors"),
-    ("zfs.scrub_age", "scrub_age_secs"),
-    ("zfs.scrub_repaired", "scrub_repaired_bytes"),
-    ("zfs.scrub_errors", "scrub_errors"),
-];
+fn pool_metrics() -> impl Iterator<Item = &'static str> {
+    Array::default()
+        .pool_values()
+        .into_iter()
+        .map(|(metric, _)| metric)
+}
 
-const ARRAY_METRICS: [&str; 13] = metrics_of(&[], &RAID_FIELDS);
-const ZFS_METRICS: [&str; 10] = metrics_of(&[], &ZFS_FIELDS);
 /// Every metric: each array's, then each pool's.
 const RAID_METRICS: [&str; 23] = names_of(&RAID);
 
@@ -200,19 +166,15 @@ enum Unread {
     Everything,
 }
 
-impl Unread {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Arrays => "arrays",
-            Self::Pools => "pools",
-            Self::Everything => "everything",
-        }
-    }
-}
-
 /// What one look found: each array, and what couldn't be read, by what it was
-/// asked with.
-#[derive(Debug, Default, PartialEq)]
+/// asked with, which is never an array's name, as each array's series is named by
+/// it. Where a problem and arrays can be read in one look, the names can't be the
+/// same: md arrays are named by their device, under `/dev/`, ZFS pools can't have
+/// a `/` in their names, so the problems on Linux and FreeBSD are named by a path,
+/// and a Storage Spaces virtual disk's name always has its pool's in it, with a
+/// comma between. diskutil is all macOS asks, so a problem there comes with no
+/// sets.
+#[derive(Debug, Default, Clone, PartialEq)]
 struct Found {
     arrays: Vec<Array>,
     problems: Vec<(&'static str, Unread, String)>,
@@ -233,31 +195,10 @@ impl Found {
             problems: vec![("raid", Unread::Everything, problem)],
         }
     }
-
-    /// A row for each array, and one for each problem, named by what was asked,
-    /// which is never an array's name, as each array's series is named by it. Where
-    /// a problem and arrays can be read in one look, the names can't be the same:
-    /// md arrays are named by their device, under `/dev/`, ZFS pools can't have a
-    /// `/` in their names, so the problems on Linux and FreeBSD are named by a
-    /// path, and a Storage Spaces virtual disk's name always has its pool's in it,
-    /// with a comma between. diskutil is all macOS asks, so a problem there comes
-    /// with no sets.
-    fn to_value(&self) -> Value {
-        let mut rows: Vec<Value> = self.arrays.iter().map(Array::to_value).collect();
-        for (asked, unread, problem) in &self.problems {
-            rows.push(json!({
-                "name": asked,
-                "problem": problem,
-                "unread": unread.as_str(),
-                "arrays": 0,
-            }));
-        }
-        Value::Array(rows)
-    }
 }
 
 /// One md array, ZFS pool, Storage Spaces virtual disk or AppleRAID set.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct Array {
     name: String,
     /// `md`, `zfs`, `storage_spaces` or `appleraid`.
@@ -290,7 +231,7 @@ struct Array {
 }
 
 /// What only ZFS says about a pool.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct Pool {
     /// Whether `zpool status` described it. When it couldn't, all that's known is
     /// what `zpool list` says: its health, size and how full it is.
@@ -311,57 +252,86 @@ struct Pool {
 }
 
 impl Array {
-    /// Its row. The texts are always there, even when empty, as the server keeps a
-    /// row's newest text until it's replaced.
-    fn to_value(&self) -> Value {
-        let mut row = Map::new();
-        row.insert("name".into(), json!(self.name));
-        row.insert("kind".into(), json!(self.kind));
-        row.insert("level".into(), json!(self.level));
-        row.insert("state".into(), json!(self.state));
-        row.insert("not_working".into(), json!(self.not_working.join(", ")));
-        row.insert("note".into(), json!(self.note));
-        // What a problem's row says it kept from being read, which an array's has
-        // none of. There even so, as every text of a row is.
-        row.insert("unread".into(), json!(""));
+    fn is_pool(&self) -> bool {
+        self.kind == "zfs"
+    }
+
+    /// What every array says of itself, by metric: how it is, then what it is and
+    /// what its system says of it. The devices that aren't working are one text,
+    /// each with what's wrong with it, as that's all that's known of them. A ZFS
+    /// pool `zpool status` couldn't describe has no count of its devices, as
+    /// nothing said how many it has.
+    fn values(&self) -> [(&'static str, Option<EntryValue>); 13] {
         let described = self.zfs.as_ref().is_none_or(|pool| pool.described);
-        if described {
-            row.insert("devices".into(), json!(self.devices));
-            row.insert("working_devices".into(), json!(self.working_devices));
-        }
-        row.insert("degraded".into(), json!(u8::from(self.degraded)));
-        row.insert("failed".into(), json!(u8::from(self.failed)));
-        row.insert("rebuilding".into(), json!(u8::from(self.rebuilding)));
-        let mut put = |key: &str, value: Option<f64>| {
-            if let Some(value) = value.filter(|value| value.is_finite()) {
-                row.insert(key.into(), json!(value));
-            }
+        let devices = |count: u64| values::count(described.then_some(count));
+        let not_working = self.not_working.join(", ");
+        [
+            ("raid.degraded", values::flag(Some(self.degraded))),
+            ("raid.failed", values::flag(Some(self.failed))),
+            ("raid.rebuilding", values::flag(Some(self.rebuilding))),
+            (
+                "raid.rebuild_progress",
+                values::number(self.rebuild_percent),
+            ),
+            ("raid.scrub_progress", values::number(self.scrub_percent)),
+            ("raid.speed", values::number(self.speed_bytes_per_sec)),
+            ("raid.devices", devices(self.devices)),
+            ("raid.working_devices", devices(self.working_devices)),
+            ("raid.kind", values::text(Some(self.kind))),
+            ("raid.level", values::text(Some(&self.level))),
+            ("raid.state", values::text(Some(&self.state))),
+            ("raid.not_working", values::text(Some(&not_working))),
+            ("raid.note", values::text(Some(&self.note))),
+        ]
+    }
+
+    /// What only ZFS says of a pool, by metric. One `zpool status` couldn't
+    /// describe has only what `zpool list` says: its size and how full it is.
+    fn pool_values(&self) -> [(&'static str, Option<EntryValue>); 10] {
+        let pool = self.zfs.as_ref();
+        let listed = |said: fn(&Pool) -> Option<f64>| values::number(pool.and_then(said));
+        let described = |said: fn(&Pool) -> Option<f64>| {
+            values::number(pool.filter(|pool| pool.described).and_then(said))
         };
-        put("rebuild_percent", self.rebuild_percent);
-        put("scrub_percent", self.scrub_percent);
-        put("speed_bytes_per_sec", self.speed_bytes_per_sec);
-        if let Some(pool) = &self.zfs {
-            put("size_bytes", pool.size_bytes.map(|size| size as f64));
-            put("used_percent", pool.used_percent);
-            put("fragmentation_percent", pool.fragmentation_percent);
-            if !pool.described {
-                return Value::Object(row);
-            }
-            put("read_errors", Some(pool.read_errors as f64));
-            put("write_errors", Some(pool.write_errors as f64));
-            put("checksum_errors", Some(pool.checksum_errors as f64));
-            put("data_errors", Some(pool.data_errors as f64));
-            put("scrub_age_secs", pool.scrub_age_secs.map(|age| age as f64));
-            put(
-                "scrub_repaired_bytes",
-                pool.scrub_repaired_bytes.map(|bytes| bytes as f64),
-            );
-            put(
-                "scrub_errors",
-                pool.scrub_errors.map(|errors| errors as f64),
-            );
+        fn whole(count: Option<u64>) -> Option<f64> {
+            count.map(|count| count as f64)
         }
-        Value::Object(row)
+        [
+            ("zfs.size", listed(|pool| whole(pool.size_bytes))),
+            ("zfs.used", listed(|pool| pool.used_percent)),
+            (
+                "zfs.fragmentation",
+                listed(|pool| pool.fragmentation_percent),
+            ),
+            (
+                "zfs.read_errors",
+                described(|pool| whole(Some(pool.read_errors))),
+            ),
+            (
+                "zfs.write_errors",
+                described(|pool| whole(Some(pool.write_errors))),
+            ),
+            (
+                "zfs.checksum_errors",
+                described(|pool| whole(Some(pool.checksum_errors))),
+            ),
+            (
+                "zfs.data_errors",
+                described(|pool| whole(Some(pool.data_errors))),
+            ),
+            (
+                "zfs.scrub_age",
+                described(|pool| whole(pool.scrub_age_secs)),
+            ),
+            (
+                "zfs.scrub_repaired",
+                described(|pool| whole(pool.scrub_repaired_bytes)),
+            ),
+            (
+                "zfs.scrub_errors",
+                described(|pool| whole(pool.scrub_errors)),
+            ),
+        ]
     }
 }
 
@@ -1312,6 +1282,7 @@ fn parse_storage_spaces(json: &[u8]) -> std::result::Result<Vec<Array>, String> 
 #[cfg(test)]
 mod tests {
     use maxnines_collectors::entries::testing::{every_metric_has_an_entry, said, time};
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::background::testing::read_once;
@@ -1319,7 +1290,7 @@ mod tests {
     /// So none is described and never read, or read under a name nothing describes.
     #[test]
     fn what_arrays_and_pools_are_read_for_is_what_is_described() {
-        let read: Vec<&str> = ARRAY_METRICS.into_iter().chain(ZFS_METRICS).collect();
+        let read: Vec<&str> = array_metrics().chain(pool_metrics()).collect();
         assert_eq!(read, RAID_METRICS);
     }
 
@@ -1333,21 +1304,46 @@ mod tests {
     #[test]
     fn raid_entries_have_a_series_for_each_array_and_pool() {
         let collector = looking_at_nothing();
-        let output = json!([
-            { "name": "/dev/md0", "kind": "md", "level": "raid1", "state": "recovering",
-              "not_working": "1 rebuilding", "note": "", "devices": 2, "working_devices": 1,
-              "degraded": 1, "failed": 0, "rebuilding": 1, "rebuild_percent": 12.5,
-              "speed_bytes_per_sec": 1048576.0 },
-            { "name": "tank", "kind": "zfs", "level": "raidz1", "state": "ONLINE",
-              "not_working": "", "note": "", "devices": 3, "working_devices": 3,
-              "degraded": 0, "failed": 0, "rebuilding": 0, "scrub_percent": 40.0,
-              "size_bytes": 1000.0, "used_percent": 25.0, "fragmentation_percent": 3.0,
-              "read_errors": 0.0, "write_errors": 0.0, "checksum_errors": 2.0,
-              "data_errors": 0.0, "scrub_age_secs": 3600.0, "scrub_repaired_bytes": 0.0 },
-            // One without a name can't be told from the others.
-            { "kind": "md", "degraded": 1 },
-        ]);
-        let entries = collector.entries(&output, time());
+        let found = Found {
+            arrays: vec![
+                Array {
+                    name: "/dev/md0".into(),
+                    kind: "md",
+                    level: "raid1".into(),
+                    state: "recovering".into(),
+                    not_working: vec!["1 rebuilding".into()],
+                    devices: 2,
+                    working_devices: 1,
+                    degraded: true,
+                    rebuilding: true,
+                    rebuild_percent: Some(12.5),
+                    speed_bytes_per_sec: Some(1048576.0),
+                    ..Array::default()
+                },
+                Array {
+                    name: "tank".into(),
+                    kind: "zfs",
+                    level: "raidz1".into(),
+                    state: "ONLINE".into(),
+                    devices: 3,
+                    working_devices: 3,
+                    scrub_percent: Some(40.0),
+                    zfs: Some(Pool {
+                        described: true,
+                        size_bytes: Some(1000),
+                        used_percent: Some(25.0),
+                        fragmentation_percent: Some(3.0),
+                        checksum_errors: 2,
+                        scrub_age_secs: Some(3600),
+                        scrub_repaired_bytes: Some(0),
+                        ..Pool::default()
+                    }),
+                    ..Array::default()
+                },
+            ],
+            problems: Vec::new(),
+        };
+        let entries = found_entries(&found, time());
         let of = |name: &str| name.to_string();
         assert_eq!(
             said(&entries),
@@ -1395,7 +1391,7 @@ mod tests {
         every_metric_has_an_entry(&collector, &entries);
 
         // A look that found no arrays has nothing for each metric.
-        let none = collector.entries(&json!([]), time());
+        let none = found_entries(&Found::default(), time());
         assert_eq!(none.len(), RAID_METRICS.len());
         assert!(
             said(&none)
@@ -1403,14 +1399,12 @@ mod tests {
                 .all(|(name, value)| !name.contains('[') && value.is_null())
         );
         every_metric_has_an_entry(&collector, &none);
-        // No look yet says nothing at all.
-        assert_eq!(collector.entries(&Value::Null, time()), []);
     }
 
     #[test]
     fn a_look_at_the_arrays_is_handed_over_once() {
         let mut collector = RaidCollector {
-            background: Background::holding([Found::default().to_value()]),
+            background: Background::holding([Found::default()]),
         };
         assert_eq!(read_once(&mut collector).len(), RAID_METRICS.len());
 
@@ -1423,7 +1417,7 @@ mod tests {
     #[test]
     fn a_look_that_panicked_as_it_was_published_is_the_error_of_every_metric() {
         let mut collector = RaidCollector {
-            background: Background::unpublished(Found::default().to_value()),
+            background: Background::unpublished(Found::default()),
         };
         let read = read_once(&mut collector);
         every_metric_has_an_entry(&collector, &read);
@@ -1452,13 +1446,13 @@ mod tests {
             }],
             problems: Vec::new(),
         };
-        let entries = collector.entries(&found.to_value(), time());
+        let entries = found_entries(&found, time());
         every_metric_has_an_entry(&collector, &entries);
         let said = said(&entries);
         assert_eq!(said.len(), RAID_METRICS.len());
         assert!(said.contains(&("raid.degraded[/dev/md0]".to_string(), json!(false))));
         assert!(said.contains(&("raid.state[/dev/md0]".to_string(), json!("clean"))));
-        for (metric, _) in ZFS_FIELDS {
+        for metric in pool_metrics() {
             assert!(
                 said.contains(&(metric.to_string(), Value::Null)),
                 "{metric}"
@@ -1484,14 +1478,14 @@ mod tests {
                 "zpool couldn't be run".into(),
             )],
         };
-        let entries = collector.entries(&found.to_value(), time());
+        let entries = found_entries(&found, time());
         every_metric_has_an_entry(&collector, &entries);
         no_error_covers_what_was_read(&entries);
         let read = said(&entries);
         let why = json!({ "error": "zpool couldn't be run" });
-        assert_eq!(read.len(), RAID_METRICS.len() + ARRAY_METRICS.len());
+        assert_eq!(read.len(), RAID_METRICS.len() + array_metrics().count());
         assert!(read.contains(&("raid.degraded[/dev/md0]".to_string(), json!(true))));
-        for metric in ZFS_METRICS {
+        for metric in pool_metrics() {
             assert!(
                 read.contains(&(metric.to_string(), why.clone())),
                 "{metric}: {read:?}"
@@ -1499,7 +1493,7 @@ mod tests {
         }
         // A pool has what every array has too, which md's array was read for, so
         // it's the error of a series named by what was asked.
-        for metric in ARRAY_METRICS {
+        for metric in array_metrics() {
             assert!(
                 read.contains(&(format!("{metric}[/usr/sbin/zpool]"), why.clone())),
                 "{metric}: {read:?}"
@@ -1515,7 +1509,7 @@ mod tests {
                 "zpool couldn't be run".into(),
             )],
         };
-        let entries = collector.entries(&found.to_value(), time());
+        let entries = found_entries(&found, time());
         every_metric_has_an_entry(&collector, &entries);
         assert_eq!(entries.len(), RAID_METRICS.len());
         for (name, value) in said(&entries) {
@@ -1532,7 +1526,7 @@ mod tests {
                 "/proc/mdstat couldn't be read".into(),
             )],
         };
-        let entries = collector.entries(&found.to_value(), time());
+        let entries = found_entries(&found, time());
         every_metric_has_an_entry(&collector, &entries);
         for (name, value) in said(&entries) {
             let expected = match name.starts_with("raid.") {
@@ -1544,8 +1538,7 @@ mod tests {
         }
 
         // A look that didn't finish could have read anything.
-        let unfinished = Found::unfinished(Missed::Panicked).to_value();
-        let entries = collector.entries(&unfinished, time());
+        let entries = found_entries(&Found::unfinished(Missed::Panicked), time());
         every_metric_has_an_entry(&collector, &entries);
         assert_eq!(entries.len(), RAID_METRICS.len());
         for (name, value) in said(&entries) {
@@ -1589,14 +1582,14 @@ mod tests {
                 "/proc/mdstat couldn't be read".into(),
             )],
         };
-        let entries = collector.entries(&found.to_value(), time());
+        let entries = found_entries(&found, time());
         every_metric_has_an_entry(&collector, &entries);
         no_error_covers_what_was_read(&entries);
         let read = said(&entries);
         let why = json!({ "error": "/proc/mdstat couldn't be read" });
         assert!(read.contains(&("raid.degraded[tank]".to_string(), json!(false))));
         assert!(read.contains(&("zfs.size[tank]".to_string(), json!(1000.0))));
-        for metric in ARRAY_METRICS {
+        for metric in array_metrics() {
             assert!(
                 read.contains(&(format!("{metric}[/proc/mdstat]"), why.clone())),
                 "{metric}: {read:?}"
@@ -1632,7 +1625,7 @@ mod tests {
                 "zpool status couldn't be run".into(),
             )],
         };
-        let entries = collector.entries(&found.to_value(), time());
+        let entries = found_entries(&found, time());
         every_metric_has_an_entry(&collector, &entries);
         no_error_covers_what_was_read(&entries);
         let read = said(&entries);
@@ -1663,11 +1656,10 @@ mod tests {
         );
     }
 
-    /// The server keeps a row's newest text until it's replaced, so every row says
-    /// each of its texts, and the one that's only a problem's is empty on an
-    /// array's, which doesn't make the array a problem.
+    /// An array whose texts are all empty has nothing to say of them, which
+    /// doesn't make it a problem.
     #[test]
-    fn an_arrays_row_always_has_its_texts() {
+    fn an_array_with_empty_texts_has_no_errors() {
         let collector = looking_at_nothing();
         let found = Found {
             arrays: vec![Array {
@@ -1677,11 +1669,7 @@ mod tests {
             }],
             problems: Vec::new(),
         };
-        let rows = found.to_value();
-        for text in ["level", "state", "not_working", "note", "unread"] {
-            assert_eq!(rows[0][text], "", "{text}");
-        }
-        let entries = collector.entries(&rows, time());
+        let entries = found_entries(&found, time());
         every_metric_has_an_entry(&collector, &entries);
         assert!(
             said(&entries)
@@ -1700,7 +1688,7 @@ mod tests {
             arrays: pools,
             problems: Vec::new(),
         };
-        let entries = collector.entries(&found.to_value(), time());
+        let entries = found_entries(&found, time());
         every_metric_has_an_entry(&collector, &entries);
         let said = said(&entries);
         for (name, value) in [
@@ -1722,11 +1710,9 @@ mod tests {
     }
 
     #[test]
-    fn a_collector_that_has_looked_at_nothing_collects_nothing_for_each_metric() {
-        let mut collector = looking_at_nothing();
-        let output = collector.collect().unwrap();
-        assert_eq!(output, json!([]));
-        every_metric_has_an_entry(&collector, &collector.entries(&output, time()));
+    fn a_look_that_found_nothing_has_nothing_for_each_metric() {
+        let collector = looking_at_nothing();
+        every_metric_has_an_entry(&collector, &found_entries(&Found::default(), time()));
     }
 
     /// What a capture-raid-outputs run kept, under `fixtures/raid/`.
@@ -2497,7 +2483,7 @@ Device Node:          disk4
     }
 
     #[test]
-    fn rows_have_every_text_and_problems_have_a_name_no_array_can() {
+    fn arrays_say_what_they_are_and_problems_are_named_by_what_was_asked() {
         let found = Found {
             arrays: md("ubuntu-24.04", "raid1-recovering"),
             problems: vec![(
@@ -2506,33 +2492,28 @@ Device Node:          disk4
                 "zpool couldn't be run".into(),
             )],
         };
-        let rows = found.to_value();
-        let rows = rows.as_array().unwrap();
-        let md0 = rows.iter().find(|row| row["name"] == "/dev/md0").unwrap();
-        assert_eq!(md0["kind"], "md");
-        assert_eq!(md0["note"], "");
-        assert_eq!(md0["not_working"], "1 rebuilding");
-        assert_eq!(md0["rebuilding"], 1);
-        assert_eq!(md0["degraded"], 1);
-        assert!(md0.get("size_bytes").is_none());
-        assert_eq!(
-            rows.last().unwrap(),
-            &json!({ "name": "/usr/sbin/zpool", "problem": "zpool couldn't be run", "unread": "pools", "arrays": 0 })
-        );
-        let pools = Found {
-            arrays: zfs("ubuntu-24.04", "data-errors"),
-            problems: Vec::new(),
-        };
-        let rows = pools.to_value();
-        let single = rows
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["name"] == "single")
-            .unwrap();
-        assert!(single["data_errors"].as_f64().unwrap() > 0.0);
-        assert!(single["size_bytes"].as_f64().is_some());
-        assert_eq!(Found::default().to_value(), json!([]));
+        let said = said(&found_entries(&found, time()));
+        for (name, value) in [
+            ("raid.kind[/dev/md0]", json!("md")),
+            ("raid.note[/dev/md0]", Value::Null),
+            ("raid.not_working[/dev/md0]", json!("1 rebuilding")),
+            ("raid.rebuilding[/dev/md0]", json!(true)),
+            ("raid.degraded[/dev/md0]", json!(true)),
+            (
+                "raid.kind[/usr/sbin/zpool]",
+                json!({ "error": "zpool couldn't be run" }),
+            ),
+        ] {
+            assert!(
+                said.contains(&(name.to_string(), value)),
+                "{name}: {said:?}"
+            );
+        }
+        assert!(!said.iter().any(|(name, _)| name == "zfs.size[/dev/md0]"));
+        let pools = zfs("ubuntu-24.04", "data-errors");
+        let single = pool(named(&pools, "single"));
+        assert!(single.data_errors > 0);
+        assert!(single.size_bytes.is_some());
     }
 
     /// `zpool status` can hang or fail on the very pools that have failed, while
@@ -2546,12 +2527,21 @@ Device Node:          disk4
             assert_eq!(vault.state, "DEGRADED", "{system}");
             assert!(vault.degraded && !vault.failed);
             assert!(pool(vault).size_bytes.is_some());
-            let row = vault.to_value();
-            assert_eq!(row["degraded"], 1);
-            assert!(row["used_percent"].is_number(), "{row}");
+            assert!(pool(vault).used_percent.is_some(), "{vault:?}");
             // Not that it has no devices or errors, as nothing said.
-            for unknown in ["devices", "working_devices", "read_errors", "data_errors"] {
-                assert!(row.get(unknown).is_none(), "{system} {unknown}: {row}");
+            let said = said(&found_entries(
+                &Found {
+                    arrays: vec![vault.clone()],
+                    problems: Vec::new(),
+                },
+                time(),
+            ));
+            for unknown in ["raid.devices", "raid.working_devices", "zfs.read_errors"] {
+                let unknown = format!("{unknown}[vault]");
+                assert!(
+                    said.contains(&(unknown.clone(), Value::Null)),
+                    "{system} {unknown}"
+                );
             }
         }
         let suspended = "tank\tSUSPENDED\t1006632960\t-\t-\n";
@@ -2564,19 +2554,15 @@ Device Node:          disk4
     /// failing, so it's a problem instead.
     #[test]
     fn a_look_that_doesnt_finish_is_a_problem_and_no_arrays() {
-        let rows = Found::unfinished(Missed::OutOfTime).to_value();
-        let rows = rows.as_array().unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["name"], "raid");
-        assert!(
-            rows[0]["problem"]
-                .as_str()
-                .unwrap()
-                .contains("didn't finish within 180 seconds")
-        );
+        let found = Found::unfinished(Missed::OutOfTime);
+        assert_eq!(found.arrays, []);
+        assert_eq!(found.problems.len(), 1);
+        let (asked, _, problem) = &found.problems[0];
+        assert_eq!(*asked, "raid");
+        assert!(problem.contains("didn't finish within 180 seconds"));
         // One that panicked says so instead, rather than blaming the time.
-        let rows = Found::unfinished(Missed::Panicked).to_value();
-        let problem = rows[0]["problem"].as_str().unwrap();
+        let found = Found::unfinished(Missed::Panicked);
+        let problem = &found.problems[0].2;
         assert!(problem.contains("failed unexpectedly"), "{problem}");
         assert!(!problem.contains("seconds"), "{problem}");
     }
