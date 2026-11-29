@@ -30,7 +30,9 @@ use tracing::{error, warn};
 use crate::calculations::CalculationQuery;
 use crate::catalog::SharedCatalog;
 use crate::config::{MetricsConfig, RetentionConfig};
-use crate::metrics::{LastSample, Metric, NewestReading, SeriesQuery, SeriesResult, Trend};
+use crate::metrics::{
+    LastSample, Metric, NewestReading, SeriesQuery, SeriesResult, StoredKind, Trend,
+};
 use crate::remote_checks::LOCAL_HOST_ID;
 use crate::times::{self, Timestamp};
 use rollups::Retention;
@@ -137,7 +139,10 @@ pub trait MetricsReader: Send + Sync {
     ) -> Result<Option<Value>>;
 
     /// The newest value of each series of a metric, across every agent, between
-    /// two times. Values that aren't usable numbers are skipped.
+    /// two times. Values that aren't usable numbers are skipped. What was said as
+    /// entries is the newest there is however long ago it was read, so `since`
+    /// leaves none of it out, and a series its metric's newest run didn't have is
+    /// gone.
     fn newest(
         &self,
         metric: &Metric,
@@ -160,6 +165,50 @@ pub trait MetricsReader: Send + Sync {
     /// Combines a metric across hosts. Lines are sorted by name, and each point's
     /// `avg`, `min` and `max` are all the calculated value.
     fn calculate(&self, query: &CalculationQuery) -> Result<SeriesResult>;
+
+    /// What each series of these metrics was last read as on one host, from what
+    /// was said as entries: by the metrics' names, and whatever kind of value each
+    /// holds. However old a reading is, it's current, and a series its metric's
+    /// newest run left out isn't. In order of metric and then series. A store that
+    /// keeps no entries has none.
+    fn current(&self, _host_id: &str, _metrics: &[&Metric]) -> Result<Vec<Current>> {
+        Ok(Vec::new())
+    }
+
+    /// The metrics a host has sent entries for, in order of name, so that one
+    /// nothing describes can still be read. A store that keeps no entries has none.
+    fn stored_metrics(&self, _host_id: &str) -> Result<Vec<StoredMetric>> {
+        Ok(Vec::new())
+    }
+}
+
+/// What a series was last read as.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Current {
+    pub metric: String,
+    /// What tells the series from its metric's others, in order.
+    pub series: Vec<String>,
+    /// When it was read.
+    pub time: Timestamp,
+    pub value: CurrentValue,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CurrentValue {
+    /// As it was sent, so a running total is the total.
+    Number(f64),
+    Flag(bool),
+    Text(String),
+    /// Its run had nothing to say, which says the run happened.
+    Nothing,
+}
+
+/// A metric a host has sent entries for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredMetric {
+    pub name: String,
+    /// What its values are, once it's had one.
+    pub kind: Option<StoredKind>,
 }
 
 /// How a metrics database is doing. Sizes are as the database words them.

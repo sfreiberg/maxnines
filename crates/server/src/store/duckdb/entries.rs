@@ -504,6 +504,7 @@ mod tests {
     include!("../entry_contract_tests.rs");
     include!("../entry_read_contract_tests.rs");
     include!("../entry_rollup_contract_tests.rs");
+    include!("../entry_current_contract_tests.rs");
 
     fn in_memory() -> TestStore {
         with_retention(Retention::KEEP_EVERYTHING)

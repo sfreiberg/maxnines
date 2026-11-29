@@ -22,7 +22,10 @@ use super::shared::{
     MAX_NAME_BYTES, MAX_SERIES_PER_HOST, StoredSeries, labels_key, rebuilt_output, shortened,
     top_of,
 };
-use super::{CollectorStats, MetricsReader, NewSample, Said, Store, StoreStats, can_store};
+use super::{
+    CollectorStats, Current, MetricsReader, NewSample, Said, Store, StoreStats, StoredMetric,
+    can_store,
+};
 use crate::calculations::{Calculation, CalculationQuery, SMALLEST_STEP, numbered};
 use crate::catalog::SharedCatalog;
 use crate::metrics::{
@@ -1627,6 +1630,22 @@ impl MetricsReader for DuckDbReader {
         let total = usize::try_from(shown_of_total)?;
         result.hidden = total.saturating_sub(result.series.len());
         Ok(result)
+    }
+
+    fn current(&self, host_id: &str, metrics: &[&Metric]) -> Result<Vec<Current>> {
+        let connection = self.connection()?;
+        match host_number(&connection, host_id)? {
+            Some(host) => entry_reads::current(&connection, host, metrics),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn stored_metrics(&self, host_id: &str) -> Result<Vec<StoredMetric>> {
+        let connection = self.connection()?;
+        match host_number(&connection, host_id)? {
+            Some(host) => entry_reads::stored_metrics(&connection, host),
+            None => Ok(Vec::new()),
+        }
     }
 
     fn series_count(&self) -> Result<u64> {

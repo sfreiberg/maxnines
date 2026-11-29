@@ -4,6 +4,7 @@
 use maxnines_protocol::entries::{Entry, EntryValue, Reading};
 
 use super::shared::{MAX_NAME_BYTES, shortened};
+use crate::metrics::StoredKind;
 use crate::times::Timestamp;
 
 /// What a metric's values are, which is whatever its first one was. JSON can't
@@ -34,6 +35,15 @@ impl Kind {
             "flag" => Some(Self::Flag),
             "text" => Some(Self::Text),
             _ => None,
+        }
+    }
+
+    /// What a metric of this kind holds, as its description would say.
+    pub fn stored(self) -> StoredKind {
+        match self {
+            Self::Int | Self::Float => StoredKind::Number,
+            Self::Flag => StoredKind::Flag,
+            Self::Text => StoredKind::Text,
         }
     }
 

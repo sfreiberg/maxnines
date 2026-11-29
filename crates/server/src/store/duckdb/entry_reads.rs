@@ -7,7 +7,9 @@ use anyhow::Result;
 use chrono::TimeDelta;
 use duckdb::{Connection, params};
 
+use super::super::entries::Kind;
 use super::super::rollups::{RATE_LEAD, Tier};
+use super::super::{Current, CurrentValue, StoredMetric};
 use super::{LARGEST_VALUE, bucket_of, interval_literal, timestamp, timestamp_literal};
 use crate::calculations::{Calculation, CalculationQuery};
 use crate::metrics::{Metric, NewestReading, StoredKind};
@@ -380,4 +382,110 @@ impl Read {
             format!("{chosen}.host_number")
         }
     }
+}
+
+/// Text written into SQL, for a metric's name, which an agent may have chosen.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// What each series of these metrics was last read as on one host, by the metrics'
+/// names, from the table of latest readings. A series is left out when its metric's
+/// newest run didn't have it, a run being the host's every series of the metric or,
+/// for a metric read an item at a time, the ones under one first value.
+pub(super) fn current(
+    connection: &Connection,
+    host: i32,
+    metrics: &[&Metric],
+) -> Result<Vec<Current>> {
+    if metrics.is_empty() {
+        return Ok(Vec::new());
+    }
+    let listed = |metrics: Vec<&&Metric>| {
+        let names: Vec<String> = metrics.iter().map(|metric| quoted(&metric.name)).collect();
+        names.join(", ")
+    };
+    let read_by_item = |metric: &&&Metric| {
+        let stored = metric.stored.as_ref();
+        stored.is_some_and(|stored| stored.per_item)
+    };
+    let by_item = listed(metrics.iter().filter(read_by_item).collect());
+    let item = if by_item.is_empty() {
+        String::new()
+    } else {
+        format!(", CASE WHEN m.name IN ({by_item}) THEN first.value END")
+    };
+    let sql = format!(
+        "WITH current AS (
+             SELECT m.name, se.id, l.time, l.number, l.flag, l.text
+             FROM entry_series se
+             JOIN entry_metrics m ON m.id = se.metric_id
+             JOIN entry_latest l ON l.series_id = se.id
+             LEFT JOIN entry_series_values first
+                 ON first.series_id = se.id AND first.position = 0
+             WHERE se.host_number = {host} AND m.name IN ({names})
+             QUALIFY l.time = max(l.time) OVER (PARTITION BY se.metric_id {item})
+         )
+         SELECT c.name, c.id, c.time, c.number, c.flag, c.text, v.value
+         FROM current c LEFT JOIN entry_series_values v ON v.series_id = c.id
+         ORDER BY c.id, v.position",
+        names = listed(metrics.iter().collect()),
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map([], |row| {
+        let number: Option<f64> = row.get(3)?;
+        let flag: Option<bool> = row.get(4)?;
+        let text: Option<String> = row.get(5)?;
+        let value = match (number, flag, text) {
+            (Some(number), ..) => CurrentValue::Number(number),
+            (None, Some(flag), _) => CurrentValue::Flag(flag),
+            (None, None, Some(text)) => CurrentValue::Text(text),
+            (None, None, None) => CurrentValue::Nothing,
+        };
+        let reading = Current {
+            metric: row.get(0)?,
+            series: Vec::new(),
+            time: row.get(2)?,
+            value,
+        };
+        Ok((
+            row.get::<_, i64>(1)?,
+            reading,
+            row.get::<_, Option<String>>(6)?,
+        ))
+    })?;
+    // A row for each of a series' values, in order, gathered into one.
+    let mut current: Vec<(i64, Current)> = Vec::new();
+    for row in rows {
+        let (id, reading, part) = row?;
+        if current.last().is_none_or(|(last, _)| *last != id) {
+            current.push((id, reading));
+        }
+        if let (Some(part), Some((_, reading))) = (part, current.last_mut()) {
+            reading.series.push(part);
+        }
+    }
+    let mut current: Vec<Current> = current.into_iter().map(|(_, reading)| reading).collect();
+    current.sort_by(|a, b| (&a.metric, &a.series).cmp(&(&b.metric, &b.series)));
+    Ok(current)
+}
+
+/// The metrics a host has sent entries for, in order of name, each with what its
+/// values are once it's had one.
+pub(super) fn stored_metrics(connection: &Connection, host: i32) -> Result<Vec<StoredMetric>> {
+    let mut statement = connection.prepare(
+        "SELECT m.name, m.kind FROM entry_metrics m
+         WHERE m.id IN (SELECT metric_id FROM entry_series WHERE host_number = ?)
+         ORDER BY m.name",
+    )?;
+    let rows = statement.query_map(params![host], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    let mut metrics = Vec::new();
+    for row in rows {
+        let (name, kind) = row?;
+        let kind = kind.as_deref().and_then(Kind::parse).map(Kind::stored);
+        metrics.push(StoredMetric { name, kind });
+    }
+    Ok(metrics)
 }
