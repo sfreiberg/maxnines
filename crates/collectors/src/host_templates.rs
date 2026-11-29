@@ -661,7 +661,7 @@ impl HostTemplates {
                 if counters.at > now {
                     continue;
                 }
-                counters.at = now + counters.work.interval.unwrap_or(every);
+                counters.at = next_after(counters.at, counters.work.interval.unwrap_or(every), now);
                 let readings = counters.reader.read();
                 counters.rows = match &readings {
                     Some(readings) => rows(&counters.work, readings, &mut counters.totals),
@@ -693,6 +693,17 @@ impl HostTemplates {
             }
         }
     }
+}
+
+/// When something due at `at`, and every `every` from then, is next due once it
+/// ran at `now`: the first time after `now` on that schedule. It keeps to the
+/// schedule however late it was asked, so asking every few seconds reads it each
+/// `every`, not each `every` and then however long until it was next asked.
+fn next_after(at: Instant, every: Duration, now: Instant) -> Instant {
+    let every_nanos = every.as_nanos().max(1);
+    let missed = now.saturating_duration_since(at).as_nanos() / every_nanos;
+    let ahead = (missed + 1) * every_nanos;
+    at + Duration::from_nanos(u64::try_from(ahead).unwrap_or(u64::MAX))
 }
 
 impl CountersAt {

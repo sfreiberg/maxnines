@@ -8,6 +8,22 @@ use crate::entries::testing::{said, time};
 #[cfg(windows)]
 use maxnines_protocol::entries::Reading;
 
+/// Asked every five seconds, a block read every fifteen is read each fifteen,
+/// however late in those five seconds each ask comes.
+#[test]
+fn a_counters_block_keeps_to_its_own_schedule() {
+    let at = Instant::now();
+    let every = Duration::from_secs(15);
+    let secs = |secs: f64| at + Duration::from_secs_f64(secs);
+
+    assert_eq!(next_after(at, every, at), secs(15.0));
+    // Asked a little late, it's still due when it would have been.
+    assert_eq!(next_after(at, every, secs(0.004)), secs(15.0));
+    assert_eq!(next_after(secs(15.0), every, secs(15.001)), secs(30.0));
+    // Asked so late it missed a turn, it keeps to the same schedule.
+    assert_eq!(next_after(at, every, secs(31.0)), secs(45.0));
+}
+
 fn metric(key: &str, counter: &str) -> CounterWork {
     CounterWork {
         key: key.to_string(),
