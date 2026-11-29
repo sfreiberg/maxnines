@@ -180,6 +180,41 @@ pub trait MetricsReader: Send + Sync {
     fn stored_metrics(&self, _host_id: &str) -> Result<Vec<StoredMetric>> {
         Ok(Vec::new())
     }
+
+    /// Each reading of these metrics between two times, as it was stored: a running
+    /// total is the total, and a yes or no is 1 or 0. It's what a metric that's
+    /// worked out from others when it's read is worked out from, so the metrics are
+    /// asked for by name alone, whatever describes them or doesn't. Text has no
+    /// numbers, so it has no readings here. In order of host, series, time and then
+    /// metric. A store that keeps no entries has none.
+    fn points(&self, _query: &PointsQuery) -> Result<Vec<StoredPoint>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Which stored readings to hand over as they are.
+#[derive(Debug, Clone, Copy)]
+pub struct PointsQuery<'a> {
+    /// The metrics' whole names.
+    pub metrics: &'a [&'a str],
+    /// The hosts to read them for, or nothing for every host.
+    pub hosts: Option<&'a [&'a str]>,
+    /// Readings from this moment on,
+    pub from: Timestamp,
+    /// and before this one.
+    pub to: Timestamp,
+}
+
+/// One reading of one series, as it was stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredPoint {
+    pub host_id: String,
+    pub metric: String,
+    /// The series' name, as [`crate::metrics::series_name`] writes it.
+    pub series: String,
+    /// When it was read.
+    pub time: Timestamp,
+    pub value: f64,
 }
 
 /// What a series was last read as.

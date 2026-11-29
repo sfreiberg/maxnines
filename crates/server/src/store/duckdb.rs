@@ -24,8 +24,8 @@ use super::shared::{
     top_of,
 };
 use super::{
-    CollectorStats, Current, MetricsReader, NewSample, Said, Store, StoreStats, StoredMetric,
-    can_store,
+    CollectorStats, Current, MetricsReader, NewSample, PointsQuery, Said, Store, StoreStats,
+    StoredMetric, StoredPoint, can_store,
 };
 use crate::calculations::{Calculation, CalculationQuery, SMALLEST_STEP, numbered};
 use crate::catalog::SharedCatalog;
@@ -1660,6 +1660,10 @@ impl MetricsReader for DuckDbReader {
             Some(host) => entry_reads::stored_metrics(&connection, host),
             None => Ok(Vec::new()),
         }
+    }
+
+    fn points(&self, query: &PointsQuery) -> Result<Vec<StoredPoint>> {
+        entry_reads::points(&self.connection()?, query)
     }
 
     fn series_count(&self) -> Result<u64> {

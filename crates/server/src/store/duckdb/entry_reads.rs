@@ -9,7 +9,7 @@ use duckdb::{Connection, params};
 
 use super::super::entries::{Kind, is_clock};
 use super::super::rollups::{RATE_LEAD, Tier};
-use super::super::{CollectorStats, Current, CurrentValue, StoredMetric};
+use super::super::{CollectorStats, Current, CurrentValue, PointsQuery, StoredMetric, StoredPoint};
 use super::{LARGEST_VALUE, bucket_of, interval_literal, timestamp, timestamp_literal};
 use crate::calculations::{Calculation, CalculationQuery};
 use crate::metrics::{LastSample, Metric, NewestReading, StoredKind};
@@ -93,33 +93,9 @@ impl Read {
         Some((table, self.done?))
     }
 
-    /// The metric's series as `id`, `host_number`, `series` and `item`: each one's
-    /// name, which is its values as [`crate::metrics::series_name`] writes them,
-    /// and the first of its values, if it has any. `hosts` is SQL that narrows them
-    /// down by `host_number`, so that only those hosts' series are named, and `only`
-    /// narrows them down by name. Both are always worked out here.
+    /// The metric's series, as [`chosen`] gives them.
     fn chosen(&self, hosts: &str, only: &str) -> String {
-        let of_hosts = format!(
-            "SELECT id, host_number FROM entry_series WHERE metric_id = {id} {hosts}",
-            id = self.id,
-        );
-        format!(
-            r"SELECT se.id, se.host_number, coalesce(named.series, '') AS series,
-                     named.item
-              FROM ({of_hosts}) se
-              LEFT JOIN (
-                  SELECT v.series_id,
-                         string_agg(
-                             replace(replace(v.value, '\', '\\'), ',', '\,'), ', '
-                             ORDER BY v.position
-                         ) AS series,
-                         min(v.value) FILTER (WHERE v.position = 0) AS item
-                  FROM entry_series_values v
-                  WHERE v.series_id IN (SELECT id FROM ({of_hosts}))
-                  GROUP BY v.series_id
-              ) named ON named.series_id = se.id
-              WHERE true {only}"
-        )
+        chosen(&format!("metric_id = {}", self.id), hosts, only)
     }
 
     /// Each reading of the chosen series in a span of time, as `series_id`, `time`
@@ -384,6 +360,109 @@ impl Read {
             format!("{chosen}.host_number")
         }
     }
+}
+
+/// Metrics' series as `id`, `metric_id`, `host_number`, `series` and `item`: each
+/// one's name, which is its values as [`crate::metrics::series_name`] writes them,
+/// and the first of its values, if it has any. `metrics` is SQL that says which
+/// metrics by `metric_id`, `hosts` is SQL that narrows their series down by
+/// `host_number`, so that only those hosts' series are named, and `only` narrows
+/// them down by name. All three are always worked out here.
+fn chosen(metrics: &str, hosts: &str, only: &str) -> String {
+    let of_hosts =
+        format!("SELECT id, metric_id, host_number FROM entry_series WHERE {metrics} {hosts}");
+    format!(
+        r"SELECT se.id, se.metric_id, se.host_number, coalesce(named.series, '') AS series,
+                 named.item
+          FROM ({of_hosts}) se
+          LEFT JOIN (
+              SELECT v.series_id,
+                     string_agg(
+                         replace(replace(v.value, '\', '\\'), ',', '\,'), ', '
+                         ORDER BY v.position
+                     ) AS series,
+                     min(v.value) FILTER (WHERE v.position = 0) AS item
+              FROM entry_series_values v
+              WHERE v.series_id IN (SELECT id FROM ({of_hosts}))
+              GROUP BY v.series_id
+          ) named ON named.series_id = se.id
+          WHERE true {only}"
+    )
+}
+
+/// The numbers the entry tables know metrics by, for those of `names` they hold,
+/// written as a list for SQL, or nothing if they hold none of them.
+fn numbers_of(connection: &Connection, names: &[&str]) -> Result<Option<String>> {
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
+    let mut statement = connection.prepare(&format!(
+        "SELECT id FROM entry_metrics WHERE name IN ({})",
+        names.join(", ")
+    ))?;
+    let ids = statement.query_map([], |row| row.get::<_, i32>(0))?;
+    let ids: Vec<String> = ids
+        .map(|id| id.map(|id| id.to_string()))
+        .collect::<Result<_, _>>()?;
+    Ok((!ids.is_empty()).then(|| ids.join(", ")))
+}
+
+/// SQL that narrows series down by `host_number` to those of the hosts asked for,
+/// which is every host when none are named.
+fn of_hosts(hosts: Option<&[&str]>) -> String {
+    let Some(hosts) = hosts else {
+        return String::new();
+    };
+    let hosts: Vec<String> = hosts.iter().map(|host| quoted(host)).collect();
+    // A list of no hosts isn't SQL, so it's written as one that matches none.
+    let listed = match hosts.is_empty() {
+        true => "NULL".to_string(),
+        false => hosts.join(", "),
+    };
+    format!("AND host_number IN (SELECT number FROM hosts WHERE host_id IN ({listed}))")
+}
+
+/// Each reading of metrics between two times, as it was stored, with a yes or no
+/// as 1 or 0, in order of host, series, time and then metric.
+pub(super) fn points(connection: &Connection, query: &PointsQuery) -> Result<Vec<StoredPoint>> {
+    let Some(metrics) = numbers_of(connection, query.metrics)? else {
+        return Ok(Vec::new());
+    };
+    let readings = |table: &str, value: &str| {
+        format!(
+            "SELECT s.series_id, s.time, {value} AS v FROM {table} s
+             WHERE s.metric_id IN ({metrics}) AND s.series_id IN (SELECT id FROM chosen)
+               AND s.time >= {FROM} AND s.time < {TO}"
+        )
+    };
+    let sql = format!(
+        "WITH chosen AS ({chosen})
+         SELECT h.host_id, m.name, c.series, r.time, r.v
+         FROM ({numbers} UNION ALL {flags}) r
+         JOIN chosen c ON c.id = r.series_id
+         JOIN entry_metrics m ON m.id = c.metric_id
+         JOIN hosts h ON h.number = c.host_number
+         ORDER BY h.host_id, c.series, r.time, m.name",
+        chosen = chosen(
+            &format!("metric_id IN ({metrics})"),
+            &of_hosts(query.hosts),
+            "",
+        ),
+        numbers = readings("entry_all_numbers", "s.value"),
+        flags = readings("entry_all_flags", "CASE WHEN s.value THEN 1.0 ELSE 0.0 END"),
+    );
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map([timestamp(query.from), timestamp(query.to)], |row| {
+        Ok(StoredPoint {
+            host_id: row.get(0)?,
+            metric: row.get(1)?,
+            series: row.get(2)?,
+            time: row.get(3)?,
+            value: row.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Text written into SQL, for a metric's name, which an agent may have chosen.
