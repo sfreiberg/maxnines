@@ -460,7 +460,9 @@ impl<T: Clone + Send + 'static> Background<T> {
 /// What only a collector that still collects asks of its items.
 impl Background<Value> {
     /// Each item's newest result, in the order they were added, with null for one
-    /// that has none yet.
+    /// that has none yet. Only the containers collector, which only Linux runs,
+    /// still asks.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn latest(&self) -> Vec<Value> {
         self.lock()
             .iter()

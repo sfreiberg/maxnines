@@ -18,10 +18,10 @@ use std::time::{Duration, SystemTime};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use maxnines_collectors::descriptions::UPDATES;
-use maxnines_collectors::entries::{Entries, at, filled};
+use maxnines_collectors::entries::{Entries, values};
 use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 
 use crate::background::Background;
 use crate::collector::Collector;
@@ -38,17 +38,18 @@ const ROUND_LIMIT: Duration = Duration::from_secs(10 * 60);
 const RUN_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 pub struct UpdatesCollector {
-    background: Background,
+    /// What the newest look that finished found, kept through looks that didn't.
+    background: Background<Option<Found>>,
 }
 
 impl UpdatesCollector {
     pub fn new() -> Result<Self> {
         let mut background = Background::new();
-        let mut last = Value::Null;
+        let mut last = None;
         background.repeat_from(FIRST_WITHIN, EVERY, Some(ROUND_LIMIT), read, move |found| {
             // Out of time, or panicked: what was known still stands.
             if let Ok(found) = found {
-                last = Found::to_value(&found);
+                last = Some(found);
             }
             last.clone()
         })?;
@@ -59,15 +60,6 @@ impl UpdatesCollector {
 impl Collector for UpdatesCollector {
     fn name(&self) -> &'static str {
         "updates"
-    }
-
-    fn collect(&mut self) -> Result<Value> {
-        Ok(self
-            .background
-            .latest()
-            .into_iter()
-            .next()
-            .unwrap_or(Value::Null))
     }
 
     fn descriptions(&self) -> &'static [Description] {
@@ -82,56 +74,71 @@ impl Collector for UpdatesCollector {
         // A look that didn't finish leaves what was known in place for the host's
         // page, which isn't a reading: the numbers say why there are none.
         Ok(self.background.read_or(
-            |result, time| self.entries(result, time),
+            |found, time| {
+                let Some(found) = found else {
+                    return Vec::new();
+                };
+                look_entries(found, Some(found.manager), time)
+            },
             |known, missed, time| {
                 let why = format!("Updates couldn't be counted: {}", missed.why(ROUND_LIMIT));
-                look_entries(
-                    &json!({ "manager": known.map(|known| &known["manager"]), "problem": why }),
-                    time,
-                )
+                let asked = known.and_then(Option::as_ref).map(|known| known.manager);
+                let unfinished = Found::problem(asked.unwrap_or_default(), why);
+                look_entries(&unfinished, asked, time)
             },
         ))
     }
-
-    /// One look: its row.
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        if !output.is_object() {
-            return Vec::new();
-        }
-        look_entries(output, time)
-    }
 }
 
-/// What a look's row says of each metric.
-fn look_entries(output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
+/// What a look says of each metric, for a system whose package manager was
+/// `asked`, or none when nothing has said which that is.
+fn look_entries(found: &Found, asked: Option<&str>, time: DateTime<Utc>) -> Vec<Entry> {
     let mut entries = Entries::at(time, &UPDATES);
     // Why nothing could be asked is the error of the numbers this system's
-    // package manager would have said and didn't. What was asked is still
-    // known, and each system says its own numbers, so the others have nothing.
-    let problem = filled(at(output, "problem")).as_str();
-    let says = numbers_of(at(output, "manager").as_str());
-    for (metric, field, uncounted) in UPDATES_FIELDS {
+    // package manager would have said and didn't. What was asked is still known,
+    // and each system says its own numbers, so the others have nothing.
+    let problem = found
+        .problem
+        .as_deref()
+        .filter(|problem| !problem.trim().is_empty());
+    let says = numbers_of(asked);
+    let note = found.notes.join(" ");
+    // The numbers, then what was asked and what went wrong with part of asking. A
+    // number that's asked for apart from the rest also has why it alone couldn't
+    // be counted.
+    let said = [
+        ("updates.pending", values::count(found.pending), None),
+        (
+            "updates.security",
+            values::count(found.security),
+            found.security_error.as_deref(),
+        ),
+        (
+            "updates.vulnerable",
+            values::count(found.vulnerable),
+            found.vulnerable_error.as_deref(),
+        ),
+        (
+            "updates.reboot_required",
+            values::flag(found.reboot_required),
+            None,
+        ),
+        (
+            "updates.lists_age",
+            values::count(found.lists_age_secs),
+            None,
+        ),
+        ("updates.manager", values::text(Some(found.manager)), None),
+        ("updates.note", values::text(Some(&note)), None),
+    ];
+    for (metric, value, alone) in said {
         // Or why this number alone couldn't be counted.
-        let alone = uncounted.and_then(|uncounted| filled(at(output, uncounted)).as_str());
+        let alone = alone.filter(|why| !why.trim().is_empty());
         let why = problem.filter(|_| says.contains(&metric)).or(alone);
-        entries.read_or(metric, &[], at(output, field), why);
+        entries.value_or(metric, &[], value, why);
     }
     entries.done()
 }
-
-/// The metrics, and what each is read from: the numbers, then what was asked and
-/// what went wrong with part of asking. A number that's asked for apart from the
-/// rest also has where a row says why it alone couldn't be counted.
-const UPDATES_FIELDS: [(&str, &str, Option<&str>); 7] = [
-    ("updates.pending", "pending", None),
-    ("updates.security", "security", Some("security_error")),
-    ("updates.vulnerable", "vulnerable", Some("vulnerable_error")),
-    ("updates.reboot_required", "reboot_required", None),
-    ("updates.lists_age", "lists_age_secs", None),
-    ("updates.manager", "manager", None),
-    ("updates.note", "note", None),
-];
-
 /// Every number there is to ask a package manager for.
 const UPDATES_NUMBERS: [&str; 5] = [
     "updates.pending",
@@ -175,7 +182,7 @@ fn numbers_of(manager: Option<&str>) -> &'static [&'static str] {
 
 /// What one look found. A number left out wasn't known: the system doesn't say it,
 /// or asking failed.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct Found {
     /// What was asked, such as `apt` or `dnf`.
     manager: &'static str,
@@ -218,40 +225,6 @@ impl Found {
         let error = format!("{what} couldn't be counted. {why}");
         self.notes.push(error.clone());
         self.vulnerable_error = Some(error);
-    }
-
-    /// Its row. The texts are always there, even when empty, as the server keeps a
-    /// row's newest text until it's replaced. So is a number, `asked`, as the server
-    /// keeps only the numbers of a collector's newest reading that has any.
-    fn to_value(&self) -> Value {
-        let mut row = Map::new();
-        row.insert("manager".into(), json!(self.manager));
-        row.insert("asked".into(), json!(u8::from(self.problem.is_none())));
-        let numbers = [
-            ("pending", self.pending),
-            ("security", self.security),
-            ("vulnerable", self.vulnerable),
-            ("reboot_required", self.reboot_required.map(u64::from)),
-            ("lists_age_secs", self.lists_age_secs),
-        ];
-        for (name, number) in numbers {
-            if let Some(number) = number {
-                row.insert(name.into(), json!(number));
-            }
-        }
-        row.insert(
-            "problem".into(),
-            json!(self.problem.clone().unwrap_or_default()),
-        );
-        row.insert("note".into(), json!(self.notes.join(" ")));
-        let uncounted = [
-            ("security_error", &self.security_error),
-            ("vulnerable_error", &self.vulnerable_error),
-        ];
-        for (name, error) in uncounted {
-            row.insert(name.into(), json!(error.clone().unwrap_or_default()));
-        }
-        Value::Object(row)
     }
 }
 
@@ -974,6 +947,7 @@ fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use maxnines_collectors::entries::testing::{every_metric_has_an_entry, said, time};
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::background::testing::read_once;
@@ -989,15 +963,24 @@ mod tests {
         }
     }
 
+    /// What a look that found this says.
+    fn entries_of(found: &Found) -> Vec<Entry> {
+        look_entries(found, Some(found.manager), time())
+    }
+
     #[test]
     fn updates_entries_are_what_this_systems_package_manager_says() {
         let collector = asking_nothing();
-        let output = json!({
-            "manager": "apt", "asked": 1, "pending": 3, "security": 1,
-            "reboot_required": 0, "lists_age_secs": 7200, "problem": "",
-            "note": "apt-check isn't installed, so security updates aren't counted",
-        });
-        let entries = collector.entries(&output, time());
+        let found = Found {
+            manager: "apt",
+            pending: Some(3),
+            security: Some(1),
+            reboot_required: Some(false),
+            lists_age_secs: Some(7200),
+            notes: vec!["apt-check isn't installed, so security updates aren't counted".into()],
+            ..Found::default()
+        };
+        let entries = entries_of(&found);
         assert_eq!(
             said(&entries),
             [
@@ -1015,9 +998,6 @@ mod tests {
             ]
         );
         every_metric_has_an_entry(&collector, &entries);
-
-        // Before the first look, nothing is said at all.
-        assert_eq!(collector.entries(&Value::Null, time()), []);
     }
 
     #[test]
@@ -1028,7 +1008,7 @@ mod tests {
             reboot_required: Some(false),
             ..Found::problem("pacman", "checkupdates isn't installed")
         };
-        let entries = collector.entries(&found.to_value(), time());
+        let entries = entries_of(&found);
         let error = json!({ "error": "checkupdates isn't installed" });
         assert_eq!(
             said(&entries),
@@ -1052,8 +1032,7 @@ mod tests {
     fn a_problem_is_the_error_of_the_numbers_its_package_manager_says() {
         let collector = asking_nothing();
         let errors = |manager: &'static str| -> Vec<String> {
-            let output = Found::problem(manager, "it couldn't be run").to_value();
-            let entries = collector.entries(&output, time());
+            let entries = entries_of(&Found::problem(manager, "it couldn't be run"));
             every_metric_has_an_entry(&collector, &entries);
             said(&entries)
                 .into_iter()
@@ -1079,7 +1058,7 @@ mod tests {
         // A distribution whose package manager isn't known is only known to have
         // updates to count, which its row says every time.
         assert_eq!(errors(""), [pending]);
-        assert_eq!(Found::problem("", "no").to_value()["manager"], "");
+        assert_eq!(Found::problem("", "no").manager, "");
     }
 
     /// The look before said this system's package manager isn't known, which is
@@ -1088,7 +1067,7 @@ mod tests {
     fn a_look_that_did_not_finish_where_the_manager_is_not_known_is_one_error() {
         let known = Found::problem("", "Updates aren't read on this system");
         let mut collector = UpdatesCollector {
-            background: Background::missing(known.to_value(), Missed::OutOfTime),
+            background: Background::missing(Some(known), Missed::OutOfTime),
         };
         let read = read_once(&mut collector);
         every_metric_has_an_entry(&collector, &read);
@@ -1105,9 +1084,8 @@ mod tests {
     #[test]
     fn a_first_look_that_did_not_finish_is_an_error_on_every_number() {
         let mut collector = UpdatesCollector {
-            background: Background::missing(Value::Null, Missed::OutOfTime),
+            background: Background::missing(None, Missed::OutOfTime),
         };
-        assert_eq!(collector.collect().unwrap(), Value::Null);
         let read = read_once(&mut collector);
         every_metric_has_an_entry(&collector, &read);
         let why = format!(
@@ -1125,8 +1103,12 @@ mod tests {
 
     /// So none is described and never read, or read under a name nothing describes.
     #[test]
-    fn every_field_is_a_metric_it_describes() {
-        assert_eq!(UPDATES_FIELDS.map(|(metric, ..)| metric), UPDATES_METRICS);
+    fn every_metric_a_look_says_is_one_it_describes() {
+        let said: Vec<String> = entries_of(&Found::default())
+            .into_iter()
+            .map(|entry| entry.metric)
+            .collect();
+        assert_eq!(said, UPDATES_METRICS);
     }
 
     #[test]
@@ -1143,9 +1125,9 @@ mod tests {
 
     #[test]
     fn a_look_at_the_updates_is_handed_over_once() {
-        let look = Found::problem("apt", "apt-get couldn't be run").to_value();
+        let look = Found::problem("apt", "apt-get couldn't be run");
         let mut collector = UpdatesCollector {
-            background: Background::holding([look]),
+            background: Background::holding([Some(look)]),
         };
         assert_eq!(read_once(&mut collector).len(), UPDATES_METRICS.len());
     }
@@ -1160,7 +1142,7 @@ mod tests {
             ..Found::default()
         };
         let mut collector = UpdatesCollector {
-            background: Background::missing(known.to_value(), Missed::Panicked),
+            background: Background::missing(Some(known), Missed::Panicked),
         };
         let read = read_once(&mut collector);
         let why = format!("Updates couldn't be counted: {FAILED_UNEXPECTEDLY}");
@@ -1184,17 +1166,15 @@ mod tests {
 
     #[test]
     fn a_number_that_alone_could_not_be_counted_has_why_as_its_error() {
-        let collector = asking_nothing();
         let mut found = Found {
             manager: "dnf",
             pending: Some(2),
             ..Found::default()
         };
         found.uncounted_security("Security updates", "dnf took longer than 300 seconds");
-        let row = found.to_value();
         let why = "Security updates couldn't be counted. dnf took longer than 300 seconds";
-        assert_eq!(row["note"], why);
-        let entries = said(&collector.entries(&row, time()));
+        let entries = said(&entries_of(&found));
+        assert!(entries.contains(&("updates.note".to_string(), json!(why))));
         assert!(entries.contains(&("updates.pending".to_string(), json!(2))));
         assert!(entries.contains(&("updates.security".to_string(), json!({ "error": why }))));
 
@@ -1204,7 +1184,7 @@ mod tests {
             ..Found::default()
         };
         found.uncounted_vulnerable("Vulnerable packages", "pkg audit failed");
-        let entries = said(&collector.entries(&found.to_value(), time()));
+        let entries = said(&entries_of(&found));
         assert!(entries.contains(&(
             "updates.vulnerable".to_string(),
             json!({ "error": "Vulnerable packages couldn't be counted. pkg audit failed" })
@@ -1223,7 +1203,7 @@ mod tests {
             notes: vec!["pkg audit couldn't be run.".into()],
             ..Found::default()
         };
-        let entries = collector.entries(&found.to_value(), time());
+        let entries = entries_of(&found);
         assert_eq!(
             said(&entries),
             [
@@ -1245,7 +1225,6 @@ mod tests {
     #[test]
     fn a_collector_that_has_not_looked_yet_has_no_entries() {
         let mut collector = UpdatesCollector::new().unwrap();
-        assert_eq!(collector.collect().unwrap(), Value::Null);
         assert_eq!(collector.read(time()).unwrap(), []);
     }
 
@@ -1489,21 +1468,7 @@ Software Update found the following new or updated software:
     }
 
     #[test]
-    fn a_row_always_has_its_texts() {
-        let found = Found {
-            manager: "apt",
-            pending: Some(3),
-            security: Some(1),
-            reboot_required: Some(false),
-            ..Found::default()
-        };
-        assert_eq!(
-            found.to_value(),
-            json!({
-                "manager": "apt", "asked": 1, "pending": 3, "security": 1, "reboot_required": 0,
-                "problem": "", "note": "", "security_error": "", "vulnerable_error": "",
-            })
-        );
+    fn a_number_that_alone_was_not_counted_is_the_only_one_with_why() {
         // Why a number alone couldn't be counted replaces the nothing that was
         // there, and is nothing again once it's counted.
         let mut uncounted = Found {
@@ -1512,14 +1477,12 @@ Software Update found the following new or updated software:
             ..Found::default()
         };
         uncounted.uncounted_security("Security updates", "apt-check isn't installed.");
-        let row = uncounted.to_value();
         assert_eq!(
-            row["security_error"],
-            "Security updates couldn't be counted. apt-check isn't installed."
+            uncounted.security_error.as_deref(),
+            Some("Security updates couldn't be counted. apt-check isn't installed.")
         );
-        assert_eq!(row["vulnerable_error"], "");
-        let collector = asking_nothing();
-        let said = said(&collector.entries(&row, time()));
+        assert_eq!(uncounted.vulnerable_error, None);
+        let said = said(&entries_of(&uncounted));
         assert_eq!(
             said[1],
             (
@@ -1529,9 +1492,11 @@ Software Update found the following new or updated software:
         );
         // An empty text isn't a reason, so a number with none has nothing.
         assert_eq!(said[2], ("updates.vulnerable".to_string(), Value::Null));
-        let problem = Found::problem("pacman", "checkupdates isn't installed").to_value();
-        assert_eq!(problem["problem"], "checkupdates isn't installed");
-        assert_eq!(problem["asked"], 0);
+        let problem = Found::problem("pacman", "checkupdates isn't installed");
+        assert_eq!(
+            problem.problem.as_deref(),
+            Some("checkupdates isn't installed")
+        );
     }
 
     #[cfg(target_os = "linux")]
