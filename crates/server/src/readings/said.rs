@@ -147,6 +147,13 @@ impl Said {
         Some(error.message.clone())
     }
 
+    /// What's going wrong reading exactly this series of one metric.
+    pub fn error_of(&self, metric: &str, series: &[&str]) -> Option<String> {
+        let of = |error: &&MetricError| error.metric == metric && error.series == series;
+        let error = self.errors.iter().find(of)?;
+        Some(error.message.clone())
+    }
+
     /// Everything that's going wrong, each said once, in order of the metric and
     /// series it was first said of.
     pub fn errors(&self) -> Vec<String> {

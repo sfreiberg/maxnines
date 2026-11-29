@@ -241,3 +241,110 @@ async fn a_hosts_arrays_and_pools_are_read_by_their_metrics_names() {
         json!({ "arrays": [], "problems": [] })
     );
 }
+
+/// Each metric of something a host has one of, read at one time.
+fn of_host(time: Timestamp, read: Vec<(&str, Reading)>) -> Vec<Entry> {
+    let entries = read.into_iter();
+    entries
+        .map(|(metric, reading)| entry(metric, &[], time, reading))
+        .collect()
+}
+
+#[tokio::test]
+async fn whether_a_host_is_up_to_date_is_read_by_its_metrics_names() {
+    let (server, _reader) = start_storing().await;
+    let host = identity();
+    let mut client = server.connect_approved(&host, "web-1").await;
+
+    // A host that hasn't read its updates has nothing to say of them.
+    say(
+        &mut client,
+        vec![entry("cpu.usage", &[], lately(5), number("12.5"))],
+    )
+    .await;
+    assert_eq!(server.host_api(&host, "updates").await, Value::Null);
+
+    // What's read once an hour is how things are until it's read again.
+    say(
+        &mut client,
+        of_host(
+            lately(50 * 60),
+            vec![
+                ("updates.manager", text("apt")),
+                ("updates.pending", number("12")),
+                ("updates.security", number("3")),
+                // apt doesn't say.
+                ("updates.vulnerable", Reading::Nothing),
+                ("updates.reboot_required", flag(true)),
+                ("updates.lists_age", number("7200")),
+                ("updates.note", Reading::Nothing),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        server.host_api(&host, "updates").await,
+        json!({
+            "manager": "apt", "pending": 12, "security": 3, "vulnerable": null,
+            "reboot_required": true, "lists_age_secs": 7200, "problem": null, "note": null,
+        })
+    );
+
+    // A number that couldn't be counted alone has none, and the rest stand.
+    let partly = "apt list failed: exit status 100";
+    say(
+        &mut client,
+        of_host(
+            lately(40),
+            vec![
+                ("updates.manager", text("apt")),
+                ("updates.pending", number("9")),
+                ("updates.security", error(partly)),
+                ("updates.vulnerable", Reading::Nothing),
+                ("updates.reboot_required", flag(false)),
+                ("updates.lists_age", number("60")),
+                ("updates.note", text(partly)),
+            ],
+        ),
+    )
+    .await;
+    server.wait_for_error_count(&host, 1).await;
+    assert_eq!(
+        server.host_api(&host, "updates").await,
+        json!({
+            "manager": "apt", "pending": 9, "security": null, "vulnerable": null,
+            "reboot_required": false, "lists_age_secs": 60, "problem": null, "note": partly,
+        })
+    );
+
+    // When nothing could be asked, the numbers are empty and why is the problem.
+    let locked = "apt is locked by another process";
+    say(
+        &mut client,
+        of_host(
+            lately(20),
+            vec![
+                ("updates.manager", text("apt")),
+                ("updates.pending", error(locked)),
+                ("updates.security", error(locked)),
+                ("updates.vulnerable", Reading::Nothing),
+                ("updates.reboot_required", error(locked)),
+                ("updates.lists_age", error(locked)),
+                ("updates.note", Reading::Nothing),
+            ],
+        ),
+    )
+    .await;
+    server.wait_for_error_count(&host, 4).await;
+    assert_eq!(
+        server.host_api(&host, "updates").await,
+        json!({
+            "manager": "apt", "pending": null, "security": null, "vulnerable": null,
+            "reboot_required": null, "lists_age_secs": null, "problem": locked, "note": null,
+        })
+    );
+    let page = Browser::default()
+        .get(&server, &format!("/hosts/{}", host.id()))
+        .await;
+    assert!(page.body.contains(locked));
+}
