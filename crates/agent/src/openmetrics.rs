@@ -176,9 +176,9 @@ impl OpenMetricsCollector {
             )?;
         }
         // Pages a rule asked for that the agent's config doesn't have, which say so
-        // with every sample.
+        // every interval.
         for row in missing {
-            background.constant(row);
+            background.constant(row, interval)?;
         }
         Ok(Self { background })
     }
@@ -207,10 +207,10 @@ impl Collector for OpenMetricsCollector {
         true
     }
 
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
         Ok(self
             .background
-            .read(time, |result, time| self.entries(result, time)))
+            .read(|result, time| self.entries(result, time)))
     }
 
     /// One read of a page, or each row of a list, as reading pages says it, which
@@ -237,7 +237,7 @@ mod tests {
 
     use super::*;
     use crate::background::testing::{
-        each_is_for_a_series, error_of, read_after_breaking, read_every_time, read_once,
+        each_is_for_a_series, error_of, read_after_breaking, read_once,
     };
 
     /// A page that answers every request with the body the test has moved it on to.
@@ -510,13 +510,14 @@ mod tests {
     }
 
     #[test]
-    fn a_page_the_config_doesnt_have_says_so_every_time() {
+    fn a_page_the_config_doesnt_have_says_so_once_an_interval() {
         let local = ["nowhere".to_string()];
         let interval = Duration::from_secs(3600);
         let mut collector =
             OpenMetricsCollector::new(Vec::new(), &local, &[], &PageDefinitions::new(), interval)
                 .unwrap();
-        let read = read_every_time(&mut collector);
+        let read = read_once(&mut collector);
+        assert!(!read.is_empty());
         assert_eq!(read.len(), OPENMETRICS.len());
         each_is_for_a_series(&read);
         every_metric_has_an_entry(&collector, &read);

@@ -133,12 +133,11 @@ impl Collector for ContainerCollector {
         true
     }
 
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
         // A round that ran out of time or panicked is published as why, which is
         // also what's said of one that panicked as it was settled, when nothing
         // was published.
         Ok(self.background.read_or(
-            time,
             |result, time| self.entries(result, time),
             |_, missed, time| container_entries(&unreadable(&missed.why(ROUND_LIMIT)), time),
         ))

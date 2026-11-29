@@ -436,10 +436,10 @@ impl Collector for StatusPageCollector {
         true
     }
 
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
         Ok(self
             .background
-            .read(time, |result, time| self.entries(result, time)))
+            .read(|result, time| self.entries(result, time)))
     }
 
     fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {

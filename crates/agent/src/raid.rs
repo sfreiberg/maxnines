@@ -75,11 +75,10 @@ impl Collector for RaidCollector {
         true
     }
 
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
         // A look that didn't finish is published as that problem, which is also
         // what's said of one that panicked as it was published, when nothing was.
         Ok(self.background.read_or(
-            time,
             |result, time| self.entries(result, time),
             |_, missed, time| self.entries(&Found::unfinished(missed).to_value(), time),
         ))

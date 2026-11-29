@@ -111,7 +111,10 @@ impl CustomCollector {
         let mut background = Background::new();
         for name in names {
             let Some(metric) = definitions.get(&name).cloned() else {
-                background.constant(Value::Array(report(&name, Err(NOT_DEFINED.to_string()))));
+                background.constant(
+                    Value::Array(report(&name, Err(NOT_DEFINED.to_string()))),
+                    interval,
+                )?;
                 continue;
             };
             let limit = metric.limit();
@@ -155,10 +158,10 @@ impl Collector for CustomCollector {
         true
     }
 
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
         Ok(self
             .background
-            .read(time, |result, time| self.entries(result, time)))
+            .read(|result, time| self.entries(result, time)))
     }
 
     /// One command's run, or each item of a list, under the command's own names
@@ -448,7 +451,7 @@ mod tests {
 
     use super::*;
     use crate::background::testing::{
-        each_is_for_a_series, error_of, read_after_breaking, read_every_time, read_once,
+        each_is_for_a_series, error_of, read_after_breaking, read_once,
     };
 
     /// Running nothing, so no program is started.
@@ -551,11 +554,12 @@ mod tests {
     }
 
     #[test]
-    fn a_command_the_config_does_not_define_says_so_every_time() {
+    fn a_command_the_config_does_not_define_says_so_once_an_interval() {
         let names = vec!["gone".to_string()];
         let interval = Duration::from_secs(3600);
         let mut collector = CustomCollector::new(names, &Definitions::new(), interval).unwrap();
-        let read = read_every_time(&mut collector);
+        let read = read_once(&mut collector);
+        assert!(!read.is_empty());
         assert_eq!(read.len(), 2);
         each_is_for_a_series(&read);
         assert_eq!(

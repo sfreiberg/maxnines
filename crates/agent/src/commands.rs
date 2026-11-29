@@ -113,7 +113,10 @@ impl CommandCollector {
         let mut background = Background::new();
         for name in names {
             let Some(command) = commands.get(&name).cloned() else {
-                background.constant(Value::Array(Outcome::problem(NOT_DEFINED).report(&name)));
+                background.constant(
+                    Value::Array(Outcome::problem(NOT_DEFINED).report(&name)),
+                    interval,
+                )?;
                 continue;
             };
             let late = Value::Array(Outcome::problem(&Failure::TimedOut.to_string()).report(&name));
@@ -155,10 +158,10 @@ impl Collector for CommandCollector {
         true
     }
 
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
         Ok(self
             .background
-            .read(time, |result, time| self.entries(result, time)))
+            .read(|result, time| self.entries(result, time)))
     }
 
     /// One plugin's run, or each item of a list, under the plugin's own names
@@ -390,7 +393,7 @@ mod tests {
 
     use super::*;
     use crate::background::testing::{
-        each_is_for_a_series, error_of, read_after_breaking, read_every_time, read_once,
+        each_is_for_a_series, error_of, read_after_breaking, read_once,
     };
 
     /// Running nothing, so no program is started.
@@ -536,11 +539,12 @@ mod tests {
     }
 
     #[test]
-    fn a_plugin_the_config_does_not_define_says_so_every_time() {
+    fn a_plugin_the_config_does_not_define_says_so_once_an_interval() {
         let names = vec!["gone".to_string()];
         let interval = Duration::from_secs(3600);
         let mut collector = CommandCollector::new(names, &CheckCommands::new(), interval).unwrap();
-        let read = read_every_time(&mut collector);
+        let read = read_once(&mut collector);
+        assert!(!read.is_empty());
         let said: Vec<(&str, &[String])> = read
             .iter()
             .map(|entry| (entry.metric.as_str(), entry.series.as_slice()))

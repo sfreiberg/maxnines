@@ -78,11 +78,10 @@ impl Collector for UpdatesCollector {
         true
     }
 
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
         // A look that didn't finish leaves what was known in place for the host's
         // page, which isn't a reading: the numbers say why there are none.
         Ok(self.background.read_or(
-            time,
             |result, time| self.entries(result, time),
             |known, missed, time| {
                 let why = format!("Updates couldn't be counted: {}", missed.why(ROUND_LIMIT));
