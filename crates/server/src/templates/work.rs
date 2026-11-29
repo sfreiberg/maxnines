@@ -18,12 +18,12 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
 use maxnines_protocol::templates::work::{
-    CounterWork, CountersWork, DiscoverWork, Discovered, Instances, JoinWork, MAX_WORK, QueryWork,
-    RegistryWork, TemplateErrors, TemplateWork,
+    CounterWork, CountersWork, DiscoverWork, Discovered, Instances, JoinWork, MAX_COLUMNS,
+    MAX_WORK, QueryWork, RegistryWork, TemplateErrors, TemplateWork,
 };
 use maxnines_protocol::templates::{
     Asked, Counters, DEFAULT_DISCOVERY_INTERVAL, Metric, Query, Target, Template, Version, fill,
-    parse_duration, redis_command, redis_command_sent,
+    is_helper, is_key, parse_duration, redis_command, redis_command_sent,
 };
 use tracing::warn;
 
@@ -370,6 +370,29 @@ fn omitted(query: &Query, version: Option<&Version>) -> Vec<String> {
         .collect()
 }
 
+/// The columns a query reads as metrics, of the `columns` its statement gives:
+/// those that aren't labels, and the metrics it says more about that aren't worked
+/// out from others, less what it leaves out, `omit`. One only for working others
+/// out is among them, as it's read too. An agent takes only so many, each a name a
+/// column can have, so the rest aren't named rather than the work being refused.
+fn metrics_read(query: &Query, columns: Vec<String>, omit: &[String]) -> Vec<String> {
+    let mut read: Vec<String> = Vec::new();
+    let said = query
+        .metrics
+        .iter()
+        .filter(|metric| metric.value.is_none() && metric.counter.is_none())
+        .map(|metric| metric.key.clone());
+    for name in columns.into_iter().chain(said) {
+        let named = is_key(&name) || is_helper(&name);
+        if named && !query.labels.contains(&name) && !omit.contains(&name) && !read.contains(&name)
+        {
+            read.push(name);
+        }
+    }
+    read.truncate(MAX_COLUMNS);
+    read
+}
+
 /// Whether the template is for a version older than the one found, so only its
 /// discovery runs.
 fn below_min_version(template: &Template, version: Option<&Version>) -> bool {
@@ -398,20 +421,26 @@ fn query_work(template: &Template, found: Option<&Map<String, Value>>) -> Vec<Qu
             !(needs || !query.fills.is_empty()) || found.is_some()
         })
         .filter(|query| picked(query.when.as_deref(), query.since.as_deref(), found))
-        .map(|query| QueryWork {
-            key: query.key.clone(),
-            sql: sent(template, fill(query, version.as_ref())),
-            rows: query.rows.clone(),
-            interval: seconds(query.interval.as_ref()),
-            labels: query.labels.clone(),
-            columns: query.columns.clone(),
-            totals: query
-                .metrics
-                .iter()
-                .filter(|metric| metric.total)
-                .map(|metric| metric.key.clone())
-                .collect(),
-            omit: omitted(query, version.as_ref()),
+        .map(|query| {
+            let sql = fill(query, version.as_ref());
+            let omit = omitted(query, version.as_ref());
+            let columns = super::statement_columns(template, query, &sql);
+            QueryWork {
+                key: query.key.clone(),
+                sql: sent(template, sql),
+                rows: query.rows.clone(),
+                interval: seconds(query.interval.as_ref()),
+                labels: query.labels.clone(),
+                columns: query.columns.clone(),
+                totals: query
+                    .metrics
+                    .iter()
+                    .filter(|metric| metric.total)
+                    .map(|metric| metric.key.clone())
+                    .collect(),
+                metrics: metrics_read(query, columns, &omit),
+                omit,
+            }
         })
         .collect()
 }
@@ -585,6 +614,10 @@ mod tests {
         assert_eq!(work[0].queries[0].interval, Some(Duration::from_secs(60)));
         assert_eq!(work[0].queries[0].totals, ["one"]);
         assert!(work[0].queries[0].omit.is_empty());
+        // What each reads as metrics is named, so its first run can say something
+        // of each: its statement's columns but its labels, and what it says more of.
+        assert_eq!(work[0].queries[0].metrics, ["one", "two"]);
+        assert_eq!(work[0].queries[1].metrics, ["lag"]);
         assert_eq!(work[0].queries[1].labels, ["application"]);
         assert_eq!(
             work[0].queries[2].sql,
@@ -595,7 +628,10 @@ mod tests {
         assert_eq!(keys(&work[0]), ["always", "wal"]);
         // A metric only from a later version is left out.
         assert_eq!(work[0].queries[0].omit, ["two"]);
+        assert_eq!(work[0].queries[0].metrics, ["one"]);
         assert_eq!(work[0].queries[1].sql, "SELECT 0 AS wal_written");
+        // The columns of the statement as it's filled in for this version.
+        assert_eq!(work[0].queries[1].metrics, ["wal_written"]);
 
         let work = work_of(&templates, &host, &found("13", "primary"));
         assert_eq!(keys(&work[0]), ["always", "standbys"]);
@@ -604,6 +640,35 @@ mod tests {
         let work = work_of(&templates, &host, &found("9.6", "primary"));
         assert!(keys(&work[0]).is_empty());
         assert_eq!(work[0].discover.len(), 2);
+    }
+
+    /// A statement whose columns are named reads those, one only for working
+    /// others out among them, and a metric worked out from others isn't read.
+    #[test]
+    fn a_querys_work_names_the_metrics_it_reads_and_not_those_worked_out() {
+        let template = maxnines_protocol::templates::parse(
+            r#"template "my" {
+                 name     = "My"
+                 database = "mysql"
+                 query "replication" {
+                   sql     = "SHOW REPLICA STATUS"
+                   columns = {
+                     channel = "Channel_Name"
+                     behind  = "Seconds_Behind_Source"
+                     _relay  = "Relay_Log_Space"
+                   }
+                   labels  = ["channel"]
+                   metrics = {
+                     behind = { unit = "s" }
+                     relay  = { value = "_relay / 1024" }
+                   }
+                 }
+               }"#,
+        )
+        .unwrap();
+        let work = database_work(&template, "shop", None);
+        assert_eq!(work.queries[0].metrics, ["behind", "_relay"]);
+        maxnines_protocol::templates::work::check_work(&[work]).unwrap();
     }
 
     #[test]

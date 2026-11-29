@@ -927,6 +927,7 @@ mod tests {
                 labels: vec!["name".to_string()],
                 columns: Default::default(),
                 totals: vec!["commits".to_string()],
+                metrics: Vec::new(),
                 omit: Vec::new(),
             }],
             counters: Vec::new(),
@@ -1121,19 +1122,21 @@ mod tests {
         let mut reader = Reader::new();
         let mut pg = work("nowhere");
         pg.queries[0].labels = vec!["name".to_string()];
+        // Its work names what it reads, so it's every one of them, though no run
+        // has ever given a row.
+        pg.queries[0].metrics = vec!["commits".to_string(), "backends".to_string()];
         reader.update(&[pg], Duration::from_secs(1), &Handle::current(), |_| {
             Err(anyhow!("no database by that name"))
         });
         let mut metrics: Vec<&str> = entries::ACCOUNT_METRICS.to_vec();
-        metrics.extend(["pg.commits", "pg.up"]);
+        metrics.extend(["pg.backends", "pg.commits", "pg.up"]);
         metrics.sort_unstable();
         assert_eq!(reader.metrics(), metrics);
+        let why = json!({ "error": "no database by that name" });
         let wanted = [
             ("pg.up[nowhere]".to_string(), json!(false)),
-            (
-                "pg.commits[nowhere]".to_string(),
-                json!({ "error": "no database by that name" }),
-            ),
+            ("pg.commits[nowhere]".to_string(), why.clone()),
+            ("pg.backends[nowhere]".to_string(), why),
         ];
         assert_eq!(said(&reader.read(time())), wanted);
         assert!(reader.results().take().contains_key(ERRORS));
@@ -1164,6 +1167,7 @@ mod tests {
             labels: Vec::new(),
             columns: [("sessions".to_string(), "sessions".to_string())].into(),
             totals: Vec::new(),
+            metrics: Vec::new(),
             omit: Vec::new(),
         });
         let reader = reading(&[both], Duration::from_secs(3600), &database);
@@ -1233,6 +1237,7 @@ mod tests {
             labels: labels.iter().map(|label| (*label).to_string()).collect(),
             columns: Default::default(),
             totals: totals.iter().map(|total| (*total).to_string()).collect(),
+            metrics: Vec::new(),
             omit: Vec::new(),
         };
         pg.queries.push(query(
@@ -1470,6 +1475,7 @@ mod tests {
             labels: Vec::new(),
             columns: Default::default(),
             totals: Vec::new(),
+            metrics: Vec::new(),
             omit: Vec::new(),
         });
         reader.update(&[more], every, &Handle::current(), |_| Ok(database.clone()));

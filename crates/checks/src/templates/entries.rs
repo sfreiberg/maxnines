@@ -9,8 +9,9 @@
 //! was read: a yes or no stays one, and a running total is the total, not its
 //! change.
 //!
-//! A SELECT's columns aren't in its work, so they're known once it has given a
-//! row. Until then only its running totals are, which its work names.
+//! A query's work names the columns the server could tell it reads, so even its
+//! first run says something of each. A SELECT's rows may have others the server
+//! couldn't tell of, which are known once it has given a row.
 
 use std::collections::BTreeMap;
 
@@ -87,7 +88,7 @@ pub fn seen(query: &QueryWork, rows: &[Row]) -> Option<Vec<String>> {
 
 /// The columns a run of a query says something of: the ones it names, for a
 /// statement whose columns are named, and otherwise what its rows last had, `seen`,
-/// and its running totals.
+/// its running totals, and the metrics its work says it reads.
 pub fn columns(query: &QueryWork, seen: &[String]) -> Vec<String> {
     let mut columns: Vec<String> = Vec::new();
     let mut add = |name: &String| {
@@ -96,7 +97,11 @@ pub fn columns(query: &QueryWork, seen: &[String]) -> Vec<String> {
         }
     };
     match query.columns.is_empty() {
-        true => seen.iter().chain(&query.totals).for_each(&mut add),
+        true => seen
+            .iter()
+            .chain(&query.totals)
+            .chain(&query.metrics)
+            .for_each(&mut add),
         false => query.columns.keys().for_each(&mut add),
     }
     columns
@@ -268,6 +273,7 @@ mod tests {
             labels: names(labels),
             columns: Default::default(),
             totals: names(totals),
+            metrics: Vec::new(),
             omit: vec!["later".to_string()],
         }
     }
@@ -429,6 +435,41 @@ mod tests {
         assert_eq!(super::seen(&query, &[]), None);
     }
 
+    /// Its work names what it reads, so nothing has to have been seen: a SELECT
+    /// that fails on its very first run is its error on every one of its metrics,
+    /// under the database alone, and one that gives no rows says nothing of each.
+    #[test]
+    fn a_selects_first_run_says_something_of_every_metric_its_work_names() {
+        let mut query = query(&["slot"], &["sent"]);
+        // As the server names them: no label, and nothing the query leaves out.
+        query.metrics = names(&["active", "lag", "sent", "_helper"]);
+        let named = columns(&query, &[]);
+        assert_eq!(named, ["sent", "active", "lag", "_helper"]);
+        let why = json!({ "error": "permission denied" });
+        assert_eq!(
+            said(&failed("pg", "main", &named, "permission denied", time())),
+            all(&[
+                ("pg.sent[main]", why.clone()),
+                ("pg.active[main]", why.clone()),
+                ("pg.lag[main]", why.clone()),
+                ("pg._helper[main]", why),
+            ])
+        );
+        assert_eq!(
+            read("pg", "main", &query, &[], &named, time()),
+            [
+                nothing("pg.sent", &["main"], time()),
+                nothing("pg.active", &["main"], time()),
+                nothing("pg.lag", &["main"], time()),
+                nothing("pg._helper", &["main"], time()),
+            ]
+        );
+        // A label or what it leaves out is never a metric, whoever names it, and
+        // what its rows had that its work didn't name still is.
+        query.metrics = names(&["slot", "later", "lag"]);
+        assert_eq!(columns(&query, &names(&["size"])), ["size", "sent", "lag"]);
+    }
+
     /// A column whose name can't be a metric's has no entry, whatever it's read
     /// from, rather than one the server would refuse.
     #[test]
@@ -509,6 +550,7 @@ mod tests {
         lag.key = "lag".to_string();
         let mut sessions = query(&[], &[]);
         sessions.key = "sessions".to_string();
+        sessions.metrics = names(&["waiting"]);
         TemplateWork {
             template: "pg".to_string(),
             database: Some("main".to_string()),
@@ -531,22 +573,38 @@ mod tests {
             said,
             [
                 ("lag", all(&[("pg.sent[main]", error.clone())])),
-                ("sessions", all(&[("pg.connections[main]", error)])),
+                (
+                    "sessions",
+                    all(&[
+                        ("pg.connections[main]", error.clone()),
+                        ("pg.waiting[main]", error),
+                    ])
+                ),
             ]
         );
     }
 
     #[test]
     fn a_templates_metrics_are_whether_it_is_up_and_its_queries_columns() {
-        assert_eq!(metrics(&work(), &BTreeMap::new()), ["pg.sent", "pg.up"]);
+        assert_eq!(
+            metrics(&work(), &BTreeMap::new()),
+            ["pg.sent", "pg.up", "pg.waiting"]
+        );
         let seen = BTreeMap::from([
             ("lag".to_string(), names(&["lag", "sent"])),
             ("sessions".to_string(), names(&["connections", "_hidden"])),
         ]);
-        let wanted: Vec<&str> = ["pg._hidden", "pg.connections", "pg.lag", "pg.sent", "pg.up"]
-            .into_iter()
-            .filter(|name| is_metric_name(name))
-            .collect();
+        let wanted: Vec<&str> = [
+            "pg._hidden",
+            "pg.connections",
+            "pg.lag",
+            "pg.sent",
+            "pg.up",
+            "pg.waiting",
+        ]
+        .into_iter()
+        .filter(|name| is_metric_name(name))
+        .collect();
         assert_eq!(metrics(&work(), &seen), wanted);
     }
 

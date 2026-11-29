@@ -218,6 +218,11 @@ pub struct QueryWork {
     /// The columns that are running totals, sent as the change since the last read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub totals: Vec<String>,
+    /// The columns it reads as metrics, as far as the server can tell from the
+    /// statement, so a run says something of each before any has given a row: one
+    /// that fails on its first try is still an error on what it would have read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<String>,
     /// The columns left out, as they're metrics only from a later version than the
     /// one found.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -363,12 +368,13 @@ pub fn check_work(work: &[TemplateWork]) -> Result<()> {
                 query.labels.len() <= MAX_COLUMNS
                     && query.totals.len() <= MAX_COLUMNS
                     && query.omit.len() <= MAX_COLUMNS
-                    && query.columns.len() <= MAX_COLUMNS,
-                "query {:?} has too many labels, totals or columns",
+                    && query.columns.len() <= MAX_COLUMNS
+                    && query.metrics.len() <= MAX_COLUMNS,
+                "query {:?} has too many labels, totals, columns or metrics",
                 query.key
             );
             check_statement(&query.key, &query.sql)?;
-            for name in query.columns.keys() {
+            for name in query.columns.keys().chain(&query.metrics) {
                 ensure!(
                     is_key(name) || super::is_helper(name),
                     "{name:?} isn't a column's name"
@@ -490,6 +496,7 @@ mod tests {
                 labels: Vec::new(),
                 columns: Default::default(),
                 totals: Vec::new(),
+                metrics: vec!["connections".to_string()],
                 omit: Vec::new(),
             }],
             counters: Vec::new(),
@@ -534,6 +541,10 @@ mod tests {
     fn work_reads_back_as_sent() {
         let sent = serde_json::to_value([work()]).unwrap();
         assert_eq!(sent[0]["discover"][0]["interval_secs"], 10);
+        assert_eq!(
+            sent[0]["queries"][0]["metrics"],
+            serde_json::json!(["connections"])
+        );
         let read: Vec<TemplateWork> = serde_json::from_value(sent).unwrap();
         assert_eq!(read, [work()]);
         check_work(&read).unwrap();
@@ -548,6 +559,21 @@ mod tests {
         check_work(&read).unwrap();
     }
 
+    /// As an agent's saved config has it from before a query's work named its
+    /// metrics: it still loads, with none named.
+    #[test]
+    fn work_that_does_not_name_a_querys_metrics_still_loads() {
+        let mut sent = serde_json::to_value([work()]).unwrap();
+        let query = sent[0]["queries"][0].as_object_mut().unwrap();
+        assert!(query.remove("metrics").is_some());
+        let read: Vec<TemplateWork> = serde_json::from_value(sent).unwrap();
+        assert!(read[0].queries[0].metrics.is_empty());
+        check_work(&read).unwrap();
+        // And none named isn't sent.
+        let sent = serde_json::to_value(&read).unwrap();
+        assert!(sent[0]["queries"][0].get("metrics").is_none());
+    }
+
     #[test]
     fn work_no_server_sends_is_refused() {
         let refused = |change: &dyn Fn(&mut Vec<TemplateWork>)| {
@@ -560,6 +586,10 @@ mod tests {
         assert!(refused(&|all| all[0].database = Some("two words".into())).contains("database"));
         assert!(refused(&|all| all[0].database = None).contains("no database to run it on"));
         assert!(refused(&|all| all[0].queries[0].sql = " ".into()).contains("needs SQL"));
+        assert!(
+            refused(&|all| all[0].queries[0].metrics = vec!["Not A Column".into()])
+                .contains("isn't a column's name")
+        );
         assert!(refused(&|all| all[0].discover[0].interval = Duration::ZERO).contains("interval"));
         assert!(refused(&|all| all[0].discover[0].sql = None).contains("needs SQL"));
         assert!(

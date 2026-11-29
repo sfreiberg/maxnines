@@ -988,6 +988,7 @@ mod tests {
             labels: labels.iter().map(|l| (*l).to_string()).collect(),
             columns: Default::default(),
             totals: totals.iter().map(|t| (*t).to_string()).collect(),
+            metrics: Vec::new(),
             omit: vec!["later".to_string()],
         }
     }

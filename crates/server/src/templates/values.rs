@@ -327,6 +327,7 @@ mod tests {
             labels: Vec::new(),
             columns: Default::default(),
             totals: Vec::new(),
+            metrics: Vec::new(),
             omit: omit.iter().map(|key| (*key).to_string()).collect(),
         };
         vec![TemplateWork {

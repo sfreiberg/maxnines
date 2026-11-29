@@ -407,6 +407,20 @@ pub fn query_columns_of(
     query_columns(template, query).unwrap_or_default()
 }
 
+/// The columns one statement of a query gives, as it's filled in for one version,
+/// or none if they can't be read. A SHOW statement's, and a MongoDB or Redis
+/// command's, are the names the query's `columns` gives them.
+pub fn statement_columns(
+    template: &Template,
+    query: &maxnines_protocol::templates::Query,
+    sql: &str,
+) -> Vec<String> {
+    if template.asked().with_commands() || is_show(sql) {
+        return query.columns.keys().cloned().collect();
+    }
+    columns(dialect_for(template.target.as_ref()).as_ref(), sql).unwrap_or_default()
+}
+
 /// The columns of a query, with each version's fills filled in, each once. A SHOW
 /// statement's are the names its `columns` gives them, as what it gives isn't known
 /// until it runs, as are a MongoDB or Redis command's. What's wrong says which
