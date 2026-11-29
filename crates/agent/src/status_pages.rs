@@ -432,6 +432,10 @@ impl Collector for StatusPageCollector {
         self.software.descriptions()
     }
 
+    fn reads_on_its_own(&self) -> bool {
+        true
+    }
+
     fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
         Ok(self
             .background

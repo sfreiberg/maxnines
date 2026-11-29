@@ -151,6 +151,10 @@ impl Collector for CommandCollector {
         &COMMAND
     }
 
+    fn reads_on_its_own(&self) -> bool {
+        true
+    }
+
     fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
         Ok(self
             .background

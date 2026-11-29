@@ -129,6 +129,10 @@ impl Collector for ContainerCollector {
         &CONTAINER
     }
 
+    fn reads_on_its_own(&self) -> bool {
+        true
+    }
+
     fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
         // A round that ran out of time or panicked is published as why, which is
         // also what's said of one that panicked as it was settled, when nothing

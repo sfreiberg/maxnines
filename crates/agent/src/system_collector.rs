@@ -57,6 +57,10 @@ impl Collector for SystemCollector {
         &SYSTEM
     }
 
+    fn reads_on_its_own(&self) -> bool {
+        true
+    }
+
     fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
         // A look has no limit, so one that found nothing panicked.
         Ok(self.background.read_or(

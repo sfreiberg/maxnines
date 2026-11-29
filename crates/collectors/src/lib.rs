@@ -75,6 +75,14 @@ pub trait Collector {
         Ok(self.entries(&output, time))
     }
 
+    /// Whether it reads on a schedule of its own, so [`Collector::read`] only
+    /// hands over what it has finished, and costs nothing when that's nothing. The
+    /// agent asks one of these every time it sends, and the rest, which read when
+    /// they're asked, only when the interval is due.
+    fn reads_on_its_own(&self) -> bool {
+        false
+    }
+
     /// Whether what it collects is a map whose entries each go into the sample
     /// under their own names, rather than all of it under its name, as templates'
     /// rows go under each template's.

@@ -681,6 +681,28 @@ mod tests {
         );
     }
 
+    /// What runs something on the interval does so on a schedule of its own, as
+    /// do the slow looks at drives, arrays and updates. The rest read when asked.
+    #[test]
+    fn collectors_say_whether_they_read_on_their_own() {
+        let collectors = Value::Object(
+            supported()
+                .into_iter()
+                .map(|name| (name.to_string(), json!({})))
+                .collect(),
+        );
+        for (made, built) in build_all(&config(collectors), Local::none(), &[]).unwrap() {
+            let name = made.name().to_string();
+            let own = runs_on_interval(&name) || ["smart", "raid", "updates"].contains(&&*name);
+            assert_eq!(built.unwrap().reads_on_its_own(), own, "{name}");
+        }
+        let work = Vec::new();
+        let templates =
+            TemplateCollector::new(&work, Local::none().databases, Duration::from_secs(15))
+                .unwrap();
+        assert!(templates.reads_on_its_own());
+    }
+
     #[test]
     fn disabled_collectors_are_left_out() {
         let collectors = json!({ "cpu": {}, "memory": { "enabled": false } });

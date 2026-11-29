@@ -71,6 +71,10 @@ impl Collector for RaidCollector {
         &RAID
     }
 
+    fn reads_on_its_own(&self) -> bool {
+        true
+    }
+
     fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
         // A look that didn't finish is published as that problem, which is also
         // what's said of one that panicked as it was published, when nothing was.

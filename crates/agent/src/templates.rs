@@ -105,6 +105,10 @@ impl Collector for TemplateCollector {
         metrics
     }
 
+    fn reads_on_its_own(&self) -> bool {
+        true
+    }
+
     /// Each run finished since this was last asked, with the time it was read:
     /// databases' as their tasks read them, and the host's counters as they're
     /// read now, at `time`. Nothing before anything's been read.

@@ -74,6 +74,10 @@ impl Collector for UpdatesCollector {
         &UPDATES
     }
 
+    fn reads_on_its_own(&self) -> bool {
+        true
+    }
+
     fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
         // A look that didn't finish leaves what was known in place for the host's
         // page, which isn't a reading: the numbers say why there are none.
