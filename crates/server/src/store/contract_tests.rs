@@ -13,11 +13,7 @@ fn names(result: &SeriesResult) -> Vec<&str> {
 
 
 fn new_sample(host_id: &str, hostname: &str, sample: &Sample) -> NewSample {
-    NewSample {
-        host_id: host_id.to_string(),
-        hostname: hostname.to_string(),
-        sample: sample.clone(),
-    }
+    NewSample::collected(host_id.to_string(), hostname.to_string(), sample.clone())
 }
 
 fn write_one(

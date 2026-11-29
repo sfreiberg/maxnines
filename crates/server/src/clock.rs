@@ -92,20 +92,18 @@ impl Reading {
             "difference_secs": apart.num_milliseconds() as f64 / 1000.0,
             "round_trip_secs": self.round_trip.as_secs_f64(),
         });
-        NewSample {
-            host_id: host_id.to_string(),
-            hostname: hostname.to_string(),
-            sample: Sample {
-                time: now,
-                metrics: BTreeMap::from([(COLLECTOR.to_string(), clock)]),
-            },
-        }
+        let sample = Sample {
+            time: now,
+            metrics: BTreeMap::from([(COLLECTOR.to_string(), clock)]),
+        };
+        NewSample::collected(host_id.to_string(), hostname.to_string(), sample)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::Said;
     use crate::times::from_ms;
 
     fn noon() -> Timestamp {
@@ -161,8 +159,8 @@ mod tests {
             (saved.host_id.as_str(), saved.hostname.as_str()),
             ("abc", "web-1")
         );
-        assert_eq!(saved.sample.time, noon());
-        let clock = &saved.sample.metrics["clock"];
+        assert_eq!(saved.time, noon());
+        let clock = &collected(&saved)["clock"];
         assert_eq!(clock["difference_secs"], 7.5);
         assert_eq!(clock["round_trip_secs"], 0.012);
 
@@ -170,7 +168,15 @@ mod tests {
             offset: ms(-250),
             round_trip,
         };
-        let clock = &behind.sample("abc", "web-1", noon()).sample.metrics["clock"];
-        assert_eq!(clock["difference_secs"], 0.25);
+        let behind = behind.sample("abc", "web-1", noon());
+        assert_eq!(collected(&behind)["clock"]["difference_secs"], 0.25);
+    }
+
+    /// The collectors' output a sample holds.
+    fn collected(sample: &NewSample) -> &BTreeMap<String, serde_json::Value> {
+        match &sample.said {
+            Said::Collected(metrics) => metrics,
+            Said::Entries(_) => panic!("a clock's reading is a collector's output"),
+        }
     }
 }

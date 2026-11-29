@@ -225,11 +225,11 @@ pub async fn record_once(state: &AppState, recorded: &mut Recorded) {
         time: times::now(),
         metrics,
     };
-    let command = WriterCommand::Save(NewSample {
-        host_id: LOCAL_HOST_ID.to_string(),
-        hostname: LOCAL_HOSTNAME.to_string(),
+    let command = WriterCommand::Save(NewSample::collected(
+        LOCAL_HOST_ID.to_string(),
+        LOCAL_HOSTNAME.to_string(),
         sample,
-    });
+    ));
     if state.writer.send(command).await.is_err() {
         warn!("the metrics writer has stopped, so the server's own numbers were dropped");
     }

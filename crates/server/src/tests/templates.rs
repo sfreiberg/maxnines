@@ -1871,14 +1871,14 @@ async fn store_shop(server: &TestServer, host_id: &str, time: Timestamp, waiting
     ]);
     let (acks, mut stored) = tokio::sync::mpsc::channel(1);
     let command = crate::store::WriterCommand::SaveAndAck {
-        sample: crate::store::NewSample {
-            host_id: host_id.to_string(),
-            hostname: "web-1".to_string(),
-            sample: Sample {
+        sample: crate::store::NewSample::collected(
+            host_id.to_string(),
+            "web-1".to_string(),
+            Sample {
                 time,
                 metrics: BTreeMap::from([("template.shop".to_string(), rows)]),
             },
-        },
+        ),
         acks,
     };
     server.state.writer.send(command).await.unwrap();

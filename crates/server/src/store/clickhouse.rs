@@ -28,7 +28,7 @@ use super::shared::{
     MAX_NAME_BYTES, MAX_SERIES_PER_HOST, StoredSeries, labels_key, rebuilt_output, shortened,
     top_of,
 };
-use super::{CollectorStats, MetricsReader, NewSample, Store, StoreStats, can_store};
+use super::{CollectorStats, MetricsReader, NewSample, Said, Store, StoreStats, can_store};
 use crate::calculations::{Calculation, CalculationQuery, SMALLEST_STEP, numbered};
 use crate::catalog::SharedCatalog;
 use crate::metrics::{
@@ -319,14 +319,16 @@ impl Memory {
     }
 
     fn add_sample(&mut self, new: &NewSample, rows: &mut Rows) -> Result<()> {
-        let time = new.sample.time;
+        let time = new.time;
         anyhow::ensure!(can_store(time), "a sample's time is out of range");
+        // Entries aren't stored yet, and nothing sends them.
+        let Said::Collected(metrics) = &new.said else {
+            return Ok(());
+        };
         let host = new.host_id.as_str();
         // The server's reading of an agent's clock is saved whether or not anything
         // the agent sends is, so it doesn't say the host reported.
-        let from_host = new
-            .sample
-            .metrics
+        let from_host = metrics
             .keys()
             .any(|collector| collector != crate::clock::COLLECTOR);
         if from_host {
@@ -336,7 +338,7 @@ impl Memory {
             });
         }
 
-        for (collector, output) in &new.sample.metrics {
+        for (collector, output) in metrics {
             if collector.len() > MAX_NAME_BYTES {
                 continue;
             }

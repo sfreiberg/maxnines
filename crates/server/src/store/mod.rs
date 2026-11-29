@@ -9,7 +9,7 @@ mod flatten;
 pub mod rollups;
 mod shared;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use chrono::{DateTime, NaiveDate, Utc};
 use maxnines_protocol::Sample;
+use maxnines_protocol::entries::{Entry, Reading};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::mpsc::{self, error::TryRecvError};
@@ -218,10 +219,46 @@ pub fn open(config: &MetricsConfig, retention: RetentionConfig) -> Result<Box<dy
     })
 }
 
+/// Something for the writer to store about one host.
 pub struct NewSample {
     pub host_id: String,
     pub hostname: String,
-    pub sample: Sample,
+    /// When it was sent, which with its host is what tells it from every other, and
+    /// what an agent is told once it's stored. What it says is dated by this too when
+    /// it's a collector's output, where each entry has a time of its own.
+    pub time: Timestamp,
+    pub said: Said,
+}
+
+/// What a sample says, in whichever of the two ways it was said.
+pub enum Said {
+    /// Each collector's output by its name, whatever its shape.
+    Collected(BTreeMap<String, Value>),
+    /// A flat list of readings, each for one metric and one series.
+    Entries(Vec<Entry>),
+}
+
+impl NewSample {
+    /// A sample of collectors' output.
+    pub fn collected(host_id: String, hostname: String, sample: Sample) -> Self {
+        Self {
+            host_id,
+            hostname,
+            time: sample.time,
+            said: Said::Collected(sample.metrics),
+        }
+    }
+
+    /// How many readings it holds. An entry with an error or nothing to say isn't one.
+    fn values(&self) -> u64 {
+        match &self.said {
+            Said::Collected(metrics) => metrics.values().map(count_values).sum(),
+            Said::Entries(entries) => entries
+                .iter()
+                .filter(|entry| matches!(entry.reading, Reading::Value(_)))
+                .count() as u64,
+        }
+    }
 }
 
 pub enum WriterCommand {
@@ -367,7 +404,7 @@ fn run_writer(
                 }
                 WriterCommand::SaveAndAck { sample, acks: ack } => {
                     deleted.remove(&sample.host_id);
-                    let time = sample.sample.time;
+                    let time = sample.time;
                     let key = (sample.host_id.clone(), time);
                     if let Some(&index) = in_batch.get(&key) {
                         acks[index].push(ack);
@@ -389,7 +426,7 @@ fn run_writer(
         if !samples.is_empty() {
             let saved = save(store.as_mut(), &samples, counts, retries);
             for (new, acks) in samples.iter().zip(acks) {
-                let time = new.sample.time;
+                let time = new.time;
                 if saved {
                     answered.extend(acks.into_iter().map(|ack| (ack, time)));
                 } else if !acks.is_empty() {
@@ -498,10 +535,9 @@ fn write_batch(
             counts
                 .written
                 .fetch_add(from_hosts().count() as u64, Ordering::Relaxed);
-            let values = from_hosts().flat_map(|new| new.sample.metrics.values());
             counts
                 .values
-                .fetch_add(values.map(count_values).sum(), Ordering::Relaxed);
+                .fetch_add(from_hosts().map(NewSample::values).sum(), Ordering::Relaxed);
             let took = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             counts
                 .slowest_write_micros
@@ -657,7 +693,7 @@ pub mod testing {
             self.0.samples.lock().unwrap().extend(
                 samples
                     .iter()
-                    .map(|new| (new.host_id.clone(), new.hostname.clone(), new.sample.time)),
+                    .map(|new| (new.host_id.clone(), new.hostname.clone(), new.time)),
             );
             Ok(())
         }
@@ -686,7 +722,7 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use maxnines_protocol::entries::EntryValue;
 
     use super::testing::{MemoryStore, Saved};
     use super::*;
@@ -710,10 +746,8 @@ mod tests {
             sample: NewSample {
                 host_id: "host-1".to_string(),
                 hostname: hostname.to_string(),
-                sample: Sample {
-                    time: at(n),
-                    metrics: BTreeMap::new(),
-                },
+                time: at(n),
+                said: Said::Collected(BTreeMap::new()),
             },
             acks: acks.clone(),
         }
@@ -835,6 +869,28 @@ mod tests {
         assert_eq!(count_values(&output), 6);
     }
 
+    #[test]
+    fn an_entry_is_counted_as_a_reading_only_when_it_has_a_value() {
+        let entry = |reading| Entry {
+            metric: "cpu.usage".to_string(),
+            series: Vec::new(),
+            time: at(1),
+            reading,
+        };
+        let sample = NewSample {
+            host_id: "host-1".to_string(),
+            hostname: "web".to_string(),
+            time: at(1),
+            said: Said::Entries(vec![
+                entry(Reading::Value(EntryValue::Bool(true))),
+                entry(Reading::Value(EntryValue::Text("active".to_string()))),
+                entry(Reading::Error("refused".to_string())),
+                entry(Reading::Nothing),
+            ]),
+        };
+        assert_eq!(sample.values(), 2);
+    }
+
     /// Fails a set number of times, as a database does while it's out of reach.
     struct Unreachable {
         failures: usize,
@@ -869,10 +925,8 @@ mod tests {
             .map(|n| NewSample {
                 host_id: "host-1".to_string(),
                 hostname: "web".to_string(),
-                sample: Sample {
-                    time: at(n),
-                    metrics: BTreeMap::new(),
-                },
+                time: at(n),
+                said: Said::Collected(BTreeMap::new()),
             })
             .collect()
     }
@@ -1036,10 +1090,8 @@ mod tests {
         WriterCommand::Save(NewSample {
             host_id: "host-1".to_string(),
             hostname: hostname.to_string(),
-            sample: Sample {
-                time: at(n),
-                metrics: BTreeMap::new(),
-            },
+            time: at(n),
+            said: Said::Collected(BTreeMap::new()),
         })
     }
 
@@ -1179,10 +1231,8 @@ mod tests {
             WriterCommand::Save(NewSample {
                 host_id: "host-2".to_string(),
                 hostname: "b".to_string(),
-                sample: Sample {
-                    time: at(2),
-                    metrics: BTreeMap::new(),
-                },
+                time: at(2),
+                said: Said::Collected(BTreeMap::new()),
             }),
         ] {
             sender.try_send(command).unwrap();

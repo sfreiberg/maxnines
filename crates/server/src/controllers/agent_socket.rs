@@ -692,11 +692,7 @@ fn receive(
             }
             strip_queries(&mut sample);
             let command = WriterCommand::SaveAndAck {
-                sample: NewSample {
-                    host_id: agent.id.clone(),
-                    hostname: agent.hostname.clone(),
-                    sample,
-                },
+                sample: NewSample::collected(agent.id.clone(), agent.hostname.clone(), sample),
                 acks: acks.clone(),
             };
             return match state.writer.try_send(command) {

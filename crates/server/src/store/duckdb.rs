@@ -18,7 +18,7 @@ use super::shared::{
     MAX_NAME_BYTES, MAX_SERIES_PER_HOST, StoredSeries, labels_key, rebuilt_output, shortened,
     top_of,
 };
-use super::{CollectorStats, MetricsReader, NewSample, Store, StoreStats, can_store};
+use super::{CollectorStats, MetricsReader, NewSample, Said, Store, StoreStats, can_store};
 use crate::calculations::{Calculation, CalculationQuery, SMALLEST_STEP, numbered};
 use crate::catalog::SharedCatalog;
 use crate::metrics::{
@@ -248,10 +248,14 @@ impl Names {
     }
 
     fn add_sample(&mut self, new: &NewSample, rows: &mut Rows) -> Result<()> {
-        let time = new.sample.time;
+        let time = new.time;
         anyhow::ensure!(can_store(time), "a sample's time is out of range");
+        // Entries aren't stored yet, and nothing sends them.
+        let Said::Collected(metrics) = &new.said else {
+            return Ok(());
+        };
         let host = self.host(&new.host_id, rows);
-        for (name, output) in &new.sample.metrics {
+        for (name, output) in metrics {
             if name.len() > MAX_NAME_BYTES {
                 continue;
             }

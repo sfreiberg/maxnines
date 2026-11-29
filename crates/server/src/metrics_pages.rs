@@ -487,11 +487,7 @@ async fn save(
         time: times::now(),
         metrics: BTreeMap::from([("openmetrics".to_string(), Value::Array(rows))]),
     };
-    let command = WriterCommand::Save(NewSample {
-        host_id,
-        hostname,
-        sample,
-    });
+    let command = WriterCommand::Save(NewSample::collected(host_id, hostname, sample));
     if writer.send(command).await.is_err() {
         warn!("the metrics writer has stopped, so a page's metrics were dropped");
     }

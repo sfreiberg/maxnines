@@ -340,11 +340,7 @@ pub async fn save_read(
         );
     }
     strip_queries(&mut sample);
-    let command = WriterCommand::Save(NewSample {
-        host_id,
-        hostname,
-        sample,
-    });
+    let command = WriterCommand::Save(NewSample::collected(host_id, hostname, sample));
     if writer.send(command).await.is_err() {
         warn!("the metrics writer has stopped, so what templates read was dropped");
     }
