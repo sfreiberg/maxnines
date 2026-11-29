@@ -42,15 +42,17 @@ impl TimeSync {
     }
 
     /// From what was last read of each of the clock's metrics, of which a system
-    /// reads only its own. Why they couldn't be read is what's going wrong
-    /// reading them.
+    /// reads only its own. The problem is what the time service's state says, or
+    /// why they couldn't be read, which is what's going wrong reading them.
     fn said(said: &Said) -> Self {
         Self {
             synced: said.flag("time_sync.synced", &[]),
             max_error_secs: said.number("time_sync.max_error", &[]),
             offset_secs: said.number("time_sync.offset", &[]),
             sources: said.count("time_sync.sources", &[]),
-            problem: said.error(&[]),
+            problem: said
+                .text("time_sync.problem", &[])
+                .or_else(|| said.error(&[])),
         }
     }
 
@@ -65,7 +67,7 @@ impl TimeSync {
     }
 }
 
-const TIME_SYNC_METRICS: [&str; 4] = names_of(&TIME_SYNC_DESCRIPTIONS);
+const TIME_SYNC_METRICS: [&str; 5] = names_of(&TIME_SYNC_DESCRIPTIONS);
 
 #[cfg(test)]
 mod tests {

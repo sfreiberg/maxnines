@@ -240,18 +240,24 @@ impl Collector for TimeSyncCollector {
 
 /// What a reading says of each of a system's metrics. Why it couldn't be read is
 /// the error of whatever it has no value for. A time service that's stopped is a
-/// reading, not a failure: it says what it knows, and has nothing for the rest.
+/// reading, not a failure: it says what it knows, and has nothing for the rest,
+/// and why is its problem.
 fn clock_entries(output: &Value, time: DateTime<Utc>, fields: &[Field]) -> Vec<Entry> {
     let mut entries = Entries::at(time, &TIME_SYNC_DESCRIPTIONS);
     let error = filled(at(output, "error")).as_str();
     for (metric, field) in fields {
-        entries.read_or(metric, &[], at(output, field), error);
+        // Why it couldn't be read is the problem's error, not a problem it read.
+        let value = match (*field, error) {
+            (PROBLEM, Some(_)) => &Value::Null,
+            _ => at(output, field),
+        };
+        entries.read_or(metric, &[], value, error);
     }
     entries.done()
 }
 
 /// The clock's metrics on every system, though each system reads only its own.
-pub const TIME_SYNC_DESCRIPTIONS: [Description; 4] = [
+pub const TIME_SYNC_DESCRIPTIONS: [Description; 5] = [
     Description::new("time_sync.synced", "Time synced", Unit::YesOrNo)
         .described("Whether a time service has the clock in sync"),
     Description::new(
@@ -271,6 +277,10 @@ pub const TIME_SYNC_DESCRIPTIONS: [Description; 4] = [
     .described("How far the clock is from its time source, on Windows, while it has one"),
     Description::new("time_sync.sources", "Time sources", Unit::Number)
         .described("How many time sources the Windows Time service is using"),
+    Description::new("time_sync.problem", "Time sync problem", Unit::Text).described(
+        "Why the Windows Time service isn't keeping the clock in sync, or why whether it \
+         is isn't known, while it isn't running",
+    ),
 ];
 
 /// A metric of the clock and what it's read from.
@@ -282,19 +292,23 @@ const SYNCED: Field = ("time_sync.synced", "synced");
 #[cfg_attr(windows, allow(dead_code))]
 const KERNEL_FIELDS: [Field; 2] = [SYNCED, ("time_sync.max_error", "max_error_secs")];
 
+/// What a reading's problem is read from.
+const PROBLEM: &str = "problem";
+
 /// What the Windows Time service says of its.
 #[cfg_attr(not(windows), allow(dead_code))]
-const WINDOWS_FIELDS: [Field; 3] = [
+const WINDOWS_FIELDS: [Field; 4] = [
     SYNCED,
     ("time_sync.offset", "offset_secs"),
     ("time_sync.sources", "sources"),
+    ("time_sync.problem", PROBLEM),
 ];
 
 /// The metrics read on this system, which never has the others'.
 #[cfg(not(windows))]
 const FIELDS: [Field; 2] = KERNEL_FIELDS;
 #[cfg(windows)]
-const FIELDS: [Field; 3] = WINDOWS_FIELDS;
+const FIELDS: [Field; 4] = WINDOWS_FIELDS;
 
 #[cfg(unix)]
 mod kernel {
@@ -401,6 +415,10 @@ mod tests {
         ("time_sync.sources".to_string(), value)
     }
 
+    fn problem(value: Value) -> (String, Value) {
+        ("time_sync.problem".to_string(), value)
+    }
+
     /// Every system's metrics are described, and nothing else is.
     #[test]
     fn what_each_system_reads_is_what_is_described() {
@@ -429,7 +447,8 @@ mod tests {
             [
                 synced(json!(true)),
                 offset(json!(0.0015)),
-                sources(json!(2.0))
+                sources(json!(2.0)),
+                problem(Value::Null)
             ]
         );
     }
@@ -440,7 +459,12 @@ mod tests {
         let unreadable = from_windows(Service::Running, None, None).to_value();
         assert_eq!(
             said(&clock_entries(&unreadable, time(), &WINDOWS_FIELDS)),
-            [synced(error.clone()), offset(error.clone()), sources(error)]
+            [
+                synced(error.clone()),
+                offset(error.clone()),
+                sources(error.clone()),
+                problem(error)
+            ]
         );
 
         // A time service that's missing still says the clock isn't synced.
@@ -448,7 +472,12 @@ mod tests {
         let missing = from_windows(Service::Missing, None, None).to_value();
         assert_eq!(
             said(&clock_entries(&missing, time(), &WINDOWS_FIELDS)),
-            [synced(json!(false)), offset(error.clone()), sources(error)]
+            [
+                synced(json!(false)),
+                offset(error.clone()),
+                sources(error.clone()),
+                problem(error)
+            ]
         );
 
         let stopped = from_windows(Service::Stopped, None, None).to_value();
@@ -461,16 +490,19 @@ mod tests {
     }
 
     /// Windows starts its time service only when it's needed on many hosts, and one
-    /// that's turned off says the clock isn't synced. Neither failed to be read.
+    /// that's turned off says the clock isn't synced. Neither failed to be read,
+    /// and why it isn't running is the clock's problem.
     #[test]
     fn a_time_service_that_is_stopped_is_a_reading_and_not_an_error() {
-        let idle = from_windows(Service::Idle, None, None).to_value();
+        let idle = from_windows(Service::Idle, None, None);
+        let why = json!(idle.problem.clone().unwrap());
         assert_eq!(
-            said(&clock_entries(&idle, time(), &WINDOWS_FIELDS)),
+            said(&clock_entries(&idle.to_value(), time(), &WINDOWS_FIELDS)),
             [
                 synced(Value::Null),
                 offset(Value::Null),
-                sources(Value::Null)
+                sources(Value::Null),
+                problem(why)
             ]
         );
         let off = from_windows(Service::Off, None, None).to_value();
@@ -479,7 +511,8 @@ mod tests {
             [
                 synced(json!(false)),
                 offset(Value::Null),
-                sources(Value::Null)
+                sources(Value::Null),
+                problem(json!("The Windows Time service isn't running"))
             ]
         );
     }
