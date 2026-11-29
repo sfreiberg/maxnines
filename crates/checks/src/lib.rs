@@ -1175,8 +1175,8 @@ fn read_ping_summary(output: &str, findings: &mut Findings) {
         if let Some((names, values)) = line.split_once(" = ")
             && names.contains("min/avg/max")
         {
-            // Each name has its value, or the line isn't read, so one that couldn't
-            // be read never shifts the others along.
+            // Each name has its value, or the line isn't read, so a value is never
+            // taken for its neighbour's.
             let named = names
                 .rsplit(' ')
                 .next()
@@ -1187,25 +1187,26 @@ fn read_ping_summary(output: &str, findings: &mut Findings) {
             let values = values
                 .split_once(" ms")
                 .map_or(values, |(values, _)| values);
-            let numbers: Option<Vec<f64>> = values
+            // Pings give milliseconds. One that can't be read is only itself missing:
+            // macOS gives a deviation of "nan" when the replies took the same time.
+            let seconds: Vec<Option<f64>> = values
                 .split('/')
                 .map(|value| value.trim().parse().ok().filter(|ms: &f64| ms.is_finite()))
+                .map(|ms| ms.map(|ms| ms / 1000.0))
                 .collect();
-            let Some(numbers) = numbers.filter(|numbers| numbers.len() == named) else {
+            if seconds.len() != named {
                 continue;
-            };
-            // Pings give milliseconds.
-            let seconds: Vec<f64> = numbers.iter().map(|ms| ms / 1000.0).collect();
+            }
             // BusyBox, as on Alpine, gives no standard deviation.
             match seconds[..] {
                 [min, _, max, stddev] => {
-                    findings.rtt_min_secs = Some(min);
-                    findings.rtt_max_secs = Some(max);
-                    findings.rtt_stddev_secs = Some(stddev);
+                    findings.rtt_min_secs = min;
+                    findings.rtt_max_secs = max;
+                    findings.rtt_stddev_secs = stddev;
                 }
                 [min, _, max] => {
-                    findings.rtt_min_secs = Some(min);
-                    findings.rtt_max_secs = Some(max);
+                    findings.rtt_min_secs = min;
+                    findings.rtt_max_secs = max;
                 }
                 _ => {}
             }
@@ -2127,11 +2128,25 @@ mod tests {
         assert!(close(findings.rtt_max_secs, 0.000105), "{findings:?}");
         assert_eq!(findings.rtt_stddev_secs, None);
 
-        // A value that can't be read leaves the line out, rather than shifting the
-        // rest into the wrong places.
+        // A value that can't be read is the only one missing, and the rest keep
+        // their places.
+        let broken = "round-trip min/avg/max/stddev = 0.1/0.1/0.3/nan ms\n";
+        let mut findings = Findings::default();
+        read_ping_summary(broken, &mut findings);
+        assert!(close(findings.rtt_min_secs, 0.0001), "{findings:?}");
+        assert!(close(findings.rtt_max_secs, 0.0003), "{findings:?}");
+        assert_eq!(findings.rtt_stddev_secs, None);
+
         let broken = "rtt min/avg/max/mdev = 0.1/-nan/0.3/0.05 ms\n";
         let mut findings = Findings::default();
         read_ping_summary(broken, &mut findings);
+        assert!(close(findings.rtt_max_secs, 0.0003), "{findings:?}");
+        assert!(close(findings.rtt_stddev_secs, 0.00005), "{findings:?}");
+
+        // With a value too few or too many, none can be placed.
+        let short = "rtt min/avg/max/mdev = 0.1/0.3/0.05 ms\n";
+        let mut findings = Findings::default();
+        read_ping_summary(short, &mut findings);
         assert_eq!(findings.rtt_max_secs, None, "{findings:?}");
     }
 
