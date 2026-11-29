@@ -35,6 +35,9 @@ mod host_filter;
 mod locations;
 mod maintenance;
 mod metric_charts;
+// Nothing takes what it works out until connections keep their errors.
+#[cfg_attr(not(test), expect(dead_code))]
+mod metric_errors;
 mod metrics;
 mod metrics_pages;
 mod migrations;
