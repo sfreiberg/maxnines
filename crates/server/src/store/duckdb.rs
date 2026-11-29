@@ -1448,7 +1448,10 @@ impl MetricsReader for DuckDbReader {
             return Ok(None);
         };
 
-        let mut statement = connection.prepare(
+        // Numbers and texts are read in one transaction, so a sample written meanwhile
+        // is seen whole or not at all: never its texts beside the numbers before it.
+        let reading = connection.unchecked_transaction()?;
+        let mut statement = reading.prepare(
             "SELECT se.id, m.name, m.data_type, l.name, l.value
              FROM series se
              JOIN metrics m ON m.id = se.metric_id
@@ -1490,7 +1493,7 @@ impl MetricsReader for DuckDbReader {
         };
 
         // Series numbers come from the database itself.
-        let mut statement = connection.prepare(&format!(
+        let mut statement = reading.prepare(&format!(
             "WITH chosen AS (
                  SELECT time, series_id, value FROM all_samples
                  WHERE series_id IN ({ids})
@@ -1504,7 +1507,7 @@ impl MetricsReader for DuckDbReader {
         })?;
         let numbers: HashMap<i64, f64> = rows.collect::<Result<_, _>>()?;
 
-        let mut statement = connection.prepare(&format!(
+        let mut statement = reading.prepare(&format!(
             "SELECT series_id, arg_max_null(value, time) FROM texts
              WHERE series_id IN ({ids}) AND time <= $1::TIMESTAMP
              GROUP BY series_id"
