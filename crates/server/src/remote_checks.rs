@@ -1,7 +1,7 @@
 //! Checks the server runs itself, against remote sites, with the same code agents
 //! use. Each is about a host with no agent, made for it if it's added without one.
-//! Results are saved as samples from that host, so charts and alert rules treat them
-//! like anything else.
+//! What each finds is said as entries from that host, as an agent says what its
+//! own checks find, so charts and alert rules treat them like anything else.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -12,9 +12,9 @@ use anyhow::{Result, bail, ensure};
 use chrono::TimeDelta;
 use maxnines_checks::Credentials;
 use maxnines_checks::databases::is_database;
-use maxnines_protocol::{Check, CheckKind, Sample};
+use maxnines_protocol::{Check, CheckKind};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
@@ -25,7 +25,7 @@ use crate::metric_errors::MetricErrors;
 use crate::models::Database;
 use crate::presence::{Presence, Reached};
 use crate::registration::{HostState, Registry};
-use crate::store::{NewSample, WriterCommand};
+use crate::store::{NewSample, Said, WriterCommand};
 use crate::templates::agentless::{AgentlessTemplates, Saving};
 use crate::times::{self, Timestamp};
 
@@ -654,15 +654,13 @@ impl Scheduler {
             return;
         }
         watched.saved = Some((now, up, pings.pinged_at));
-        keep(
-            check,
-            hostname,
-            result,
-            &self.writer,
-            &self.results,
-            &self.presence,
-        )
-        .await;
+        let to = Keeping {
+            writer: &self.writer,
+            results: &self.results,
+            presence: &self.presence,
+            errors: &self.errors,
+        };
+        keep(check, hostname, result, to).await;
     }
 
     /// Runs a check, holding one of the slots until it's done.
@@ -716,15 +714,15 @@ pub struct Running<'a> {
 /// known of its host, and in the metrics store. The scheduler does this when a
 /// check is due, and a person can ask for it in between.
 pub async fn run(check: &RemoteCheck, hostname: String, to: Running<'_>) {
-    let Running {
-        writer,
-        results,
-        presence,
-        ..
-    } = to;
+    let keeping = Keeping {
+        writer: to.writer,
+        results: to.results,
+        presence: to.presence,
+        errors: to.errors,
+    };
     if check.input.check.kind == CheckKind::Unifi {
         let result = crate::unifi::run(check, &to).await;
-        keep(check, hostname, result, writer, results, presence).await;
+        keep(check, hostname, result, keeping).await;
         return;
     }
     // A password or key named as an environment variable is read each time, so
@@ -735,52 +733,56 @@ pub async fn run(check: &RemoteCheck, hostname: String, to: Running<'_>) {
         }
         Err(why) => maxnines_checks::failed_report(&check.input.check, &why),
     };
-    keep(check, hostname, result, writer, results, presence).await;
+    keep(check, hostname, result, keeping).await;
+}
+
+/// Where what a check found is kept.
+pub struct Keeping<'a> {
+    pub writer: &'a mpsc::Sender<WriterCommand>,
+    pub results: &'a LatestResults,
+    pub presence: &'a Presence,
+    pub errors: &'a MetricErrors,
 }
 
 /// Keeps what a check found: as its latest result, as what's known of its host,
-/// and in the metrics store.
-pub async fn keep(
-    check: &RemoteCheck,
-    hostname: String,
-    result: Value,
-    writer: &mpsc::Sender<WriterCommand>,
-    results: &LatestResults,
-    presence: &Presence,
-) {
+/// and, said as entries read now, in the metrics store, with what couldn't be
+/// read among what's going wrong on its host.
+pub async fn keep(check: &RemoteCheck, hostname: String, result: Value, to: Keeping<'_>) {
     let host_id = &check.input.host_id;
-    results.set(check.id, result.clone());
+    to.results.set(check.id, result.clone());
     // One that's turned off says nothing about whether its host is there.
     if check.input.enabled {
-        presence.reached(host_id, Reached::Check(check.id), result["up"] == 1);
+        to.presence
+            .reached(host_id, Reached::Check(check.id), result["up"] == 1);
     }
-    save(writer, host_id.clone(), hostname, "checks", json!([result])).await;
+    let time = times::now();
+    let entries = maxnines_checks::entries::entries(&[result], time);
+    if let Err(error) = to.errors.keep(host_id, &entries).await {
+        warn!(
+            host_id,
+            error = format!("{error:#}"),
+            "saving what's going wrong reading a check failed"
+        );
+    }
+    let command = WriterCommand::Save(NewSample {
+        host_id: host_id.clone(),
+        hostname,
+        time,
+        said: Said::Entries(entries),
+    });
+    if to.writer.send(command).await.is_err() {
+        warn!("the metrics writer has stopped, so a check result was dropped");
+    }
 }
 
 fn is_heartbeat(check: &RemoteCheck) -> bool {
     check.input.check.kind == CheckKind::Heartbeat
 }
 
-pub async fn save(
-    writer: &mpsc::Sender<WriterCommand>,
-    host_id: String,
-    hostname: String,
-    collector: &str,
-    output: Value,
-) {
-    let sample = Sample {
-        time: times::now(),
-        metrics: BTreeMap::from([(collector.to_string(), output)]),
-    };
-    let command = WriterCommand::Save(NewSample::collected(host_id, hostname, sample));
-    if writer.send(command).await.is_err() {
-        warn!("the metrics writer has stopped, so a check result was dropped");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use maxnines_protocol::CheckKind;
+    use serde_json::json;
 
     use super::*;
 

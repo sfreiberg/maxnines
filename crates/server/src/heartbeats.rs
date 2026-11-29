@@ -296,15 +296,13 @@ async fn ping(State(state): State<AppState>, Path(token): Path<String>, ping: Pi
         && let Some(host) = state.agentless_host(&check.input.host_id).await
     {
         let result = status(&check, &pings, at, at);
-        remote_checks::keep(
-            &check,
-            host.hostname,
-            result,
-            &state.writer,
-            &state.check_results,
-            &state.presence,
-        )
-        .await;
+        let to = remote_checks::Keeping {
+            writer: &state.writer,
+            results: &state.check_results,
+            presence: &state.presence,
+            errors: &state.metric_errors,
+        };
+        remote_checks::keep(&check, host.hostname, result, to).await;
     }
     answer(StatusCode::OK, "OK\n")
 }

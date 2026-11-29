@@ -677,6 +677,66 @@ async fn a_check_about_a_host_is_saved_under_it_and_says_whether_it_is_there() {
 }
 
 #[tokio::test]
+async fn what_a_check_could_not_read_is_going_wrong_on_its_host_until_it_can() {
+    use crate::remote_checks::{Keeping, keep};
+
+    let server = start().await;
+    let id = add_host(&server, "shop").await;
+    let site = json!({
+        "host_id": id,
+        "check": { "name": "site", "kind": "http", "target": "https://shop.example.com/" },
+        "interval_secs": 60
+    });
+    let (status, added) = api(&server, "POST", "/api/v1/remote-checks", &site).await;
+    assert_eq!(status, 201, "{added}");
+    let database = &server.state.database;
+    let check = database.list_remote_checks().await.unwrap().remove(0);
+    let keeping = || Keeping {
+        writer: &server.state.writer,
+        results: &server.state.check_results,
+        presence: &server.state.presence,
+        errors: &server.state.metric_errors,
+    };
+
+    // The site answered, and its domain's registration couldn't be looked up.
+    let unread = json!({
+        "name": "site", "kind": "http", "up": 1, "response_secs": 0.2, "status": 200,
+        "domain_error": "the registry didn't answer in time",
+    });
+    keep(&check, "shop".to_string(), unread, keeping()).await;
+    let wrong = database.metric_errors(&id).await.unwrap();
+    let said: Vec<(&str, &[String], &str)> = wrong
+        .iter()
+        .map(|error| {
+            (
+                error.metric.as_str(),
+                error.series.as_slice(),
+                error.message.as_str(),
+            )
+        })
+        .collect();
+    let of_check = ["site".to_string()];
+    let why = "the registry didn't answer in time";
+    assert_eq!(
+        said,
+        [
+            ("check.domain_days", &of_check[..], why),
+            ("check.domain_expires_at", &of_check[..], why),
+        ]
+    );
+
+    // A check that's down isn't something that couldn't be read: it's what was
+    // found. The next run looks the domain up, and that's the end of it.
+    let read = json!({
+        "name": "site", "kind": "http", "up": 0, "error": "the server returned status 503",
+        "status": 503, "domain_days_left": 200,
+        "domain_expires_at": "2027-06-17T00:00:00Z",
+    });
+    keep(&check, "shop".to_string(), read, keeping()).await;
+    assert!(database.metric_errors(&id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_check_is_about_a_host_with_no_agent_and_never_the_server() {
     let server = start().await;
     let id = add_host(&server, "orders-db").await;
