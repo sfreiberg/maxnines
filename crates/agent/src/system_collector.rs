@@ -3,13 +3,12 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use maxnines_collectors::descriptions::SYSTEM;
-use maxnines_collectors::entries::{Entries, at, failed, percent};
-use maxnines_collectors::failed_services::failed_services;
-use maxnines_collectors::system::{limits, login_sessions, report};
-use maxnines_collectors::tcp::tcp_states;
+use maxnines_collectors::entries::{Entries, failed, share};
+use maxnines_collectors::failed_services::{Failed, failed_services};
+use maxnines_collectors::system::{Limits, limits, login_sessions};
+use maxnines_collectors::tcp::{TcpStates, tcp_states};
 use maxnines_protocol::descriptions::{Description, names_of};
 use maxnines_protocol::entries::Entry;
-use serde_json::Value;
 
 use crate::background::{Background, FAILED_UNEXPECTEDLY};
 use crate::collector::Collector;
@@ -18,7 +17,17 @@ use crate::collector::Collector;
 /// connections and services that failed. Updates and a restart waiting are the
 /// `updates` collector's.
 pub struct SystemCollector {
-    background: Background,
+    background: Background<Look>,
+}
+
+/// One look at the host. Whatever a system can't say is none.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Look {
+    limits: Limits,
+    sessions: Option<u64>,
+    tcp: Option<TcpStates>,
+    /// Only Linux and Windows say which services failed.
+    failed: Option<Failed>,
 }
 
 impl SystemCollector {
@@ -36,7 +45,12 @@ impl SystemCollector {
                     tcp_states(),
                     failed_services(),
                 );
-                report(&limits.unwrap_or_default(), sessions, tcp, failed)
+                Look {
+                    limits: limits.unwrap_or_default(),
+                    sessions,
+                    tcp,
+                    failed,
+                }
             },
             Result::unwrap_or_default,
         )?;
@@ -49,10 +63,6 @@ impl Collector for SystemCollector {
         "system"
     }
 
-    fn collect(&mut self) -> Result<Value> {
-        Ok(self.background.latest().pop().unwrap_or_default())
-    }
-
     fn descriptions(&self) -> &'static [Description] {
         &SYSTEM
     }
@@ -63,93 +73,87 @@ impl Collector for SystemCollector {
 
     fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
         // A look has no limit, so one that found nothing panicked.
-        Ok(self.background.read_or(
-            |result, time| self.entries(result, time),
-            |_, _, time| {
-                let why = format!("The host couldn't be looked at: {FAILED_UNEXPECTEDLY}");
-                failed(&SYSTEM, &SYSTEM_METRICS, time, &why)
-            },
-        ))
+        Ok(self.background.read_or(look_entries, |_, _, time| {
+            let why = format!("The host couldn't be looked at: {FAILED_UNEXPECTEDLY}");
+            failed(&SYSTEM, &SYSTEM_METRICS, time, &why)
+        }))
     }
+}
 
-    /// One look at the host: its report.
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        if !output.is_object() {
-            return Vec::new();
-        }
-        let mut entries = Entries::at(time, &SYSTEM);
-        // Each system has its own limits, so the others have nothing.
-        for (metric, share, series, field, limit) in LIMITS {
-            let (used, most) = (at(output, field), at(output, limit));
-            entries.read(metric, &[series], used);
-            entries.read(metric, &["Limit"], most);
-            entries.number(share, &[], percent(used, most));
-        }
-        entries.read("system.sessions", &[], at(output, "login_sessions"));
-        for (series, field) in TCP_STATES {
-            entries.read("system.tcp", &[series], at(output, field));
-        }
-        entries.read("system.tcp_total", &[], at(output, "tcp_connections"));
-        // Only Linux and Windows say which services failed.
-        entries.read("system.failed_services", &[], at(output, "failed_services"));
-        entries.read(
-            "system.failed_service_names",
-            &[],
-            at(output, "failed_service_names"),
-        );
-        entries.done()
+/// What one look at the host says of each metric.
+fn look_entries(look: &Look, time: DateTime<Utc>) -> Vec<Entry> {
+    let mut entries = Entries::at(time, &SYSTEM);
+    // Each system has its own limits, so the others have nothing.
+    for (metric, used_of_it, series, count) in LIMITS {
+        let (used, most) = count(&look.limits);
+        entries.count(metric, &[series], used);
+        entries.count(metric, &["Limit"], most);
+        let shared = used.zip(most).and_then(|(used, most)| share(used, most));
+        entries.number(used_of_it, &[], shared);
     }
+    entries.count("system.sessions", &[], look.sessions);
+    let tcp = look.tcp.as_ref();
+    for (series, state) in TCP_STATES {
+        entries.count("system.tcp", &[series], tcp.map(state));
+    }
+    entries.count("system.tcp_total", &[], tcp.map(|tcp| tcp.total));
+    let failed = look.failed.as_ref();
+    entries.count("system.failed_services", &[], failed.map(Failed::count));
+    let names = failed.map(Failed::listed);
+    entries.text("system.failed_service_names", &[], names.as_deref());
+    entries.done()
 }
 
 const SYSTEM_METRICS: [&str; 13] = names_of(&SYSTEM);
 
+/// How much of one limit is used, and the limit, where the system has it.
+type Count = fn(&Limits) -> (Option<u64>, Option<u64>);
+
 /// What the host has a limit on: the metric counting it, the metric of how much of
-/// the limit is used, what the count's series is called, and what the count and
-/// its limit are read from.
-const LIMITS: [(&str, &str, &str, &str, &str); 4] = [
+/// the limit is used, what the count's series is called, and the count and its
+/// limit.
+const LIMITS: [(&str, &str, &str, Count); 4] = [
     (
         "system.open_files",
         "system.open_files_used",
         "Open",
-        "open_files",
-        "max_open_files",
+        |limits| (limits.open_files, limits.max_open_files),
     ),
     (
         "system.processes",
         "system.processes_used",
         "Running",
-        "processes",
-        "max_processes",
+        |limits| (limits.processes, limits.max_processes),
     ),
     (
         "system.threads",
         "system.threads_used",
         "Running",
-        "threads",
-        "max_threads",
+        |limits| (limits.threads, limits.max_threads),
     ),
     (
         "system.conntrack",
         "system.conntrack_used",
         "Tracked",
-        "conntrack",
-        "max_conntrack",
+        |limits| (limits.conntrack, limits.max_conntrack),
     ),
 ];
 
-/// The states TCP connections are counted in, as a series is called and as it's
-/// read.
-const TCP_STATES: [(&str, &str); 4] = [
-    ("Established", "tcp_established"),
-    ("Listening", "tcp_listening"),
-    ("Time wait", "tcp_time_wait"),
-    ("Close wait", "tcp_close_wait"),
+/// How many connections are in one state.
+type InState = fn(&TcpStates) -> u64;
+
+/// The states TCP connections are counted in, as a series is called, and how many
+/// are in each.
+const TCP_STATES: [(&str, InState); 4] = [
+    ("Established", |tcp| tcp.established),
+    ("Listening", |tcp| tcp.listening),
+    ("Time wait", |tcp| tcp.time_wait),
+    ("Close wait", |tcp| tcp.close_wait),
 ];
 
 #[cfg(test)]
 mod tests {
-    use maxnines_collectors::system::Limits;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use maxnines_collectors::entries::testing::{every_metric_has_an_entry, said, time};
 
@@ -166,17 +170,30 @@ mod tests {
     #[test]
     fn system_entries_are_each_count_its_limit_and_how_much_of_it_is_used() {
         let collector = collector();
-        let output = json!({
-            "max_open_files": 1000, "open_files": 250,
-            "max_processes": 400, "processes": 100,
-            "max_threads": null, "threads": null,
-            "max_conntrack": 0, "conntrack": 0,
-            "login_sessions": 2,
-            "tcp_established": 12, "tcp_listening": 5, "tcp_time_wait": 1,
-            "tcp_close_wait": 0, "tcp_connections": 20,
-            "failed_services": 2, "failed_service_names": "cron.service, nginx.service",
-        });
-        let entries = collector.entries(&output, time());
+        let look = Look {
+            limits: Limits {
+                max_open_files: Some(1000),
+                open_files: Some(250),
+                max_processes: Some(400),
+                processes: Some(100),
+                max_threads: None,
+                threads: None,
+                max_conntrack: Some(0),
+                conntrack: Some(0),
+            },
+            sessions: Some(2),
+            tcp: Some(TcpStates {
+                established: 12,
+                listening: 5,
+                time_wait: 1,
+                close_wait: 0,
+                total: 20,
+            }),
+            failed: Some(Failed {
+                names: vec!["cron.service".to_string(), "nginx.service".to_string()],
+            }),
+        };
+        let entries = look_entries(&look, time());
         assert_eq!(
             said(&entries),
             [
@@ -214,18 +231,18 @@ mod tests {
     fn a_system_that_says_nothing_has_nothing_for_each_metric() {
         let collector = collector();
         // A host that could be asked nothing.
-        let unknown = report(&Limits::default(), None, None, None);
-        let entries = collector.entries(&unknown, time());
+        let entries = look_entries(&Look::default(), time());
         assert_eq!(entries.len(), 20);
         assert!(said(&entries).iter().all(|(_, value)| value.is_null()));
         every_metric_has_an_entry(&collector, &entries);
-        // One not asked yet says nothing at all.
-        assert_eq!(collector.entries(&Value::Null, time()), []);
     }
 
     #[test]
     fn a_look_at_the_system_is_handed_over_once() {
-        let look = report(&Limits::default(), Some(2), None, None);
+        let look = Look {
+            sessions: Some(2),
+            ..Look::default()
+        };
         let mut collector = SystemCollector {
             background: Background::holding([look]),
         };
@@ -235,14 +252,13 @@ mod tests {
 
         // Before the first look there's nothing to hand over.
         let mut waiting = self::collector();
-        assert_eq!(waiting.collect().unwrap(), Value::Null);
         assert_eq!(waiting.read(time()).unwrap(), []);
     }
 
     #[test]
     fn a_look_that_panicked_is_an_error_on_every_metric() {
         let mut collector = SystemCollector {
-            background: Background::missing(Value::Null, Missed::Panicked),
+            background: Background::missing(Look::default(), Missed::Panicked),
         };
         let read = read_once(&mut collector);
         let why = format!("The host couldn't be looked at: {FAILED_UNEXPECTEDLY}");

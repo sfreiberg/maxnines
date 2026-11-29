@@ -8,33 +8,31 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use serde_json::{Value, json};
 #[cfg(not(windows))]
 use systemstat::Platform;
 use systemstat::System;
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use crate::failed_services::Failed;
-use crate::tcp::TcpStates;
-
 /// How long a system tool, like `who`, gets to answer. They're quick when the host is
 /// healthy.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Default, PartialEq, Eq)]
+/// How close the host is to its limits. Whatever a system has no limit on, or
+/// can't say, is none.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Limits {
-    max_open_files: Option<u64>,
-    open_files: Option<u64>,
-    max_processes: Option<u64>,
-    processes: Option<u64>,
+    pub max_open_files: Option<u64>,
+    pub open_files: Option<u64>,
+    pub max_processes: Option<u64>,
+    pub processes: Option<u64>,
     /// Only Linux, whose limit is on threads rather than processes.
-    max_threads: Option<u64>,
-    threads: Option<u64>,
+    pub max_threads: Option<u64>,
+    pub threads: Option<u64>,
     /// Only Linux, while its firewall tracks connections: when the table is full, new
     /// connections are dropped without a word.
-    max_conntrack: Option<u64>,
-    conntrack: Option<u64>,
+    pub max_conntrack: Option<u64>,
+    pub conntrack: Option<u64>,
 }
 
 /// How the processors' time was spent between two looks, as percentages of all of
@@ -614,33 +612,6 @@ pub async fn login_sessions() -> Option<u64> {
     Some(count_quser(&String::from_utf8_lossy(&output.stdout)))
 }
 
-pub fn report(
-    limits: &Limits,
-    sessions: Option<u64>,
-    tcp: Option<TcpStates>,
-    failed: Option<Failed>,
-) -> Value {
-    let mut report = json!({
-        "max_open_files": limits.max_open_files,
-        "open_files": limits.open_files,
-        "max_processes": limits.max_processes,
-        "processes": limits.processes,
-        "max_threads": limits.max_threads,
-        "threads": limits.threads,
-        "max_conntrack": limits.max_conntrack,
-        "conntrack": limits.conntrack,
-        "login_sessions": sessions,
-    });
-    for (name, value) in TcpStates::report(tcp) {
-        report[name] = value;
-    }
-    if let Some(failed) = failed {
-        report["failed_services"] = json!(failed.count());
-        report["failed_service_names"] = json!(failed.listed());
-    }
-    report
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -801,13 +772,6 @@ pgpgin 900
         assert_eq!(count_quser(""), 0);
         let output = " USERNAME  SESSIONNAME  ID  STATE\n>sam  console  1  Active\n";
         assert_eq!(count_quser(output), 1);
-    }
-
-    #[test]
-    fn nothing_is_reported_as_zero_when_a_platform_lacks_it() {
-        let report = report(&Limits::default(), None, None, None);
-        assert_eq!(report["max_open_files"], Value::Null);
-        assert_eq!(report["login_sessions"], Value::Null);
     }
 
     #[cfg(target_os = "macos")]

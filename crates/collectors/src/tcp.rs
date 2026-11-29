@@ -3,8 +3,6 @@
 //! `TIME_WAIT` can use up the ports for new connections, and connections in
 //! `CLOSE_WAIT` are ones a program never closed, which is usually a leak.
 
-use serde_json::{Value, json};
-
 /// Connections by state, IPv4 and IPv6 together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TcpStates {
@@ -35,17 +33,6 @@ impl TcpStates {
             State::CloseWait => self.close_wait += 1,
             State::Other => {}
         }
-    }
-
-    pub fn report(states: Option<Self>) -> [(&'static str, Value); 5] {
-        let field = |pick: fn(&Self) -> u64| json!(states.as_ref().map(pick));
-        [
-            ("tcp_established", field(|s| s.established)),
-            ("tcp_listening", field(|s| s.listening)),
-            ("tcp_time_wait", field(|s| s.time_wait)),
-            ("tcp_close_wait", field(|s| s.close_wait)),
-            ("tcp_connections", field(|s| s.total)),
-        ]
     }
 }
 
@@ -263,17 +250,6 @@ tcp4       0      0  127.0.0.1.60004        127.0.0.1.5432         SYN_SENT
                 total: 6,
             }
         );
-    }
-
-    #[test]
-    fn a_host_that_can_not_say_reports_nothing_rather_than_zero() {
-        let report = TcpStates::report(None);
-        assert!(report.iter().all(|(_, value)| value.is_null()));
-        let report = TcpStates::report(Some(TcpStates {
-            established: 3,
-            ..TcpStates::default()
-        }));
-        assert_eq!(report[0], ("tcp_established", json!(3)));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
