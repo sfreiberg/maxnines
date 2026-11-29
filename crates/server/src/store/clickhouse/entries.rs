@@ -449,6 +449,7 @@ mod tests {
     type TestStore = ClickHouseStore;
 
     include!("../entry_contract_tests.rs");
+    include!("../entry_read_contract_tests.rs");
 
     fn in_memory() -> TestStore {
         opened(&new_database())

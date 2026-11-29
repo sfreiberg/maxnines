@@ -1127,5 +1127,6 @@ column for its kind, or in none of them when its run had nothing to say, with th
 number read before it. It's a `ReplacingMergeTree` by `time`: a series' row is
 written again whenever its latest reading changes, and the newest is the one kept,
 so a reading that arrives late never replaces a newer one. It's also the list of
-series there are, which is what limits how many a host can make. Errors aren't kept
-in the metrics store.
+series there are, which is what limits how many a host can make. It's sorted by
+metric and then host, so what's newest of one metric across every host is read
+without the rest of the table. Errors aren't kept in the metrics store.

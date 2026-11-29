@@ -4,6 +4,7 @@
 //! when it merges, so the only upkeep is rolling up and deleting what's too old.
 
 mod entries;
+mod entry_reads;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
@@ -194,7 +195,8 @@ const MIGRATIONS: &[(&str, &[&str])] = &[(
         // takes one row to work out. It's written again whenever it changes, and the
         // row with the newest time is the one kept, so a reading that arrives late
         // can't replace a newer one. It's also the list of series there are, which is
-        // what limits how many a host can make.
+        // what limits how many a host can make. It's sorted by metric first, so what's
+        // newest of one metric on every host is read without the rest.
         "CREATE TABLE IF NOT EXISTS entry_latest (
              host_id         String,
              metric          String,
@@ -207,7 +209,7 @@ const MIGRATIONS: &[(&str, &[&str])] = &[(
              previous_number Nullable(Float64)
          )
          ENGINE = ReplacingMergeTree(time)
-         ORDER BY (host_id, metric, series)",
+         ORDER BY (metric, host_id, series)",
     ],
 )];
 
@@ -1398,9 +1400,22 @@ fn cells(
 impl MetricsReader for ClickHouseReader {
     fn series(&self, query: &SeriesQuery) -> Result<SeriesResult> {
         let range = query.range;
-        let tier = tier_for(range.step, range.from, times::now(), &self.retention);
-        let done = self.rolled_up_until(query.metric)?;
         let host = format!("host_id = {}", quoted(query.host_id));
+        let span = (range.from, range.to);
+        // From what was said as entries, or else from collectors' output.
+        let read = entry_reads::Read::of(&self.client, query.metric, Some(query.host_id))?;
+        let (cells, mean, overall) = match &read {
+            Some(read) => (read.cells(&host, span), read.mean(), read.overall()),
+            None => {
+                let tier = tier_for(range.step, range.from, times::now(), &self.retention);
+                let done = self.rolled_up_until(query.metric)?;
+                (
+                    cells(query.metric, &host, span, tier, done),
+                    "sum(summed) / sum(samples)",
+                    "sum(sum_v) OVER (PARTITION BY series) / sum(rows_v) OVER (PARTITION BY series)",
+                )
+            }
+        };
         // One that stayed at zero is still shown, after the busier ones, as a
         // chart without it looks like it isn't being read.
         // Ranked in one pass, as ClickHouse would work a `WITH` out again for each use.
@@ -1411,12 +1426,10 @@ impl MetricsReader for ClickHouseReader {
                  SELECT *, max(position) OVER () AS lines FROM (
                      SELECT *, dense_rank() OVER (ORDER BY overall DESC, series) AS position
                      FROM (
-                         SELECT *,
-                                sum(sum_v) OVER (PARTITION BY series)
-                                    / sum(rows_v) OVER (PARTITION BY series) AS overall
+                         SELECT *, {overall} AS overall
                          FROM (
                              SELECT series, {bucket} AS bucket,
-                                    sum(summed) / sum(samples) AS mean_v,
+                                    {mean} AS mean_v,
                                     min(low) AS low_v, max(high) AS high_v,
                                     sum(summed) AS sum_v, sum(samples) AS rows_v
                              FROM ({cells}) {only}
@@ -1427,7 +1440,6 @@ impl MetricsReader for ClickHouseReader {
              )
              WHERE position <= {max_series}
              ORDER BY series, bucket",
-            cells = cells(query.metric, &host, (range.from, range.to), tier, done),
             bucket = bucket_of("t", range.step),
             max_series = query.max_series,
             only = query.only.map_or_else(String::new, |name| format!(
@@ -1570,6 +1582,10 @@ impl MetricsReader for ClickHouseReader {
         since: Timestamp,
         until: Timestamp,
     ) -> Result<Vec<NewestReading>> {
+        // From what was said as entries, or else from collectors' output.
+        if let Some(read) = entry_reads::Read::of(&self.client, metric, None)? {
+            return read.newest(&self.client, until);
+        }
         let scope = time_between(since, until, "<=");
         let sql = format!(
             "SELECT host_id, series, max(t) AS time, argMax(v, t) AS value
@@ -1594,6 +1610,11 @@ impl MetricsReader for ClickHouseReader {
     /// as seconds since 1970 are big enough to cost the fit its precision.
     fn trends(&self, metric: &Metric, since: Timestamp, until: Timestamp) -> Result<Vec<Trend>> {
         let scope = time_between(since, until, "<=");
+        // From what was said as entries, or else from collectors' output.
+        let values = match entry_reads::Read::of(&self.client, metric, None)? {
+            Some(read) => read.computed(&scope),
+            None => computed(metric, &scope),
+        };
         let sql = format!(
             "SELECT host_id, series, max(t) AS time, argMax(v, t) AS value,
                     min(t) AS first_time, count() AS samples,
@@ -1603,7 +1624,6 @@ impl MetricsReader for ClickHouseReader {
              HAVING time > first_time
              ORDER BY host_id, series",
             since = moment(since),
-            values = computed(metric, &scope),
         );
         let rows: Vec<TrendRow> = wait(self.client.query_raw(&sql).fetch_all())?;
         Ok(rows
@@ -1635,8 +1655,6 @@ impl MetricsReader for ClickHouseReader {
 
         let range = query.range;
         let step = range.step.max(SMALLEST_STEP);
-        let tier = tier_for(step, range.from, times::now(), &self.retention);
-        let done = self.rolled_up_until(&query.metric)?;
         // The list of hosts is by far the longest part of the query, so it's only
         // written once, and the list of groups only if there's more than one.
         let (places, line) = if query.by_series {
@@ -1657,6 +1675,22 @@ impl MetricsReader for ClickHouseReader {
                 format!("AND series = {}", quoted(name))
             }
             _ => String::new(),
+        };
+        let chosen = "has(chosen, host_id)";
+        let span = (range.from, range.to);
+        // From what was said as entries, or else from collectors' output.
+        let read = entry_reads::Read::of(&self.client, &query.metric, None)?;
+        let (cells, mean, only_main_line) = match &read {
+            Some(read) => (read.cells(chosen, span), read.mean(), String::new()),
+            None => {
+                let tier = tier_for(step, range.from, times::now(), &self.retention);
+                let done = self.rolled_up_until(&query.metric)?;
+                (
+                    cells(&query.metric, chosen, span, tier, done),
+                    "sum(summed) / sum(samples)",
+                    only_main_line,
+                )
+            }
         };
         let combined = match query.calculation {
             Calculation::Avg => "avg(v)",
@@ -1679,7 +1713,7 @@ impl MetricsReader for ClickHouseReader {
                              SELECT line, bucket, {combined} AS combined FROM (
                                  SELECT {line} AS line, host_id, series,
                                         {bucket} AS bucket,
-                                        sum(summed) / sum(samples) AS v
+                                        {mean} AS v
                                  FROM ({cells})
                                  WHERE 1 {only_main_line}
                                  GROUP BY line, host_id, series, bucket
@@ -1692,13 +1726,6 @@ impl MetricsReader for ClickHouseReader {
              )
              WHERE position <= {max_lines}
              ORDER BY line, bucket",
-            cells = cells(
-                &query.metric,
-                "has(chosen, host_id)",
-                (range.from, range.to),
-                tier,
-                done
-            ),
             bucket = bucket_of("t", step),
             step = interval(step),
             to = moment(range.to),

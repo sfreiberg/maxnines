@@ -1,0 +1,221 @@
+//! Reading what was said as entries from ClickHouse, for a metric whose description
+//! says how it's stored. A running total is kept as the total and read here as how
+//! fast it was changing, a yes or no is never averaged, and what's newest comes from
+//! the table of latest readings rather than from every reading there is.
+
+use anyhow::Result;
+use chrono::TimeDelta;
+use clickhouse::serde::chrono::datetime64::millis;
+use clickhouse::{Client, Row};
+use serde::Deserialize;
+
+use super::super::rollups::RATE_LEAD;
+use super::{LARGEST_VALUE, moment, quoted, time_between, wait};
+use crate::metrics::{Metric, NewestReading, StoredKind};
+use crate::times::Timestamp;
+
+/// How a metric's readings become the numbers a chart or a condition is given.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Values {
+    /// As they were sent. Text has no numbers, so reading it this way finds none.
+    Numbers,
+    /// A running total, as its change each second since the reading before.
+    Rates,
+    /// Yes as 1 and no as 0.
+    Flags,
+}
+
+/// A metric the entry tables hold, and how to read it.
+pub(super) struct Read {
+    /// Its name, quoted for a query.
+    metric: String,
+    values: Values,
+    /// Whether each run covers only the series under one first value.
+    per_item: bool,
+}
+
+/// The name of a series whose values are the array `parts`, as
+/// [`crate::metrics::series_name`] writes them: each with a backslash before a
+/// comma or a backslash, and a comma and a space between them.
+const NAME: &str = r"arrayStringConcat(
+    arrayMap(part -> replaceAll(replaceAll(part, '\\', '\\\\'), ',', '\\,'), parts), ', ')";
+
+#[derive(Row, Deserialize)]
+struct NewestRow {
+    host_id: String,
+    series: String,
+    #[serde(with = "millis")]
+    time: Timestamp,
+    value: f64,
+}
+
+impl Read {
+    /// How to read a metric from the entry tables, when its description says how
+    /// it's stored and there are entries for it: from `host`, or from any host at
+    /// all. Otherwise there's nothing, and it's read from collectors' output.
+    pub(super) fn of(client: &Client, metric: &Metric, host: Option<&str>) -> Result<Option<Self>> {
+        let Some(stored) = &metric.stored else {
+            return Ok(None);
+        };
+        let name = quoted(&metric.name);
+        let host = host.map_or_else(String::new, |host| {
+            format!("AND host_id = {}", quoted(host))
+        });
+        // The table is sorted by metric and then host, so this reads next to nothing.
+        let sql = format!(
+            "SELECT count() FROM (
+                 SELECT 1 FROM entry_latest WHERE metric = {name} {host} LIMIT 1
+             )"
+        );
+        let found: u64 = wait(client.query_raw(&sql).fetch_one())?;
+        if found == 0 {
+            return Ok(None);
+        }
+        let values = match stored.kind {
+            StoredKind::Flag => Values::Flags,
+            StoredKind::Number if stored.total => Values::Rates,
+            StoredKind::Number | StoredKind::Text => Values::Numbers,
+        };
+        Ok(Some(Self {
+            metric: name,
+            values,
+            per_item: stored.per_item,
+        }))
+    }
+
+    /// Each reading of the metric as rows of `host_id`, `t`, `series` and `v`, with
+    /// `t` the time it was read and `series` its series' name, and with a running
+    /// total made a rate. A rate needs the reading before it, so a series' first is
+    /// dropped, and a total that went backwards started again, which is no change.
+    /// `scope` narrows down the rows, and is always worked out here. An entry sent
+    /// again is only dropped when ClickHouse merges, so each is read once until then.
+    pub(super) fn computed(&self, scope: &str) -> String {
+        let (table, value) = match self.values {
+            Values::Numbers | Values::Rates => ("entry_numbers", "value"),
+            Values::Flags => ("entry_flags", "toFloat64(value)"),
+        };
+        let rate = match self.values {
+            Values::Rates => {
+                "if(v < before.1, 0, v - before.1) * 1000.0
+                     / nullIf(dateDiff('millisecond', before.2, t), 0)"
+            }
+            Values::Numbers | Values::Flags => "v",
+        };
+        // The reading before, as its value and when it was read. Both are nothing for
+        // a series' first.
+        let before = match self.values {
+            Values::Rates => {
+                ", lagInFrame(tuple(toNullable(v), toNullable(t))) OVER (
+                     PARTITION BY host_id, parts ORDER BY t
+                     ROWS BETWEEN 1 PRECEDING AND CURRENT ROW
+                 ) AS before"
+            }
+            Values::Numbers | Values::Flags => "",
+        };
+        format!(
+            "SELECT host_id, t, {NAME} AS series, toFloat64(assumeNotNull(v2)) AS v FROM (
+                 SELECT host_id, t, parts, {rate} AS v2 FROM (
+                     SELECT host_id, t, parts, v {before} FROM (
+                         SELECT host_id, time AS t, series AS parts, {value} AS v
+                         FROM {table} WHERE metric = {metric} AND {scope}
+                         LIMIT 1 BY host_id, series, time
+                     )
+                 )
+             ) WHERE v2 IS NOT NULL AND abs(v2) <= {LARGEST_VALUE}",
+            metric = self.metric,
+        )
+    }
+
+    /// How far before a span its readings are read from, as a rate needs the
+    /// reading before it.
+    fn lead(&self) -> TimeDelta {
+        match self.values {
+            Values::Rates => RATE_LEAD,
+            Values::Numbers | Values::Flags => TimeDelta::zero(),
+        }
+    }
+
+    /// What a span of time comes to from its cells. A yes or no is never averaged:
+    /// it's 1 for a span that was always yes, 0 for one that was always no, and
+    /// halfway for one that was both.
+    pub(super) fn mean(&self) -> &'static str {
+        match self.values {
+            Values::Numbers | Values::Rates => "sum(summed) / sum(samples)",
+            Values::Flags => "(min(low) + max(high)) / 2",
+        }
+    }
+
+    /// What a whole series comes to, from rows that each have a span's `low_v`,
+    /// `high_v`, `sum_v` and `rows_v`, for choosing the highest.
+    pub(super) fn overall(&self) -> &'static str {
+        match self.values {
+            Values::Numbers | Values::Rates => {
+                "sum(sum_v) OVER (PARTITION BY series) / sum(rows_v) OVER (PARTITION BY series)"
+            }
+            Values::Flags => {
+                "(min(low_v) OVER (PARTITION BY series) + max(high_v) OVER (PARTITION BY series)) / 2"
+            }
+        }
+    }
+
+    /// Rows of `host_id`, `t`, `series`, `low`, `high`, `summed` and `samples`
+    /// between two times, each reading a row of its own. `hosts` narrows them down,
+    /// and is always worked out here.
+    pub(super) fn cells(&self, hosts: &str, (from, to): (Timestamp, Timestamp)) -> String {
+        let scope = format!("{hosts} AND {}", time_between(from - self.lead(), to, "<"));
+        format!(
+            "SELECT host_id, t, series, v AS low, v AS high, v AS summed, toUInt64(1) AS samples
+             FROM ({values}) WHERE t >= {from}",
+            values = self.computed(&scope),
+            from = moment(from),
+        )
+    }
+
+    /// The newest value of each series, across every host, from the table of latest
+    /// readings. However old a reading is, it's the newest there is, so nothing is
+    /// too old to count. What tells a series that's gone from one that's only quiet
+    /// is its run: every entry of a run has the same time, so the series that are
+    /// still there are the ones read at the newest time, for the host or, where the
+    /// metric is read an item at a time, for the host's item. A run with nothing to
+    /// say counts as the newest and has no value. Readings dated after `until` are
+    /// left out, as a clock that's far ahead would otherwise hide everything else.
+    pub(super) fn newest(&self, client: &Client, until: Timestamp) -> Result<Vec<NewestReading>> {
+        let value = match self.values {
+            Values::Numbers => "number",
+            Values::Rates => {
+                "if(number < previous_number, 0, number - previous_number) * 1000.0
+                     / nullIf(dateDiff('millisecond', previous_time, time), 0)"
+            }
+            Values::Flags => "toFloat64(flag)",
+        };
+        // A series with no values is told from one whose first is empty.
+        let item = if self.per_item {
+            ", series[1], empty(series)"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT host_id, {NAME} AS series, time, toFloat64(assumeNotNull(read)) AS value
+             FROM (
+                 SELECT host_id, series AS parts, time, {value} AS read,
+                        max(time) OVER (PARTITION BY host_id {item}) AS run
+                 FROM entry_latest FINAL
+                 WHERE metric = {metric} AND time <= {until}
+             )
+             WHERE time = run AND read IS NOT NULL AND abs(read) <= {LARGEST_VALUE}
+             ORDER BY host_id, series",
+            metric = self.metric,
+            until = moment(until),
+        );
+        let rows: Vec<NewestRow> = wait(client.query_raw(&sql).fetch_all())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| NewestReading {
+                host_id: row.host_id,
+                series: row.series,
+                time: row.time,
+                value: row.value,
+            })
+            .collect())
+    }
+}
