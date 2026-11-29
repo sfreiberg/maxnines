@@ -609,11 +609,10 @@ mod tests {
         #[tokio::test]
         async fn an_action_that_leaves_something_running_ends_when_it_does() {
             let script = "echo restarted; sleep 30 & exit 0";
-            let started = std::time::Instant::now();
             let result = run(&["/bin/sh", "-c", script], &[], 10).await;
+            // Had it waited for what it started, it would have run out of time.
             assert_eq!(result.outcome, ActionOutcome::Succeeded);
             assert_eq!(result.output, "restarted\n");
-            assert!(started.elapsed() < Duration::from_secs(5));
         }
 
         /// What it started can carry on printing where the action's output went,
@@ -680,26 +679,29 @@ mod tests {
         #[tokio::test]
         async fn an_action_that_takes_too_long_is_stopped_with_what_it_printed() {
             let started = Instant::now();
-            // The sleep is a child of the shell, which has to be stopped too.
+            // The sleep is a child of the shell, which has to be stopped too, or
+            // its output would be waited for until it ended. It sleeps far longer
+            // than a busy machine could take to stop it.
             let result = run(
-                &["/bin/sh", "-c", "echo before; sleep 30; echo after"],
+                &["/bin/sh", "-c", "echo before; sleep 600; echo after"],
                 &[],
                 1,
             )
             .await;
             assert_eq!(result.outcome, ActionOutcome::TimedOut);
             assert_eq!(result.output, "before\n");
-            assert!(started.elapsed() < Duration::from_secs(10));
+            assert!(started.elapsed() < Duration::from_secs(300));
         }
 
         #[tokio::test]
         async fn too_much_output_is_cut_without_waiting_for_the_rest() {
             let script = "while :; do echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; done";
-            let started = Instant::now();
-            let result = run(&["/bin/sh", "-c", script], &[], 20).await;
+            let result = run(&["/bin/sh", "-c", script], &[], 120).await;
             assert!(result.truncated);
             assert_eq!(result.output.len(), MAX_ACTION_OUTPUT_BYTES);
-            assert!(started.elapsed() < Duration::from_secs(10));
+            // It ended because nothing more of its output was read, not because
+            // it ran out of time, which it would have had the rest been waited for.
+            assert_eq!(result.outcome, ActionOutcome::Failed);
         }
 
         #[tokio::test]
