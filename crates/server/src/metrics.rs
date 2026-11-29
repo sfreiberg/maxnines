@@ -2862,6 +2862,11 @@ mod tests {
                 .chain(maxnines_checks::descriptions::all())
                 .map(|description| (description.name, description))
                 .collect();
+        // Which collector each is described as being read by.
+        let read_by: HashMap<&str, &str> = maxnines_collectors::descriptions::by_collector()
+            .chain(maxnines_checks::descriptions::by_collector())
+            .flat_map(|(collector, table)| table.iter().map(move |one| (one.name, collector)))
+            .collect();
         // Nothing shared describes what only the server reads.
         for name in described.keys() {
             let prefix = split_metric(name).map(|(prefix, _)| prefix);
@@ -2880,6 +2885,7 @@ mod tests {
                 .get(name)
                 .unwrap_or_else(|| panic!("no collector describes {name}"));
             compared += 1;
+            assert_eq!(read_by[name], metric.collector, "{name}");
             assert_eq!(description.title, metric.title, "{name}");
             let rate = is_rate(&metric.source);
             assert_eq!(description.total, rate, "{name}");

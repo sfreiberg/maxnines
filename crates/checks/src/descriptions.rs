@@ -4,6 +4,8 @@
 
 use maxnines_protocol::descriptions::{Description, Unit};
 
+use maxnines_protocol::templates::work::ACCOUNTS;
+
 use crate::templates::entries::ACCOUNT_DESCRIPTIONS;
 
 /// A check's metrics, each with a series for every check. A check has the ones its
@@ -103,9 +105,20 @@ pub const CHECK: [Description; 41] = [
     .labels(&["check"]),
 ];
 
+/// The collector checks' results are from.
+pub const CHECKS: &str = "checks";
+
 /// Every metric described here, whatever reads it.
 pub fn all() -> impl Iterator<Item = &'static Description> {
     CHECK.iter().chain(&ACCOUNT_DESCRIPTIONS)
+}
+
+/// What's described here by the collector that reads it, as
+/// [`maxnines_collectors::descriptions::by_collector`] has the collectors': checks,
+/// and the accounts databases are read with, which reading templates reads.
+pub fn by_collector() -> impl Iterator<Item = (&'static str, &'static [Description])> {
+    let tables: [(&str, &[Description]); 2] = [(CHECKS, &CHECK), (ACCOUNTS, &ACCOUNT_DESCRIPTIONS)];
+    tables.into_iter()
 }
 
 #[cfg(test)]
@@ -119,6 +132,29 @@ mod tests {
     #[test]
     fn every_description_is_one_a_server_can_show_and_no_metric_has_two() {
         well_described(all());
+    }
+
+    /// Every collector a config rule can name has its metrics described, here or
+    /// with the collectors, and none in both, so a server can group every metric
+    /// by the collector that reads it.
+    #[test]
+    fn every_collector_has_a_table_of_its_metrics() {
+        let here: Vec<&str> = by_collector().map(|(name, _)| name).collect();
+        let collectors: Vec<&str> = maxnines_collectors::descriptions::by_collector()
+            .map(|(name, _)| name)
+            .collect();
+        for name in maxnines_protocol::COLLECTORS {
+            let tables = [&here, &collectors]
+                .iter()
+                .filter(|names| names.contains(&name))
+                .count();
+            assert_eq!(tables, 1, "{name}");
+        }
+        assert_eq!(here, [CHECKS, ACCOUNTS]);
+        assert_eq!(
+            by_collector().map(|(_, table)| table.len()).sum::<usize>(),
+            all().count()
+        );
     }
 
     /// A server shows these beside the collectors', so none can be described by

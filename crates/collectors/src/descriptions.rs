@@ -573,39 +573,49 @@ pub const PHP_FPM: [Description; 9] = [
         .described("How long since the pool started"),
 ];
 
-/// Each collector's table.
-const TABLES: [&[Description]; 25] = [
-    &host::HOST_DESCRIPTIONS,
-    &host::CPU_DESCRIPTIONS,
-    &host::MEMORY_DESCRIPTIONS,
-    &host::DISK_DESCRIPTIONS,
-    &host::NETWORK_DESCRIPTIONS,
-    &counters::COUNTER_DESCRIPTIONS,
-    &time_sync::TIME_SYNC_DESCRIPTIONS,
-    &GPU,
-    &SENSOR,
-    &PROCESS,
-    &TOP,
-    &SYSTEM,
-    &AGENT,
-    &SMART,
-    &RAID,
-    &UPDATES,
-    &SERVICE,
-    &CONTAINER,
-    &FILE,
-    &COMMAND,
-    &CUSTOM,
-    &OPENMETRICS,
-    &APACHE,
-    &NGINX,
-    &PHP_FPM,
+/// Each collector's table, by the collector's name.
+const TABLES: [(&str, &[Description]); 25] = [
+    ("host", &host::HOST_DESCRIPTIONS),
+    ("cpu", &host::CPU_DESCRIPTIONS),
+    ("memory", &host::MEMORY_DESCRIPTIONS),
+    ("disk", &host::DISK_DESCRIPTIONS),
+    ("network", &host::NETWORK_DESCRIPTIONS),
+    ("counters", &counters::COUNTER_DESCRIPTIONS),
+    ("time_sync", &time_sync::TIME_SYNC_DESCRIPTIONS),
+    ("gpu", &GPU),
+    ("sensors", &SENSOR),
+    ("processes", &PROCESS),
+    ("top_processes", &TOP),
+    ("system", &SYSTEM),
+    (AGENT_COLLECTOR, &AGENT),
+    ("smart", &SMART),
+    ("raid", &RAID),
+    ("updates", &UPDATES),
+    ("services", &SERVICE),
+    ("containers", &CONTAINER),
+    ("files", &FILE),
+    ("commands", &COMMAND),
+    ("custom", &CUSTOM),
+    ("openmetrics", &OPENMETRICS),
+    ("apache", &APACHE),
+    ("nginx", &NGINX),
+    ("php_fpm", &PHP_FPM),
 ];
+
+/// The collector that reads the agent's own use of the host, which every agent
+/// runs, so no config rule names it as it does the others.
+pub const AGENT_COLLECTOR: &str = "agent";
 
 /// Every metric a collector here describes, whatever system reads it. Templates'
 /// aren't among them, as each template describes its own.
 pub fn all() -> impl Iterator<Item = &'static Description> {
-    TABLES.into_iter().flatten()
+    TABLES.into_iter().flat_map(|(_, table)| table)
+}
+
+/// Each collector here, by its name, with the metrics it describes, for a server
+/// to group metrics by the collector that reads them.
+pub fn by_collector() -> impl Iterator<Item = (&'static str, &'static [Description])> {
+    TABLES.into_iter()
 }
 
 #[cfg(test)]
@@ -616,5 +626,26 @@ mod tests {
     #[test]
     fn every_description_is_one_a_server_can_show_and_no_metric_has_two() {
         well_described(all());
+    }
+
+    /// Each table is under the name of a collector a config rule can name, or the
+    /// agent's own, and no collector has two. Checks are described with the checks
+    /// themselves, where every collector is looked for.
+    #[test]
+    fn each_table_is_one_collectors_and_every_collector_has_metrics() {
+        let mut names: Vec<&str> = by_collector().map(|(name, _)| name).collect();
+        for (name, table) in by_collector() {
+            let known = maxnines_protocol::COLLECTORS.contains(&name) || name == AGENT_COLLECTOR;
+            assert!(known, "{name} isn't a collector");
+            assert!(!table.is_empty(), "{name}");
+        }
+        names.sort_unstable();
+        let mut once = names.clone();
+        once.dedup();
+        assert_eq!(names, once);
+        assert_eq!(
+            by_collector().map(|(_, table)| table.len()).sum::<usize>(),
+            all().count()
+        );
     }
 }
