@@ -71,8 +71,8 @@ is a metric of its own, by the name in the Chart column.
 | `dns_secs` | **DNS lookup time** | Looking up the target's name, or asking the DNS server, for a DNS check |
 | `connect_secs` | **Connection time** | Opening the TCP connection, once the address is known, and nothing after it: no TLS, greeting or signing in |
 | `tls_secs` | **TLS handshake time** | The TLS handshake, for a website, a certificate, and mail, FTP, LDAP and the rest over TLS |
-| `first_byte_secs` | **Time to first byte** | A website: from sending the request to the answer starting |
-| `download_secs` | **Download time** | A website: reading the rest of the page |
+| `first_byte_secs` | **Time to first byte** | A website, and a UniFi console's first answer: from sending the request to the answer starting |
+| `download_secs` | **Download time** | A website, and a UniFi console's first answer: reading the rest of it |
 | `search_secs` | **Directory search time** | LDAP, signed in: reading the entry the directory's data starts at |
 | `round_trip_secs` | **Test message round trip** | MQTT: a test message going to the broker and coming back |
 | `response_secs` | **Check response time** | The whole check, when it worked, signing in included |

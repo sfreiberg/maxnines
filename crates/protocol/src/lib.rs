@@ -811,16 +811,17 @@ impl CheckKind {
     pub fn reports(self) -> &'static [&'static str] {
         const WEBSITE: &[&str] = &[
             "domain_days_left",
+            "content_length",
             "first_byte_secs",
             "download_secs",
-            "content_length",
             "status",
         ];
         match self {
             Self::Http => WEBSITE,
-            // What a website reports but its domain's, as a console's address is
-            // only ever looked at for what it answers.
-            Self::Unifi => &WEBSITE[1..],
+            // What the request it times says, which is its first, for what
+            // version the console runs: how long the answer took and its status.
+            // It never looks at a page, so it has no size to give, nor a domain.
+            Self::Unifi => &WEBSITE[2..],
             Self::Dns => &["records"],
             Self::Ping => &[
                 "packet_loss_percent",

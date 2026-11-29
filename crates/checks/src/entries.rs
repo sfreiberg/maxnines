@@ -62,11 +62,19 @@ impl Kinds {
     }
 }
 
+/// Every kind that reaches something, and so looks its name up, which a
+/// heartbeat doesn't: it's pinged.
+const REACHES: Kinds = Kinds::Except(&[CheckKind::Heartbeat]);
 /// Every kind that opens a connection of its own, which looking up a name and
 /// pinging don't.
-const CONNECTS: Kinds = Kinds::Except(&[CheckKind::Dns, CheckKind::Ping]);
+const CONNECTS: Kinds = Kinds::Except(&[CheckKind::Dns, CheckKind::Ping, CheckKind::Heartbeat]);
 /// Every kind that can use TLS, and so reads a certificate.
-const SECURED: Kinds = Kinds::Except(&[CheckKind::Tcp, CheckKind::Dns, CheckKind::Ping]);
+const SECURED: Kinds = Kinds::Except(&[
+    CheckKind::Tcp,
+    CheckKind::Dns,
+    CheckKind::Ping,
+    CheckKind::Heartbeat,
+]);
 /// Every kind that talks to the server it reaches in that server's own protocol,
 /// and so can sign in to it or read what version it is.
 const SIGNS_IN: Kinds = Kinds::Except(&[
@@ -75,6 +83,7 @@ const SIGNS_IN: Kinds = Kinds::Except(&[
     CheckKind::Tls,
     CheckKind::Dns,
     CheckKind::Ping,
+    CheckKind::Heartbeat,
 ]);
 /// The kinds that ask whether TLS is offered without signing in.
 const OFFERS_TLS: Kinds = Kinds::Only(&[
@@ -85,6 +94,11 @@ const OFFERS_TLS: Kinds = Kinds::Only(&[
     CheckKind::Ftp,
     CheckKind::Ldap,
 ]);
+/// The kinds that make a web request and time its answer: a website's, and a
+/// UniFi console's, of the first thing it's asked, which is its version.
+const REQUESTS: Kinds = Kinds::Only(&[CheckKind::Http, CheckKind::Unifi]);
+/// What only a website's check does: it reads the page it's given, and looks up
+/// its domain's registration. A UniFi check reads lists, not a page.
 const HTTP: Kinds = Kinds::Only(&[CheckKind::Http]);
 const DNS: Kinds = Kinds::Only(&[CheckKind::Dns]);
 const PING: Kinds = Kinds::Only(&[CheckKind::Ping]);
@@ -101,7 +115,7 @@ const CHECK_FIELDS: [(&str, &str, Kinds); 40] = [
     ("check.kind", "kind", Kinds::Every),
     ("check.error", "error", Kinds::Every),
     ("check.response", "response_secs", Kinds::Every),
-    ("check.dns", "dns_secs", Kinds::Every),
+    ("check.dns", "dns_secs", REACHES),
     ("check.connect", "connect_secs", CONNECTS),
     ("check.tls", "tls_secs", SECURED),
     ("check.tls_version", "tls_version", SECURED),
@@ -113,12 +127,12 @@ const CHECK_FIELDS: [(&str, &str, Kinds); 40] = [
     ("check.tls_offered", "tls_offered", OFFERS_TLS),
     ("check.server_version", "server_version", SIGNS_IN),
     ("check.signed_in", "signed_in", SIGNS_IN),
-    ("check.first_byte", "first_byte_secs", HTTP),
-    ("check.download", "download_secs", HTTP),
-    ("check.status", "status", HTTP),
-    ("check.protocol", "protocol", HTTP),
+    ("check.first_byte", "first_byte_secs", REQUESTS),
+    ("check.download", "download_secs", REQUESTS),
+    ("check.status", "status", REQUESTS),
+    ("check.protocol", "protocol", REQUESTS),
     ("check.size", "content_length", HTTP),
-    ("check.compressed", "compressed", HTTP),
+    ("check.compressed", "compressed", REQUESTS),
     ("check.regex_matched", "regex_matched", HTTP),
     ("check.domain_days", "domain_days_left", HTTP),
     ("check.domain_expires_at", "domain_expires_at", HTTP),
@@ -343,6 +357,75 @@ mod tests {
         }
         each_is_for_a_series(&read);
         each_is_as_described(&read);
+    }
+
+    /// What the server's own kinds of check say: a UniFi console's is what its
+    /// first request found, without a page's size or a domain, and a heartbeat
+    /// reaches nothing, so it has nothing of a connection.
+    #[test]
+    fn a_unifi_check_has_its_requests_metrics_and_a_heartbeat_none_of_a_connection() {
+        let console = Check::new("network", CheckKind::Unifi, "https://192.0.2.1");
+        let heartbeat = Check::new("backup", CheckKind::Heartbeat, "");
+        let output = json!([timed_out_report(&console), failed_report(&heartbeat, BROKE)]);
+        let read = entries(rows(&output), time());
+        let metrics = |check: &str| -> Vec<String> {
+            let said = said_of(&read, check).into_iter();
+            said.map(|(metric, _)| metric).collect()
+        };
+        assert_eq!(
+            metrics("network"),
+            [
+                "check.up",
+                "check.kind",
+                "check.error",
+                "check.response",
+                "check.dns",
+                "check.connect",
+                "check.tls",
+                "check.tls_version",
+                "check.cert_valid",
+                "check.hostname_valid",
+                "check.cert_valid_from",
+                "check.cert_valid_until",
+                "check.cert_days",
+                "check.server_version",
+                "check.signed_in",
+                "check.first_byte",
+                "check.download",
+                "check.status",
+                "check.protocol",
+                "check.compressed",
+            ]
+        );
+        assert_eq!(
+            metrics("backup"),
+            ["check.up", "check.kind", "check.error", "check.response"]
+        );
+        each_is_for_a_series(&read);
+        each_is_as_described(&read);
+    }
+
+    /// The server asks a check's page for only what its kind reports, by the
+    /// fields [`CheckKind::reports`] names, so what's said here of each of those
+    /// fields has to be for the same kinds.
+    #[test]
+    fn each_kind_says_the_metrics_of_the_fields_it_reports() {
+        let own: Vec<&str> = CheckKind::KNOWN
+            .iter()
+            .flat_map(|kind| kind.reports().iter().copied())
+            .collect();
+        for (metric, field, kinds) in &CHECK_FIELDS {
+            if !own.contains(field) {
+                continue;
+            }
+            for kind in CheckKind::KNOWN {
+                assert_eq!(
+                    kinds.has(Some(kind)),
+                    kind.reports().contains(field),
+                    "{metric} {kind:?}"
+                );
+            }
+        }
     }
 
     #[test]
