@@ -142,16 +142,11 @@ impl Drop for ActionsGuard<'_> {
 }
 
 async fn handle(mut socket: WebSocket, source: IpAddr, state: AppState) {
-    let handshake = timeout(state.heartbeat.timeout, greet(&mut socket, source, &state));
-    let agent = match handshake.await {
-        Ok(Ok(Some(agent))) => agent,
-        Ok(Ok(None)) => return,
-        Ok(Err(error)) => {
+    let agent = match greet(&mut socket, source, &state).await {
+        Ok(Some(agent)) => agent,
+        Ok(None) => return,
+        Err(error) => {
             warn!(%source, error = format!("{error:#}"), "handshake failed");
-            return;
-        }
-        Err(_) => {
-            warn!(%source, "handshake timed out");
             return;
         }
     };
@@ -211,9 +206,12 @@ async fn authenticate(
     };
     send(socket, &challenge).await?;
 
-    let message = socket
-        .recv()
+    // Only the wait for the agent is limited. The server's own database work that
+    // follows takes what it takes: cutting it short would only have the agent
+    // connect again and ask it all over, adding to whatever made it slow.
+    let message = timeout(state.heartbeat.timeout, socket.recv())
         .await
+        .context("no hello in time")?
         .context("connection closed before hello")?
         .context("reading hello")?;
     let Message::Text(text) = message else {
