@@ -1054,9 +1054,59 @@ erDiagram
     rollup_redo {
         datetime hour "its start"
     }
+    entry_metrics {
+        string metric "the metric's whole name, like cpu.usage"
+        string kind "int, float, flag or text"
+    }
+    entry_numbers {
+        string metric
+        string host_id
+        array series "its values in order, like a disk's mount point"
+        datetime time
+        double value
+    }
+    entry_flags {
+        string metric
+        string host_id
+        array series
+        datetime time
+        bool value
+    }
+    entry_texts {
+        string metric
+        string host_id
+        array series
+        datetime time
+        string value "NULL when it stopped"
+    }
+    entry_latest {
+        string host_id
+        string metric
+        array series
+        datetime time "when it was last read"
+        double number "NULL unless it's a number"
+        bool flag "NULL unless it's a yes or no"
+        string text "NULL unless it's text"
+        datetime previous_time "when the number before it was read"
+        double previous_number
+    }
 ```
 
 `series` lists what exists, to limit what a host can create without reading the
 samples, and `reports` says when each host last reported. A sample holding only the
 server's reading of an agent's clock isn't a report, as that's saved whether or not
 anything the agent sends is. `schema_migrations` records the migrations that have run.
+
+The `entry_` tables hold what's sent as entries, as DuckDB's do, and take over from
+the tables above, whose names they get once those are gone. A series is an
+`Array(String)` of its values in order on every row. `entry_metrics` says what kind
+each metric is, which is whatever its first value was: a number that's had a
+fraction has a row for `int` and one for `float`, and is a float. Numbers and
+yes-or-nos, which are a real `Bool`, are kept every time they're read, and text only
+when it changes. `entry_latest` has the latest reading of every series, in the
+column for its kind, or in none of them when its run had nothing to say, with the
+number read before it. It's a `ReplacingMergeTree` by `time`: a series' row is
+written again whenever its latest reading changes, and the newest is the one kept,
+so a reading that arrives late never replaces a newer one. It's also the list of
+series there are, which is what limits how many a host can make. Errors aren't kept
+in the metrics store.

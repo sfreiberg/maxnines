@@ -3,6 +3,8 @@
 //! nothing and works best without joins. It sorts and drops repeated samples itself
 //! when it merges, so the only upkeep is rolling up and deleting what's too old.
 
+mod entries;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -138,6 +140,74 @@ const MIGRATIONS: &[(&str, &[&str])] = &[(
         "CREATE TABLE IF NOT EXISTS rollup_redo (hour DateTime64(3, 'UTC'))
          ENGINE = ReplacingMergeTree
          ORDER BY hour",
+        // What's said as entries, one reading of one metric for one series at a time,
+        // in tables of its own until the ones above for collectors' output are gone,
+        // when these take their names. A series is its values in order, which is all
+        // there is to tell it by.
+        //
+        // What each metric's values are, int, float, flag or text, which is whatever
+        // its first one was. A number that's had a fraction has a row for each, and is
+        // a float.
+        "CREATE TABLE IF NOT EXISTS entry_metrics (
+             metric String,
+             kind   String
+         )
+         ENGINE = ReplacingMergeTree
+         ORDER BY (metric, kind)",
+        // Numbers as they were sent, at the time each was read. A running total is
+        // kept as the total, and its rate is worked out when it's read.
+        "CREATE TABLE IF NOT EXISTS entry_numbers (
+             metric  String,
+             host_id String,
+             series  Array(String),
+             time    DateTime64(3, 'UTC') CODEC(Delta, ZSTD(1)),
+             value   Float64 CODEC(Gorilla, ZSTD(1))
+         )
+         ENGINE = ReplacingMergeTree
+         PARTITION BY toStartOfMonth(time)
+         ORDER BY (metric, toStartOfHour(time), host_id, series, time)",
+        // Yes or no.
+        "CREATE TABLE IF NOT EXISTS entry_flags (
+             metric  String,
+             host_id String,
+             series  Array(String),
+             time    DateTime64(3, 'UTC') CODEC(Delta, ZSTD(1)),
+             value   Bool
+         )
+         ENGINE = ReplacingMergeTree
+         PARTITION BY toStartOfMonth(time)
+         ORDER BY (metric, toStartOfHour(time), host_id, series, time)",
+        // Text, only when it changes. Nothing means it stopped.
+        "CREATE TABLE IF NOT EXISTS entry_texts (
+             metric  String,
+             host_id String,
+             series  Array(String),
+             time    DateTime64(3, 'UTC') CODEC(Delta, ZSTD(1)),
+             value   Nullable(String)
+         )
+         ENGINE = ReplacingMergeTree
+         PARTITION BY toStartOfMonth(time)
+         ORDER BY (host_id, metric, series, time)",
+        // The latest reading of each series: when it was read, and its value in the
+        // column for its kind, or in none of them when its run had nothing to say. A
+        // number has the one read before it too, so the latest rate of a running total
+        // takes one row to work out. It's written again whenever it changes, and the
+        // row with the newest time is the one kept, so a reading that arrives late
+        // can't replace a newer one. It's also the list of series there are, which is
+        // what limits how many a host can make.
+        "CREATE TABLE IF NOT EXISTS entry_latest (
+             host_id         String,
+             metric          String,
+             series          Array(String),
+             time            DateTime64(3, 'UTC'),
+             number          Nullable(Float64),
+             flag            Nullable(Bool),
+             text            Nullable(String),
+             previous_time   Nullable(DateTime64(3, 'UTC')),
+             previous_number Nullable(Float64)
+         )
+         ENGINE = ReplacingMergeTree(time)
+         ORDER BY (host_id, metric, series)",
     ],
 )];
 
@@ -211,6 +281,7 @@ struct Rows {
     reports: Vec<ReportRow>,
     /// How to take back what was remembered, if writing these fails.
     undo: Vec<Undo>,
+    entries: entries::Rows,
 }
 
 /// Something remembered for a batch that may never reach the database.
@@ -248,6 +319,8 @@ struct Memory {
     /// for noticing when one stops being reported.
     text_series: HashMap<(String, String), HashMap<u64, TextSeries>>,
     over_limit: HashSet<String>,
+    /// The same for what's said as entries, which has tables of its own.
+    entries: entries::Memory,
 }
 
 #[derive(Clone)]
@@ -321,11 +394,11 @@ impl Memory {
     fn add_sample(&mut self, new: &NewSample, rows: &mut Rows) -> Result<()> {
         let time = new.time;
         anyhow::ensure!(can_store(time), "a sample's time is out of range");
-        // Entries aren't stored yet, and nothing sends them.
-        let Said::Collected(metrics) = &new.said else {
-            return Ok(());
-        };
         let host = new.host_id.as_str();
+        let metrics = match &new.said {
+            Said::Collected(metrics) => metrics,
+            Said::Entries(entries) => return self.entries.add(host, entries, &mut rows.entries),
+        };
         // The server's reading of an agent's clock is saved whether or not anything
         // the agent sends is, so it doesn't say the host reported.
         let from_host = metrics
@@ -429,8 +502,9 @@ impl Memory {
 
 impl Memory {
     /// Latest first, so that things end up as they started.
-    fn take_back(&mut self, undo: Vec<Undo>) {
-        for step in undo.into_iter().rev() {
+    fn take_back(&mut self, rows: Rows) {
+        self.entries.take_back(rows.entries);
+        for step in rows.undo.into_iter().rev() {
             match step {
                 Undo::Series { host, print } => {
                     if let Some(known) = self.series.get_mut(&host) {
@@ -540,6 +614,7 @@ async fn load_memory(client: &Client) -> Result<Memory> {
             .or_default()
             .insert(print, series);
     }
+    memory.entries = entries::Memory::load(client).await?;
     Ok(memory)
 }
 
@@ -736,7 +811,8 @@ impl ClickHouseStore {
         self.insert("series", &rows.series).await?;
         self.insert("texts", &rows.texts).await?;
         self.insert("samples", &rows.samples).await?;
-        self.insert("reports", &rows.reports).await
+        self.insert("reports", &rows.reports).await?;
+        self.write_entries(&rows.entries).await
     }
 }
 
@@ -968,7 +1044,7 @@ impl Store for ClickHouseStore {
         let mut rows = Rows::default();
         for new in samples {
             if let Err(error) = self.memory.add_sample(new, &mut rows) {
-                self.memory.take_back(rows.undo);
+                self.memory.take_back(rows);
                 return Err(error);
             }
         }
@@ -978,7 +1054,7 @@ impl Store for ClickHouseStore {
         if !late.is_empty() {
             let redo: Vec<RedoRow> = late.iter().map(|hour| RedoRow { hour: *hour }).collect();
             if let Err(error) = wait(self.insert("rollup_redo", &redo)) {
-                self.memory.take_back(rows.undo);
+                self.memory.take_back(rows);
                 return Err(error);
             }
             self.redo.extend(late);
@@ -986,7 +1062,7 @@ impl Store for ClickHouseStore {
         let result = wait(self.write_rows(&rows));
         if result.is_err() {
             // None of it may have reached the database, so it all has to go again.
-            self.memory.take_back(rows.undo);
+            self.memory.take_back(rows);
         }
         result
     }
@@ -1788,7 +1864,7 @@ mod tests {
     /// A name of its own for every test, as tests run at the same time. Process IDs
     /// come round again and databases are left behind, so it has when this run
     /// started in it too, or a later run could find an old run's rows.
-    fn new_database() -> String {
+    pub(super) fn new_database() -> String {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         static RUN: std::sync::LazyLock<i64> =
             std::sync::LazyLock::new(|| crate::times::now().timestamp());
@@ -1796,7 +1872,7 @@ mod tests {
         format!("test_{}_{}_{next}", *RUN, std::process::id())
     }
 
-    fn opened(database: &str) -> TestStore {
+    pub(super) fn opened(database: &str) -> TestStore {
         ClickHouseStore::open(&url(), database, None, None, Retention::KEEP_EVERYTHING).unwrap()
     }
 
