@@ -69,6 +69,8 @@ erDiagram
     templates ||--o{ template_notices : "notes"
     templates ||--o{ template_queries : "queries"
     hosts ||--o{ template_errors : "goes wrong reading"
+    hosts ||--o{ metric_errors : "goes wrong reading"
+    metric_errors ||--o{ metric_error_series : "for the series"
     templates ||--o{ template_errors : "goes wrong in"
     template_queries ||--o{ template_fills : "fills"
     template_fills ||--o{ template_fill_versions : "by version"
@@ -279,6 +281,19 @@ erDiagram
         string part "connecting, account, or a part such as query sessions"
         text message
         timestamp since "when it first said this"
+    }
+    metric_errors {
+        int id PK
+        string host_id FK
+        string metric "its full name, as postgres.lag; one row to a host, metric and series, kept so by the server"
+        text message
+        timestamp since "when it first said this"
+    }
+    metric_error_series {
+        int id PK
+        int error_id FK
+        int position "where it comes among the series' parts, from 0, unique with error_id"
+        string value "one part of the series, as it was sent"
     }
     template_queries {
         int id PK
@@ -749,6 +764,7 @@ erDiagram
 | `templates` | What MaxNines watches for in something it monitors: by `origin`, the built-in ones, which the server writes each time it starts, imported ones, which importing a newer version rewrites the same way, and people's own. HCL is only how they come in and go out. A deleted one is kept, marked by `deleted_at`, as its rules point at it |
 | `template_renames`, `template_services`, `template_counter_sets`, `template_registry_values`, `template_query_labels`, `template_query_columns`, `template_discovery_columns`, `template_counters_excludes`, `template_counters_groups`, `template_metric_states` | The short lists and maps of a template and its parts, a row to an item, in order by `position`, written over the rows they have by the item's name as the parts are. A copy of a part brings its items with it, so they have no `replaces_id` of their own. None of a template is kept as JSON |
 | `template_errors` | What's going wrong reading each template for each database a host reads, or on the host with an empty `database_name`: a row to each thing that went wrong last time, by `part`, with the `message` the database or Windows gave and `since`, when it first said it. Agents, and the server for hosts with no agent, say it whenever it changes, and what they say replaces what was kept for that template and database, so only what's wrong now is kept; the same message keeps its `since`. A sample older than one already said of the same template and database, as one an agent kept while away, is let go. It's forgotten with what discovery found when the host no longer reads the template there, and goes with its host or template |
+| `metric_errors`, `metric_error_series` | What's going wrong reading each host's metrics: a row to each series of a metric whose newest reading was an error, with the `message` it gave and `since`, when it first said it. The series is the error's rows in `metric_error_series`, one to a part in order by `position`, and none for a metric with one series. An error can have fewer parts than its metric has labels, and is then every series' that starts with them: a query that failed knows its database and not the rows it didn't get. A row is added when something starts going wrong, rewritten when it says something else, and deleted when a newer reading has no error, so only what's wrong now is kept. No index can keep a host to one row for a metric and series, as the series is rows of its own, so the server does: it writes one host's changes one lot at a time, each row in place of any there for its metric and series, in one transaction. They go with their host |
 | `template_discoveries`, `template_registry_reads`, `template_notices`, `template_queries`, `template_fills`, `template_fill_versions`, `template_counters`, `template_metrics` | A template's parts, one row to a block or entry, each with its key as the HCL has it and its `position` among the others. A save, an import or a start writes each part over the row with its key, within its template, query, counters or fill, so a row keeps its `id` while its part is there, and only the rows of parts that are gone are deleted. A fill's versions are matched by `version`, and a part given another key is a new part. They go with their template, query, counters or fill. Each has a `replaces_id` for someone's own copy of a built-in or imported template's part, as alert rules have. A copy of a discover block, query or counters block is a second row, with the rows of its own fills, versions, metrics and items, whose `replaces_id` points at the template's own, used in its place until it's reset; `original_changed_at` on it says when a newer version changed the part it copies, and a part a newer version drops takes its copy with it. Whether a query or counters block is on is only ever the template's own row's `enabled` and `enabled_choice`, which a newer version never writes |
 | `alerts` | Every alert, open or resolved. Its rule's name and its host's are read from them, so it shows what they're called now. A host's alerts go with it |
 | `alert_rule_actions` | The actions each rule runs on an alert's host, and when in the alert's life |

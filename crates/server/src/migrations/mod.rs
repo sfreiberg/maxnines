@@ -1320,6 +1320,78 @@ impl MigrationTrait for CreateTables {
             None,
         )
         .await?;
+        // What's going wrong reading each metric on each host: a row to each series
+        // whose newest reading was an error, with what it said and since when it's
+        // said it. The series is in a table of its own, a row to a part, as one has
+        // as many parts as its metric has labels, so no index here can keep a host
+        // to one row for a metric and series: the server does, as it writes them.
+        manager
+            .create_table(
+                Table::create()
+                    .table(MetricErrors::Table)
+                    .col(id(MetricErrors::Id))
+                    .col(
+                        ColumnDef::new(MetricErrors::HostId)
+                            .string_len(32)
+                            .not_null(),
+                    )
+                    .col(exact_text(backend, MetricErrors::Metric, 255).not_null())
+                    .col(ColumnDef::new(MetricErrors::Message).text().not_null())
+                    .col(moment(backend, MetricErrors::Since).not_null())
+                    .foreign_key(
+                        ForeignKey::create()
+                            .name("fk_metric_errors_host_id")
+                            .from(MetricErrors::Table, MetricErrors::HostId)
+                            .to(Hosts::Table, Hosts::Id)
+                            .on_delete(ForeignKeyAction::Cascade),
+                    )
+                    .to_owned(),
+            )
+            .await?;
+        index_of(
+            manager,
+            Plain,
+            "idx_metric_errors_host_metric",
+            "metric_errors",
+            "host_id, metric",
+            None,
+        )
+        .await?;
+        manager
+            .create_table(
+                Table::create()
+                    .table(MetricErrorSeries::Table)
+                    .col(id(MetricErrorSeries::Id))
+                    .col(
+                        ColumnDef::new(MetricErrorSeries::ErrorId)
+                            .big_integer()
+                            .not_null(),
+                    )
+                    .col(
+                        ColumnDef::new(MetricErrorSeries::Position)
+                            .integer()
+                            .not_null(),
+                    )
+                    .col(exact_text(backend, MetricErrorSeries::Value, 512).not_null())
+                    .foreign_key(
+                        ForeignKey::create()
+                            .name("fk_metric_error_series_error_id")
+                            .from(MetricErrorSeries::Table, MetricErrorSeries::ErrorId)
+                            .to(MetricErrors::Table, MetricErrors::Id)
+                            .on_delete(ForeignKeyAction::Cascade),
+                    )
+                    .to_owned(),
+            )
+            .await?;
+        index_of(
+            manager,
+            Unique,
+            "idx_metric_error_series_error_position",
+            "metric_error_series",
+            "error_id, position",
+            None,
+        )
+        .await?;
         // A rule is only ever marked deleted, as its alerts keep it, and its name is
         // used once among those that aren't. A template's alert is a rule, which for
         // a built-in template belongs to the server: someone changing it makes a copy
@@ -2616,6 +2688,25 @@ enum TemplateErrors {
     Part,
     Message,
     Since,
+}
+
+#[derive(Iden)]
+enum MetricErrors {
+    Table,
+    Id,
+    HostId,
+    Metric,
+    Message,
+    Since,
+}
+
+#[derive(Iden)]
+enum MetricErrorSeries {
+    Table,
+    Id,
+    ErrorId,
+    Position,
+    Value,
 }
 
 #[derive(Iden)]

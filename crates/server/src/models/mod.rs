@@ -37,6 +37,9 @@ mod location_rule;
 mod location_rules;
 mod maintenance_window;
 mod maintenance_windows;
+mod metric_error;
+mod metric_error_series;
+mod metric_errors;
 mod metrics_page;
 mod metrics_pages;
 mod notification;
@@ -226,7 +229,10 @@ pub struct Database {
     connection: DatabaseConnection,
     /// Two connections using one agent's key mustn't both update its facts at once,
     /// or each would close the same facts and add its own.
-    facts_locks: FactLocks,
+    facts_locks: HostLocks,
+    /// What's going wrong reading a host's metrics is written one lot at a time,
+    /// which is what keeps it to one row for a metric and series.
+    metric_error_locks: HostLocks,
     /// The metrics there are, made again whenever templates change.
     catalog: SharedCatalog,
     /// The templates as they run, with which hosts each is for, made again with
@@ -249,19 +255,20 @@ type DiscoveredCache = Arc<
     )>,
 >;
 
-/// A lock for each host whose facts are being saved, kept only while they are.
+/// A lock for each host that something is being saved for, kept only while it is.
 #[derive(Clone, Default)]
-struct FactLocks(Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>);
+struct HostLocks(Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>);
 
-impl FactLocks {
+impl HostLocks {
     fn locks(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Mutex<()>>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Waits for anything else saving this host's facts, then holds them until dropped.
-    async fn lock(&self, host_id: &str) -> FactLock {
+    /// Waits for anything else saving the same for this host, then holds it until
+    /// dropped.
+    async fn lock(&self, host_id: &str) -> HostLock {
         let host = self.locks().entry(host_id.to_string()).or_default().clone();
-        FactLock {
+        HostLock {
             locks: self.clone(),
             host_id: host_id.to_string(),
             held: Some(host.lock_owned().await),
@@ -269,13 +276,13 @@ impl FactLocks {
     }
 }
 
-struct FactLock {
-    locks: FactLocks,
+struct HostLock {
+    locks: HostLocks,
     host_id: String,
     held: Option<OwnedMutexGuard<()>>,
 }
 
-impl Drop for FactLock {
+impl Drop for HostLock {
     /// Forgets the host's lock once nobody else holds or waits for it.
     fn drop(&mut self) {
         let mut locks = self.locks.locks();
@@ -329,7 +336,8 @@ impl Database {
             .context("updating the database schema")?;
         let database = Self {
             connection,
-            facts_locks: FactLocks::default(),
+            facts_locks: HostLocks::default(),
+            metric_error_locks: HostLocks::default(),
             catalog: SharedCatalog::default(),
             templates: SharedTemplates::default(),
             template_changes: Arc::new(tokio::sync::watch::Sender::new(0)),
