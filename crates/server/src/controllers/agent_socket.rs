@@ -38,7 +38,7 @@ use crate::presence::Presence;
 use crate::registration::Admission;
 use crate::store::{NewSample, Said, WriterCommand, can_store};
 use crate::templates::values::{LastSent, strip_queries, work_out};
-use crate::templates::work::{forget_unread, keep_read, keep_read_errors};
+use crate::templates::work::{forget_unread, keep_read, keep_read_errors, no_longer_awaited};
 use crate::times::{self, Timestamp};
 
 /// Far more than real facts need, so one agent can't fill the database.
@@ -517,6 +517,7 @@ async fn do_jobs(
     let mut sent = SentConfig {
         version: None,
         work: sent_work,
+        errors_changed: errors_changed.clone(),
     };
     let mut known_boot = None;
     // When what's going wrong was last said of each template and database, as
@@ -636,6 +637,8 @@ async fn send_config(
     state: &AppState,
     sent: &mut SentConfig,
 ) {
+    // When what the agent reads for its templates was made, if this changes it.
+    let made_at = times::now();
     let mut resolved = match state.config_for(&agent.id).await {
         Ok(resolved) => resolved,
         Err(error) => {
@@ -671,7 +674,17 @@ async fn send_config(
         Ok(text) => {
             if configs.send(text).await.is_ok() {
                 sent.version = Some(resolved.version);
-                *sent.work.lock().unwrap_or_else(PoisonError::into_inner) = Sent { work, facts };
+                let over = {
+                    let mut held = sent.work.lock().unwrap_or_else(PoisonError::into_inner);
+                    let over = no_longer_awaited(&held.work, &work, made_at);
+                    *held = Sent { work, facts };
+                    over
+                };
+                // Nothing the agent runs now says why these waited is over, so
+                // it's said here, and written with whatever else has changed.
+                if state.metric_errors.said(&agent.id, &over) {
+                    sent.errors_changed.notify_one();
+                }
             }
         }
         Err(error) => warn!(id = agent.id, %error, "encoding config failed"),
@@ -709,6 +722,8 @@ struct Sent {
 struct SentConfig {
     version: Option<String>,
     work: SentWork,
+    /// Told when what's going wrong reading the agent's metrics has changed.
+    errors_changed: Arc<Notify>,
 }
 
 /// A bad message is logged and skipped rather than ending the connection. Returns a

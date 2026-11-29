@@ -262,3 +262,190 @@ async fn what_goes_wrong_is_kept_whole_or_not_at_all() {
         .collect();
     assert_eq!(kept, [("query orders", "first", first)]);
 }
+
+/// A template whose `standbys` query waits for discovery to say the database's
+/// role, so while discovery has found nothing, `lag` and `slots` wait for it.
+const WAITING: &str = r#"template "stock" {
+  name     = "Stock"
+  database = "postgres"
+  discover "server" {
+    sql = "SELECT 'primary' AS role"
+  }
+  query "orders" {
+    sql = "SELECT count(*) AS waiting FROM orders"
+  }
+  query "standbys" {
+    when = "role == 'primary'"
+    sql  = "SELECT 1 AS lag, 2 AS slots"
+  }
+}"#;
+
+/// What's going wrong reading a host's metrics, as each metric, the first part of
+/// its series, and why.
+type Wrong = Vec<(String, String, String)>;
+
+/// Waits until what's kept as going wrong reading `host`'s metrics is as `wanted`
+/// says.
+async fn wait_for_metric_errors(
+    database: &crate::models::Database,
+    host: &str,
+    wanted: impl Fn(&Wrong) -> bool,
+) -> Wrong {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let kept: Wrong = database
+            .metric_errors(host)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|error| {
+                let of = error.series.first().cloned().unwrap_or_default();
+                (error.metric, of, error.message)
+            })
+            .collect();
+        if wanted(&kept) {
+            return kept;
+        }
+        assert!(std::time::Instant::now() < deadline, "{kept:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// A sample that says discovery couldn't run on these databases, at `time`, as
+/// an agent says it: why, on each metric that waits for it.
+fn never_discovered(time: Timestamp, databases: &[&str], metrics: &[&str]) -> AgentMessage {
+    use maxnines_protocol::entries::Reading;
+
+    let why = || Reading::Error("permission denied".to_string());
+    let said = databases
+        .iter()
+        .flat_map(|database| {
+            metrics
+                .iter()
+                .map(move |metric| super::entries::entry(metric, &[database], time, why()))
+        })
+        .collect();
+    super::entries::entries(time, said)
+}
+
+/// A sample that says something else is going wrong, now, which is kept once
+/// everything sent before it has been taken.
+fn something_else(time: Timestamp) -> AgentMessage {
+    use maxnines_protocol::entries::Reading;
+
+    let why = Reading::Error("apt is locked".to_string());
+    let said = vec![super::entries::entry("updates.pending", &[], time, why)];
+    super::entries::entries(time, said)
+}
+
+/// A host with an agent that reads [`WAITING`] for its databases `a` and `b`,
+/// where discovery has never worked, which is said of both.
+async fn waiting_for_discovery(server: &TestServer) -> (Identity, Client, i64, Timestamp) {
+    let host = identity();
+    let mut client = server.connect_approved(&host, "db-1").await;
+    TestServer::next_config(&mut client).await;
+    let facts = AgentMessage::Facts {
+        facts: json!({ "agent": { "databases": { "a": "postgres", "b": "postgres" } } }),
+    };
+    send(&mut client, &facts).await;
+    server.wait_for_facts(&host.id(), 1).await;
+    let database = &server.state.database;
+    let template = crate::templates::load(WAITING, &json!({}), &database.catalog()).unwrap();
+    let id = database
+        .create_template(&template, crate::times::now())
+        .await
+        .unwrap();
+    let (_, config) = TestServer::next_config(&mut client).await;
+    for work in &config.templates {
+        assert_eq!(work.awaiting, ["lag", "slots"], "{work:?}");
+    }
+
+    let time = crate::times::now() - TimeDelta::seconds(10);
+    let failed = never_discovered(time, &["a", "b"], &["stock.lag", "stock.slots"]);
+    send(&mut client, &failed).await;
+    wait_for_metric_errors(database, &host.id(), |kept| kept.len() == 4).await;
+    (host, client, id, time)
+}
+
+fn wrong(metric: &str, database: &str, why: &str) -> (String, String, String) {
+    (metric.to_string(), database.to_string(), why.to_string())
+}
+
+#[tokio::test]
+async fn why_metrics_waited_for_discovery_is_over_once_nothing_reads_them_there() {
+    let server = start_with_metrics().await;
+    let (host, mut client, id, time) = waiting_for_discovery(&server).await;
+    let database = &server.state.database;
+
+    // A database the host no longer has is no longer read, and nothing that runs
+    // says so.
+    let fewer = AgentMessage::Facts {
+        facts: json!({ "agent": { "databases": { "a": "postgres" } } }),
+    };
+    send(&mut client, &fewer).await;
+    TestServer::next_config(&mut client).await;
+    let kept = wait_for_metric_errors(database, &host.id(), |kept| kept.len() == 2).await;
+    assert_eq!(
+        kept,
+        [
+            wrong("stock.lag", "a", "permission denied"),
+            wrong("stock.slots", "a", "permission denied"),
+        ]
+    );
+
+    // Discovery never worked, and the template is taken away.
+    assert!(
+        database
+            .delete_template(id, crate::times::now())
+            .await
+            .unwrap()
+    );
+    TestServer::next_config(&mut client).await;
+    wait_for_metric_errors(database, &host.id(), |kept| kept.is_empty()).await;
+
+    // What the agent kept from before then, sent now, brings none of it back.
+    let late = time + TimeDelta::seconds(1);
+    let kept_back = never_discovered(late, &["a", "b"], &["stock.lag", "stock.slots"]);
+    send(&mut client, &kept_back).await;
+    send(&mut client, &something_else(crate::times::now())).await;
+    let kept = wait_for_metric_errors(database, &host.id(), |kept| !kept.is_empty()).await;
+    assert_eq!(kept, [wrong("updates.pending", "", "apt is locked")]);
+}
+
+#[tokio::test]
+async fn why_a_metric_waited_for_discovery_is_over_once_its_template_stops_reading_it() {
+    let server = start_with_metrics().await;
+    let (host, mut client, id, time) = waiting_for_discovery(&server).await;
+    let database = &server.state.database;
+
+    // The template no longer reads `slots`, and still waits to read `lag`.
+    let changed = WAITING.replace("SELECT 1 AS lag, 2 AS slots", "SELECT 1 AS lag");
+    let template = crate::templates::load(&changed, &json!({}), &database.catalog()).unwrap();
+    assert!(
+        database
+            .update_template(id, &template, crate::times::now())
+            .await
+            .unwrap()
+    );
+    let (_, config) = TestServer::next_config(&mut client).await;
+    for work in &config.templates {
+        assert_eq!(work.awaiting, ["lag"], "{work:?}");
+    }
+    let still = [
+        wrong("stock.lag", "a", "permission denied"),
+        wrong("stock.lag", "b", "permission denied"),
+    ];
+    let kept = wait_for_metric_errors(database, &host.id(), |kept| kept.len() == 2).await;
+    assert_eq!(kept, still);
+
+    // What the agent kept from before then, sent now, doesn't bring back what's
+    // no longer read, and what still waits is as it was.
+    let late = time + TimeDelta::seconds(1);
+    let kept_back = never_discovered(late, &["a", "b"], &["stock.lag", "stock.slots"]);
+    send(&mut client, &kept_back).await;
+    send(&mut client, &something_else(crate::times::now())).await;
+    let kept = wait_for_metric_errors(database, &host.id(), |kept| kept.len() != 2).await;
+    let mut expected = still.to_vec();
+    expected.push(wrong("updates.pending", "", "apt is locked"));
+    assert_eq!(kept, expected);
+}

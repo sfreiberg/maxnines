@@ -17,6 +17,9 @@ use std::time::Duration;
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
+use maxnines_checks::templates::entries::awaited;
+use maxnines_collectors::host_templates::awaited as host_awaited;
+use maxnines_protocol::entries::Entry;
 use maxnines_protocol::templates::work::{
     CounterWork, CountersWork, DiscoverWork, Discovered, Instances, JoinWork, MAX_AWAITING,
     MAX_COLUMNS, MAX_WORK, QueryWork, RegistryWork, TemplateErrors, TemplateWork,
@@ -31,6 +34,7 @@ use super::hosts::{Assigned, DatabaseKinds, RunningTemplates};
 use crate::metrics::{INSTANCE_LABEL, series_values};
 use crate::models::Database;
 use crate::rule_engine::{Condition, Host};
+use crate::times::Timestamp;
 
 /// What discovery found on one host, by template ID and database, or [`ON_HOST`]
 /// for a template that runs once on the host.
@@ -83,6 +87,48 @@ pub async fn forget_unread(database: &Database, host_id: &str, work: &[TemplateW
             "forgetting what's going wrong reading templates failed"
         );
     }
+}
+
+/// What ends why metrics waited for discovery, when what a host reads for
+/// templates changes from `before` to `now`: nothing, as of `time`, which is when
+/// `now` was made, on each metric that was waiting and no longer is, under its
+/// database. That's one a template no longer reads, and every one of a template
+/// or database that isn't read any more. Nothing that reads it runs to say its
+/// error is over, so this says it. Being as of when the work was made, a reading
+/// from before then that arrives later, as from an agent that kept it while it
+/// was away, doesn't bring the error back.
+pub fn no_longer_awaited(
+    before: &[TemplateWork],
+    now: &[TemplateWork],
+    time: Timestamp,
+) -> Vec<Entry> {
+    let mut over = Vec::new();
+    for was in before.iter().filter(|was| !was.awaiting.is_empty()) {
+        let is = now
+            .iter()
+            .find(|is| (&is.template, &is.database) == (&was.template, &was.database));
+        let still = |metric: &String| is.is_some_and(|is| is.awaiting.contains(metric));
+        let left: Vec<String> = was
+            .awaiting
+            .iter()
+            .filter(|metric| !still(metric))
+            .cloned()
+            .collect();
+        if left.is_empty() {
+            continue;
+        }
+        match &was.database {
+            Some(database) => {
+                let waited = TemplateWork {
+                    awaiting: left,
+                    ..was.clone()
+                };
+                over.extend(awaited(&waited, database, time));
+            }
+            None => over.extend(host_awaited(&was.template, &left, time)),
+        }
+    }
+    over
 }
 
 /// The column discovery finds a version in.
@@ -571,6 +617,62 @@ mod tests {
             template: maxnines_protocol::templates::parse(text).unwrap(),
             host_ids: BTreeSet::new(),
         }])
+    }
+
+    /// A template's work for a database, with these metrics waiting for discovery.
+    fn waiting(template: &str, database: Option<&str>, awaiting: &[&str]) -> TemplateWork {
+        TemplateWork {
+            template: template.to_string(),
+            database: database.map(str::to_string),
+            discover: Vec::new(),
+            queries: Vec::new(),
+            counters: Vec::new(),
+            awaiting: awaiting.iter().map(|metric| metric.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn what_no_longer_waits_for_discovery_is_said_to_have_nothing_as_of_the_new_work() {
+        use maxnines_protocol::entries::Reading;
+
+        let time = crate::times::from_ms(5000);
+        let said = |before: &[TemplateWork], now: &[TemplateWork]| -> Vec<String> {
+            no_longer_awaited(before, now, time)
+                .into_iter()
+                .map(|entry| {
+                    assert_eq!((entry.time, &entry.reading), (time, &Reading::Nothing));
+                    format!("{}{:?}", entry.metric, entry.series)
+                })
+                .collect()
+        };
+        let before = [
+            waiting("pg", Some("main"), &["lag", "slots"]),
+            waiting("pg", Some("other"), &["lag", "slots"]),
+            waiting("my", Some("main"), &["threads"]),
+            waiting("idle", Some("main"), &[]),
+        ];
+        // Nothing changed, so nothing is over.
+        assert_eq!(said(&before, &before), [] as [&str; 0]);
+        // One metric no longer waits, one database is gone, and so is one
+        // template. What still waits is left to whoever reads it.
+        let now = [
+            waiting("pg", Some("main"), &["lag"]),
+            waiting("idle", Some("main"), &["new"]),
+        ];
+        assert_eq!(
+            said(&before, &now),
+            [
+                r#"pg.slots["main"]"#,
+                r#"pg.lag["other"]"#,
+                r#"pg.slots["other"]"#,
+                r#"my.threads["main"]"#,
+            ]
+        );
+        // Everything read before is gone.
+        assert_eq!(said(&before, &[]).len(), 5);
+        // One that runs once on the host has no database to be under.
+        let on_host = [waiting("iis", None, &["requests"])];
+        assert_eq!(said(&on_host, &[]), ["iis.requests[]"]);
     }
 
     const APP: &str = r#"
