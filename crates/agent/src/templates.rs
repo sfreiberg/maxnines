@@ -25,7 +25,9 @@ use chrono::{DateTime, Utc};
 use maxnines_checks::templates::reader::{Reader, Results};
 use maxnines_collectors::host_templates::HostTemplates;
 use maxnines_protocol::entries::Entry;
-use maxnines_protocol::templates::work::{DISCOVERED, ERRORS, TemplateWork, collector_of};
+use maxnines_protocol::templates::work::{
+    DISCOVERED, Discovered, ERRORS, TemplateWork, collector_of,
+};
 use serde_json::{Value, json};
 
 use crate::background::runtime;
@@ -38,6 +40,8 @@ pub struct TemplateCollector {
     host: HostTemplates,
     /// How often a sample is taken.
     interval: Duration,
+    /// What discovery found for what was last read, until it's handed over.
+    found: Vec<Discovered>,
 }
 
 impl TemplateCollector {
@@ -54,6 +58,7 @@ impl TemplateCollector {
             reader,
             host: HostTemplates::default(),
             interval,
+            found: Vec::new(),
         };
         collector.update(work, definitions, interval)?;
         Ok(collector)
@@ -111,11 +116,18 @@ impl Collector for TemplateCollector {
 
     /// Each run finished since this was last asked, with the time it was read:
     /// databases' as their tasks read them, and the host's counters as they're
-    /// read now, at `time`. Nothing before anything's been read.
+    /// read now, at `time`. Nothing before anything's been read. What discovery
+    /// found is taken with them, for [`Collector::found`].
     fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        let mut entries = self.reader.read();
+        let (mut entries, found) = self.reader.read_with_found();
+        self.found.extend(found);
         entries.extend(self.host.read(self.interval, time));
+        self.found.extend(self.host.found());
         Ok(entries)
+    }
+
+    fn found(&mut self) -> Vec<Discovered> {
+        std::mem::take(&mut self.found)
     }
 
     fn collect(&mut self) -> Result<Value> {

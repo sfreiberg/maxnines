@@ -423,13 +423,23 @@ impl Reader {
     /// it was read, and none twice: nothing before anything's been read. Taking a
     /// sample's rows leaves these, and this leaves those.
     pub fn read(&self) -> Vec<Entry> {
-        let (runs, accounts) = {
-            let mut read = self.results.lock();
-            (
-                std::mem::take(&mut read.runs),
-                std::mem::take(&mut read.account_runs),
-            )
-        };
+        let mut read = self.results.lock();
+        self.entries_of(&mut read)
+    }
+
+    /// [`Self::read`] and [`Self::found`] at once, so what a run of discovery
+    /// found comes with the run that says it worked, which a task says at the
+    /// same moment.
+    pub fn read_with_found(&self) -> (Vec<Entry>, Vec<Discovered>) {
+        let mut read = self.results.lock();
+        let entries = self.entries_of(&mut read);
+        (entries, std::mem::take(&mut read.found))
+    }
+
+    /// Takes what's been read as entries out of `read`, as [`Self::read`] says.
+    fn entries_of(&self, read: &mut Read) -> Vec<Entry> {
+        let runs = std::mem::take(&mut read.runs);
+        let accounts = std::mem::take(&mut read.account_runs);
         // Only what's still read, as a run may have finished as its work changed.
         let mut all: Vec<Entry> = runs
             .into_iter()
@@ -1308,6 +1318,34 @@ mod tests {
         assert!(reader.results().take().contains_key(DISCOVERED));
         assert!(!reader.results().take().contains_key(DISCOVERED));
         assert_eq!(reader.found(), [found_in("main", 18)]);
+    }
+
+    /// A task says what discovery found and that it worked at once, so they're
+    /// taken together, and go together.
+    #[tokio::test]
+    async fn what_discovery_found_is_taken_with_the_run_that_says_it_worked() {
+        let mut reader = Reader::new();
+        let waiting = waiting_for(&["lag"]);
+        let nowhere = |_: &str| Err(anyhow!("no database by that name"));
+        let every = Duration::from_secs(3600);
+        reader.update(
+            std::slice::from_ref(&waiting),
+            every,
+            &Handle::current(),
+            nowhere,
+        );
+        {
+            let mut read = reader.results.lock();
+            let run = ("pg".to_string(), "main".to_string(), Part::Awaiting);
+            read.runs
+                .insert(run, entries::awaited(&waiting, "main", time()));
+            read.say_found(found_in("main", 16));
+        }
+
+        let (entries, found) = reader.read_with_found();
+        assert_eq!(said(&entries), [("pg.lag[main]".to_string(), Value::Null)]);
+        assert_eq!(found, [found_in("main", 16)]);
+        assert_eq!(reader.read_with_found(), (Vec::new(), Vec::new()));
     }
 
     #[tokio::test]

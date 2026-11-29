@@ -228,10 +228,9 @@ impl OwnReader {
     /// query every `every` unless it says.
     pub async fn read_once(&mut self, every: Duration) -> Result<()> {
         let time = times::now();
-        let mut entries = self.reader.read();
+        let (mut entries, found) = self.reader.read_with_found();
         // Its account is the server's, which always can do more than read.
         entries.retain(|entry| !ACCOUNT_METRICS.contains(&entry.metric.as_str()));
-        let found = self.reader.found();
         let to = Saving {
             database: &self.database,
             writer: &self.writer,

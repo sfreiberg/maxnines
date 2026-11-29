@@ -23,6 +23,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
+use maxnines_protocol::templates::work::Discovered;
 use serde_json::Value;
 
 /// How long to wait after building collectors before the first sample.
@@ -73,6 +74,14 @@ pub trait Collector {
             return Ok(Vec::new());
         }
         Ok(self.entries(&output, time))
+    }
+
+    /// What templates' discovery found for what the last [`Collector::read`]
+    /// handed over, and none twice. It isn't entries, as the server keeps it with
+    /// the host to work out what's read next, so it's handed over on its own,
+    /// right after what was read, to go with it. Only templates discover.
+    fn found(&mut self) -> Vec<Discovered> {
+        Vec::new()
     }
 
     /// Whether it reads on a schedule of its own, so [`Collector::read`] only

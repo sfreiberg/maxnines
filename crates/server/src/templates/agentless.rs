@@ -287,10 +287,7 @@ impl ReadSoFar {
     /// discovery found, as an agent hands them over.
     pub async fn save(self, to: Saving<'_>) {
         let time = times::now();
-        let (entries, found) = {
-            let reader = lock(&self.reader);
-            (reader.read(), reader.found())
-        };
+        let (entries, found) = lock(&self.reader).read_with_found();
         save_read(entries, found, &self.sent, time, to).await;
     }
 }
