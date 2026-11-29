@@ -201,6 +201,29 @@ pub fn awaiting(
     failed(&work.template, database, &work.awaiting, error, time)
 }
 
+/// What was held back until discovery found something, once it has: nothing, on
+/// each metric that waited, under the database alone, as of `time`, which is when
+/// discovery worked. No query has read them yet, and what was found may leave a
+/// query unsent for good, so this is the run that says why they waited is over.
+pub fn awaited(work: &TemplateWork, database: &str, time: DateTime<Utc>) -> Vec<Entry> {
+    // A template describes what it reads, so no table here does.
+    let mut entries = Entries::undescribed(time);
+    let metrics: Vec<String> = work
+        .awaiting
+        .iter()
+        .filter_map(|column| metric(&work.template, column))
+        .collect();
+    entries.fill_under(&[database], &metrics);
+    entries.done()
+}
+
+/// Whether an entry is for one of the metrics `work` has waiting for discovery.
+pub fn is_awaiting(work: &TemplateWork, entry: &Entry) -> bool {
+    work.awaiting
+        .iter()
+        .any(|column| metric(&work.template, column).as_deref() == Some(entry.metric.as_str()))
+}
+
 fn seen_by<'a>(seen: &'a BTreeMap<String, Vec<String>>, query: &str) -> &'a [String] {
     seen.get(query).map(Vec::as_slice).unwrap_or_default()
 }
@@ -652,6 +675,27 @@ mod tests {
         // Nothing waits, so nothing's said.
         work.awaiting.clear();
         assert_eq!(awaiting(&work, "main", "permission denied", time()), []);
+    }
+
+    /// Once discovery has worked, what waited has nothing to say yet, which is
+    /// what ends the error it had while it waited.
+    #[test]
+    fn what_waited_for_discovery_says_nothing_for_the_database_once_it_has_worked() {
+        let mut work = work();
+        work.awaiting = names(&["lag", "_helper", "Not One"]);
+        let said = awaited(&work, "main", time());
+        assert_eq!(
+            said,
+            [
+                nothing("pg.lag", &["main"], time()),
+                nothing("pg._helper", &["main"], time()),
+            ]
+        );
+        assert!(said.iter().all(|entry| is_awaiting(&work, entry)));
+        assert!(!is_awaiting(&work, &nothing("pg.up", &["main"], time())));
+        // Nothing waited, so nothing's said.
+        work.awaiting.clear();
+        assert_eq!(awaited(&work, "main", time()), []);
     }
 
     /// An entry speaks for every series its own starts, so one with no series

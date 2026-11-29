@@ -23,6 +23,9 @@
 //! everything every query there reads. While discovery has found nothing, the
 //! queries that wait for it don't run, so why it failed, or why the database
 //! couldn't be reached, is the error of what they'd read, each time it's tried.
+//! When discovery then works, a run says nothing of each of them, as of then, in
+//! place of that error: what it found may leave a query that reads them unsent for
+//! good, and an error is only over once a newer run doesn't repeat it.
 //!
 //! New work changes each task only as much as its work changed: one whose work is
 //! the same carries on, and one whose work changed keeps its connection, what it
@@ -35,7 +38,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use maxnines_protocol::entries::Entry;
+use maxnines_protocol::entries::{Entry, Reading};
 use maxnines_protocol::templates::work::{
     ACCOUNT, ACCOUNTS, CONNECTING, DISCOVERED, Discovered, ERRORS, TemplateErrors, TemplateWork,
     check_statement, collector_of, error_text, part_name,
@@ -90,7 +93,8 @@ enum Part {
     Up,
     /// One query, by its key.
     Query(String),
-    /// What waits for discovery, while it has found nothing.
+    /// What waits for discovery: why it can't be read, while discovery has found
+    /// nothing, and then nothing, once it has.
     Awaiting,
 }
 
@@ -288,10 +292,10 @@ impl Reader {
             let reads = |database: &String| wanted.keys().any(|(_, name)| name == database);
             read.up.retain(|key, _| wanted.contains_key(key));
             read.accounts.retain(|database, _| reads(database));
-            read.runs.retain(|(template, database, part), _| {
+            read.runs.retain(|(template, database, part), entries| {
                 wanted
                     .get(&(template.clone(), database.clone()))
-                    .is_some_and(|work| part.is_of(work))
+                    .is_some_and(|work| part.still_said(work, entries))
             });
             read.account_runs.retain(|database, _| reads(database));
             read.found.retain(|found| {
@@ -398,12 +402,11 @@ impl Reader {
         // Only what's still read, as a run may have finished as its work changed.
         let mut all: Vec<Entry> = runs
             .into_iter()
-            .filter(|((template, database, part), _)| {
-                self.work
-                    .get(&(template.clone(), database.clone()))
-                    .is_some_and(|work| part.is_of(work))
+            .filter_map(|((template, database, part), mut entries)| {
+                let work = self.work.get(&(template, database))?;
+                part.still_said(work, &mut entries).then_some(entries)
             })
-            .flat_map(|(_, entries)| entries)
+            .flatten()
             .collect();
         let read = |database: &String| self.work.keys().any(|(_, name)| name == database);
         all.extend(
@@ -449,13 +452,48 @@ impl Reader {
 }
 
 impl Part {
-    /// Whether `work` still has this read.
-    fn is_of(&self, work: &TemplateWork) -> bool {
+    /// Whether a run of this is still to be said now that `work` is what's read,
+    /// leaving in `entries` only what is. A query's run is while the query is
+    /// still read. Why something waits for discovery is only said of what `work`
+    /// still has waiting. That discovery worked is said of everything that
+    /// waited, whatever is read now: the work that follows it has nothing
+    /// waiting, and may have no query that reads a metric that was, so nothing
+    /// else would ever end the error that metric had.
+    fn still_said(&self, work: &TemplateWork, run: &mut Vec<Entry>) -> bool {
         match self {
             Self::Up => true,
             Self::Query(key) => work.queries.iter().any(|query| query.key == *key),
-            Self::Awaiting => !work.awaiting.is_empty(),
+            Self::Awaiting => {
+                run.retain(|entry| {
+                    !matches!(entry.reading, Reading::Error(_)) || entries::is_awaiting(work, entry)
+                });
+                !run.is_empty()
+            }
         }
+    }
+}
+
+/// What a round says of the metrics that wait for discovery, if anything. In a
+/// round where discovery `worked`, at that time, it's nothing, in place of why
+/// they couldn't be read. While nothing has been `found`, it's why this round
+/// `failed` to find anything, and when: the database couldn't be reached, or a
+/// discover block's statement failed. A round that didn't try says nothing new.
+fn said_of_awaiting(
+    work: &TemplateWork,
+    database: &str,
+    found: bool,
+    worked: Option<DateTime<Utc>>,
+    failed: Option<&(String, DateTime<Utc>)>,
+) -> Option<Vec<Entry>> {
+    if work.awaiting.is_empty() {
+        return None;
+    }
+    if let Some(time) = worked {
+        return Some(entries::awaited(work, database, time));
+    }
+    match failed {
+        Some((why, time)) if !found => Some(entries::awaiting(work, database, why, *time)),
+        _ => None,
     }
 }
 
@@ -632,7 +670,8 @@ async fn run(
         } = &mut schedule;
         let every = *every;
         let key = (work.template.clone(), database.clone());
-        let mut discovered_now = false;
+        // When a discover block last worked this round, if any did.
+        let mut discovered_at: Option<DateTime<Utc>> = None;
         let mut account = None;
         let mut rows = Vec::new();
         // What this round says as entries: each query that ran, the account if it
@@ -710,7 +749,7 @@ async fn run(
                     Ok(rows) => {
                         let rows = from_reply(rows, &discover.columns, None);
                         block.found = Some(discovered(&rows));
-                        discovered_now = true;
+                        discovered_at = Some(read_now());
                         errors.remove(&part_name("discover", &discover.key));
                         block.at = now + discover.interval;
                         block.retry = FIRST_RETRY;
@@ -794,18 +833,16 @@ async fn run(
             );
         }
         let found = found_by(discover_at);
-        // Discovery has found nothing yet, so no query that waits for it runs to
+        // While discovery has found nothing, no query that waits for it runs to
         // say why it isn't read: why the database couldn't be reached, or why
         // discovery failed, is said of what they'd read, each time it's tried.
+        // Once it works, that's said of them too, as of when it did.
         let why = match &unreached {
             Some(unreached) if !session.is_up() => Some(unreached),
             _ => undiscovered.as_ref(),
         };
-        if found.is_none()
-            && !work.awaiting.is_empty()
-            && let Some((why, time)) = why
-        {
-            let waiting = entries::awaiting(work, &database, why, *time);
+        let waiting = said_of_awaiting(work, &database, found.is_some(), discovered_at, why);
+        if let Some(waiting) = waiting {
             runs.push((Part::Awaiting, waiting));
         }
         if asked {
@@ -814,7 +851,7 @@ async fn run(
         }
         // Said again whenever discovery ran, and when what was found changes as
         // what it's told to discover does.
-        let say = found.is_some() && (discovered_now || found != said);
+        let say = found.is_some() && (discovered_at.is_some() || found != said);
         {
             let mut read = results.lock();
             // Whoever told it to read has stopped it, and may have forgotten what it
@@ -830,11 +867,6 @@ async fn run(
             read.up.insert(key.clone(), session.is_up());
             if let Some(account) = account {
                 read.accounts.insert(database.clone(), account);
-            }
-            // Discovery found something, so why it hadn't is no longer so.
-            if discovered_now {
-                read.runs
-                    .remove(&(key.0.clone(), key.1.clone(), Part::Awaiting));
             }
             // The newest run of each in place of one not handed over yet, so what's
             // kept is no more than what's read.
@@ -1415,18 +1447,160 @@ mod tests {
             "{all:?}"
         );
 
-        // Once discovery works, nothing more is said of what waited.
+        // Once discovery works, what waited says nothing, as of then, which is
+        // what ends why it waited.
         waiting.discover = work("main").discover;
+        reader.update(
+            std::slice::from_ref(&waiting),
+            Duration::from_millis(200),
+            &Handle::current(),
+            |_| Ok(database.clone()),
+        );
+        let worked = |entries: &[Entry]| {
+            let said = readings(entries, "pg.lag");
+            said.last().is_some_and(|last| **last == Reading::Nothing)
+        };
+        let after = read_until(&reader, worked).await;
+        let newest = |entries: &[Entry]| -> DateTime<Utc> {
+            let of = entries.iter().filter(|entry| entry.metric == "pg.lag");
+            of.map(|entry| entry.time).max().unwrap()
+        };
+        assert!(newest(&after) > newest(&all), "{after:?}");
+        assert_eq!(reader.found().len(), 1);
+
+        // Told that nothing waits any more, as the server does once it has what
+        // was found, and with no query that reads what waited, nothing more is
+        // said of it.
+        waiting.awaiting.clear();
         reader.update(
             &[waiting],
             Duration::from_millis(200),
             &Handle::current(),
             |_| Ok(database.clone()),
         );
-        take_until(&reader.results(), |output| output.get(DISCOVERED).is_some()).await;
         reader.read(time());
         let later = read_until(&reader, |entries| !readings(entries, "pg.up").is_empty()).await;
         assert!(readings(&later, "pg.lag").is_empty(), "{later:?}");
+    }
+
+    fn waiting_for(metrics: &[&str]) -> TemplateWork {
+        let mut waiting = work("main");
+        waiting.queries.clear();
+        waiting.awaiting = metrics.iter().map(|metric| (*metric).to_string()).collect();
+        waiting
+    }
+
+    #[test]
+    fn what_waits_for_discovery_says_why_until_it_works_and_then_nothing() {
+        let waiting = waiting_for(&["lag", "sent"]);
+        let failed = ("permission denied".to_string(), time());
+        let why = json!({ "error": "permission denied" });
+        let errors = [
+            ("pg.lag[main]".to_string(), why.clone()),
+            ("pg.sent[main]".to_string(), why),
+        ];
+        let nothing = [
+            ("pg.lag[main]".to_string(), Value::Null),
+            ("pg.sent[main]".to_string(), Value::Null),
+        ];
+        let of = |found, worked, failed| {
+            said_of_awaiting(&waiting, "main", found, worked, failed).map(|run| said(&run))
+        };
+        // A try that failed, with nothing ever found.
+        assert_eq!(of(false, None, Some(&failed)), Some(errors.to_vec()));
+        // A round that didn't try says nothing new, so what was last said stands.
+        assert_eq!(of(false, None, None), None);
+        // It worked: nothing, in place of the error, though another block failed
+        // in the same round.
+        assert_eq!(of(true, Some(time()), None), Some(nothing.to_vec()));
+        assert_eq!(
+            of(true, Some(time()), Some(&failed)),
+            Some(nothing.to_vec())
+        );
+        // Something was found before, so a try that fails now holds nothing back.
+        assert_eq!(of(true, None, Some(&failed)), None);
+        // Nothing waits, so nothing is said of it either way.
+        let none = waiting_for(&[]);
+        assert_eq!(
+            said_of_awaiting(&none, "main", false, None, Some(&failed)),
+            None
+        );
+        assert_eq!(
+            said_of_awaiting(&none, "main", true, Some(time()), None),
+            None
+        );
+    }
+
+    /// The server takes what discovery found and sends work with nothing waiting,
+    /// which may come before the run that says discovery worked is handed over.
+    /// That run is the only thing that ends the error of a metric no query sent
+    /// now reads, so it's still handed over.
+    #[tokio::test]
+    async fn that_discovery_worked_is_still_said_once_nothing_waits_any_more() {
+        let mut reader = Reader::new();
+        let nowhere = |_: &str| Err(anyhow!("no database by that name"));
+        let every = Duration::from_secs(1);
+        let mut waiting = waiting_for(&["lag", "sent"]);
+        reader.update(
+            std::slice::from_ref(&waiting),
+            every,
+            &Handle::current(),
+            nowhere,
+        );
+        let run = ("pg".to_string(), "main".to_string(), Part::Awaiting);
+        let worked = entries::awaited(&waiting, "main", time());
+        reader
+            .results
+            .lock()
+            .runs
+            .insert(run.clone(), worked.clone());
+
+        waiting.awaiting.clear();
+        reader.update(
+            std::slice::from_ref(&waiting),
+            every,
+            &Handle::current(),
+            nowhere,
+        );
+        let nothing = [
+            ("pg.lag[main]".to_string(), Value::Null),
+            ("pg.sent[main]".to_string(), Value::Null),
+        ];
+        let of_what_waited = |entries: Vec<Entry>| -> Vec<(String, Value)> {
+            let said = said(&entries).into_iter();
+            said.filter(|(name, _)| name != "pg.up[main]").collect()
+        };
+        assert_eq!(of_what_waited(reader.read(time())), nothing);
+        // Once, as any run is.
+        assert_eq!(of_what_waited(reader.read(time())), []);
+
+        // Not once the template isn't read for that database at all, as nothing
+        // is said of what's no longer read.
+        reader.results.lock().runs.insert(run, worked);
+        reader.update(&[], every, &Handle::current(), nowhere);
+        assert_eq!(reader.read(time()), []);
+    }
+
+    /// A try that failed and wasn't handed over before the work changed is only
+    /// said of what still waits: an error on a metric that no longer does would
+    /// have no later run to end it.
+    #[test]
+    fn why_something_waits_is_only_said_of_what_still_waits() {
+        let both = waiting_for(&["lag", "sent"]);
+        let failed = entries::awaiting(&both, "main", "permission denied", time());
+        let why = json!({ "error": "permission denied" });
+
+        let mut run = failed.clone();
+        assert!(Part::Awaiting.still_said(&both, &mut run));
+        assert_eq!(run, failed);
+
+        let mut run = failed.clone();
+        assert!(Part::Awaiting.still_said(&waiting_for(&["lag"]), &mut run));
+        assert_eq!(said(&run), [("pg.lag[main]".to_string(), why)]);
+
+        let mut run = failed;
+        assert!(!Part::Awaiting.still_said(&waiting_for(&[]), &mut run));
+        assert!(run.is_empty());
     }
 
     #[tokio::test]
