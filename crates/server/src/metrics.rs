@@ -207,6 +207,36 @@ pub struct Stored {
     /// Whether it's read an item at a time, the item being the first part of its
     /// series, so that a reading of one says nothing of the others.
     pub per_item: bool,
+    /// How it's worked out when it's read, for one that isn't read as it's
+    /// stored. The rest then says what it's worked out to be: `kind` is a yes or
+    /// no for one whose values are, which is no more averaged than a stored one.
+    pub worked_out: Option<WorkedOut>,
+}
+
+/// How a metric is worked out each time it's read, from the readings of other
+/// stored metrics, as a template's `value` has it. Nothing is stored for the metric
+/// itself, but for a counters block's, whose own reading is stored under its name
+/// and is one of the inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkedOut {
+    /// The CEL that works it out.
+    pub expr: String,
+    /// The stored metrics the CEL names. They have the series the metric has, and
+    /// a value is worked out from readings of them that share a host, a series and
+    /// the time they were read.
+    pub inputs: Vec<Input>,
+}
+
+/// A stored metric that another is worked out from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Input {
+    /// What the CEL calls it.
+    pub name: String,
+    /// The whole name it's stored under, which is all a store has to know to read
+    /// it, so nothing has to describe a column that's only there for this.
+    pub metric: String,
+    /// Whether it's a running total, which the CEL is given the change of.
+    pub total: bool,
 }
 
 /// What a metric's values are where they're stored as they were said.

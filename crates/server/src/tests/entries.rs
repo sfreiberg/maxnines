@@ -68,6 +68,7 @@ pub(super) fn stored(name: &str, labels: &[&str], kind: StoredKind) -> Metric {
             total: false,
             kind,
             per_item: false,
+            worked_out: None,
         }),
     }
 }

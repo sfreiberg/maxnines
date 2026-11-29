@@ -9,6 +9,7 @@ mod entries;
 mod flatten;
 pub mod rollups;
 mod shared;
+pub mod worked_out;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};

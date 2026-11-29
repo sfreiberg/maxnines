@@ -1,9 +1,17 @@
 // What every metrics store has to answer about metrics that are worked out when
-// they're read, the same way: the readings they're worked out from, as stored.
-// Each store's tests include this after `entry_upkeep_contract_tests.rs`, and it
-// uses the functions of the files before it.
+// they're read, the same way: the readings they're worked out from, as stored, and
+// through a `WorkedOutReader`, the metrics themselves. Each store's tests include
+// this after `entry_upkeep_contract_tests.rs`, and it uses the functions of the
+// files before it.
 
-use crate::store::{PointsQuery, StoredPoint};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use crate::store::worked_out::{HostFacts, WorkedOutReader};
+use crate::store::{MetricsReader, PointsQuery, StoredPoint};
+use crate::templates::values::read_values;
 
 /// Readings of these metrics in the first hour of 1970, for `hosts` or for all.
 fn points(store: &TestStore, metrics: &[&str], hosts: Option<&[&str]>) -> Vec<StoredPoint> {
@@ -130,4 +138,316 @@ fn a_yes_or_no_is_handed_over_as_one_or_nought_and_text_isnt() {
     );
     assert_eq!(points(&store, &[], None), []);
     assert_eq!(points(&store, &["pg.unheard_of"], None), []);
+}
+
+/// Hosts that all have the same facts.
+struct SameFacts(Value);
+
+impl HostFacts for SameFacts {
+    fn current(&self, host_ids: &[&str]) -> anyhow::Result<HashMap<String, Value>> {
+        let facts = host_ids.iter().map(|host| (host.to_string(), self.0.clone()));
+        Ok(facts.collect())
+    }
+}
+
+/// A reader of a store that works out what's worked out when it's read, for hosts
+/// with these facts.
+fn working_out(store: &TestStore, facts: Value) -> WorkedOutReader {
+    WorkedOutReader::new(store.reader().unwrap(), Arc::new(SameFacts(facts)))
+}
+
+/// One of a template's `value` metrics, described as the template has it: worked
+/// out when it's read, with a series for each set of `labels`.
+fn worked_out(template: &str, name: &str, labels: &[&str]) -> Metric {
+    let template = maxnines_protocol::templates::parse(template).unwrap();
+    let described = read_values(&template).into_iter().find(|(metric, _)| metric == name);
+    let mut metric = numbers(name, labels);
+    metric.stored.as_mut().unwrap().worked_out = Some(described.unwrap().1);
+    metric
+}
+
+/// The same metric, working out to a yes or no.
+fn yes_or_no(mut metric: Metric) -> Metric {
+    metric.stored.as_mut().unwrap().kind = StoredKind::Flag;
+    metric
+}
+
+const PG: &str = r#"
+    template "pg" {
+      name     = "PG"
+      database = "postgres"
+      query "cache" {
+        sql     = "SELECT datname AS database, numbackends AS backends, blks_hit AS hits, blks_read AS reads FROM pg_stat_database"
+        labels  = ["database"]
+        metrics = {
+          hits      = { total = true }
+          reads     = { total = true }
+          cache_hit = { value = "rate(hits) / (rate(hits) + rate(reads)) * 100", unit = "%" }
+          busy      = { value = "backends > 3" }
+          unknown   = { value = "backends + waiting" }
+        }
+      }
+    }
+"#;
+
+/// How much of what a database read was already in memory.
+fn cache_hit() -> Metric {
+    worked_out(PG, "pg.cache_hit", &["instance", "database"])
+}
+
+/// A host's chart of the first hour of 1970, in buckets of 15 seconds.
+fn chart_from(reader: &WorkedOutReader, host_id: &str, metric: &Metric) -> SeriesResult {
+    let range = TimeRange::new(ms(0), ms(HOUR_MS)).unwrap();
+    let query = SeriesQuery {
+        host_id,
+        metric,
+        range,
+        max_series: 8,
+        only: None,
+    };
+    reader.series(&query).unwrap()
+}
+
+/// Each point of a chart's only series, as when its bucket starts in milliseconds
+/// and its lowest, average and highest.
+fn only_series(result: &SeriesResult) -> Vec<(i64, f64, f64, f64)> {
+    assert_eq!(result.series.len(), 1, "{result:?}");
+    let points = result.series[0].points.iter();
+    points
+        .map(|point| (point.time.timestamp_millis(), point.min, point.avg, point.max))
+        .collect()
+}
+
+#[test]
+fn a_value_is_worked_out_from_what_is_stored_when_it_is_charted() {
+    let mut store = in_memory();
+    say(&mut store, "a", cache(1000, "shop", "1000", "500", "3"));
+    say(&mut store, "a", cache(16000, "shop", "1120", "530", "3"));
+    say(&mut store, "a", cache(31000, "shop", "1120", "560", "4"));
+    say(&mut store, "a", cache(32000, "shop", "1150", "570", "4"));
+    let reader = working_out(&store, Value::Null);
+
+    // Of the 150 blocks read between the first two readings, 120 were in memory,
+    // then none of 30, then 30 of 40. The first reading has nothing before it.
+    let chart = chart_from(&reader, "a", &cache_hit());
+    assert_eq!(names(&chart), ["main, shop"]);
+    assert_eq!(
+        only_series(&chart),
+        [(15000, 80.0, 80.0, 80.0), (30000, 0.0, 37.5, 75.0)]
+    );
+    assert_eq!(chart.hidden, 0);
+
+    // Nothing is stored for it: the store holds what was read, and that's all.
+    let stored: Vec<String> = held(&store).kinds.into_iter().map(|(name, _)| name).collect();
+    assert_eq!(stored, ["pg.backends", "pg.hits", "pg.reads"]);
+}
+
+#[test]
+fn a_value_is_worked_out_from_the_reading_before_the_chart_starts() {
+    let mut store = in_memory();
+    say(&mut store, "a", cache(1000, "shop", "1000", "500", "3"));
+    say(&mut store, "a", cache(16000, "shop", "1120", "530", "3"));
+    let reader = working_out(&store, Value::Null);
+
+    let metric = cache_hit();
+    let query = SeriesQuery {
+        host_id: "a",
+        metric: &metric,
+        range: TimeRange {
+            from: ms(15000),
+            to: ms(HOUR_MS),
+            step: TimeDelta::seconds(15),
+        },
+        max_series: 8,
+        only: None,
+    };
+    let chart = reader.series(&query).unwrap();
+    assert_eq!(only_series(&chart), [(15000, 80.0, 80.0, 80.0)]);
+}
+
+#[test]
+fn a_value_whose_input_is_missing_is_not_worked_out() {
+    let mut store = in_memory();
+    // One host's reads are never said, and the other's have nothing to say once.
+    let hits_only = |time_ms: i64, hits: &str| {
+        vec![entry("pg.hits", &["main", "shop"], time_ms, number(hits))]
+    };
+    say(&mut store, "a", hits_only(1000, "1000"));
+    say(&mut store, "a", hits_only(16000, "1120"));
+    say(&mut store, "b", cache(1000, "shop", "1000", "500", "3"));
+    let quiet = vec![
+        entry("pg.hits", &["main", "shop"], 16000, number("1120")),
+        entry("pg.reads", &["main", "shop"], 16000, Reading::Nothing),
+    ];
+    say(&mut store, "b", quiet);
+    say(&mut store, "b", cache(31000, "shop", "1240", "530", "3"));
+    say(&mut store, "b", cache(46000, "shop", "1360", "560", "3"));
+    let reader = working_out(&store, Value::Null);
+
+    assert_eq!(chart_from(&reader, "a", &cache_hit()), SeriesResult::default());
+    // Reads weren't read at 16 seconds, so there's no knowing what they changed by
+    // then, nor by the reading after.
+    let chart = chart_from(&reader, "b", &cache_hit());
+    assert_eq!(only_series(&chart), [(45000, 80.0, 80.0, 80.0)]);
+
+    // Nor is one naming something the query never reads, though what else it
+    // names is stored.
+    let unknown = worked_out(PG, "pg.unknown", &["instance", "database"]);
+    assert_eq!(chart_from(&reader, "b", &unknown), SeriesResult::default());
+    // A host that has said nothing has no chart.
+    assert_eq!(chart_from(&reader, "c", &cache_hit()), SeriesResult::default());
+}
+
+const MONGO: &str = r#"
+    template "mongo" {
+      name     = "Mongo"
+      database = "mongodb"
+      query "members" {
+        command = "{ \"replSetGetStatus\": 1 }"
+        rows    = "members"
+        labels  = ["member"]
+        columns = {
+          member  = "name"
+          _health = "health"
+          _optime = "optimeDate"
+          _leader = "$.members[state=1].optimeDate"
+        }
+        metrics = {
+          healthy = { value = "_health == 1" }
+          lag     = { value = "_leader - _optime", unit = "s" }
+        }
+      }
+    }
+"#;
+
+/// What a member of a replica set said of itself, in columns that are only there
+/// to work others out from.
+fn member(time_ms: i64, name: &str, health: &str, optime: &str, leader: &str) -> Vec<Entry> {
+    vec![
+        entry("mongo._health", &["main", name], time_ms, number(health)),
+        entry("mongo._optime", &["main", name], time_ms, number(optime)),
+        entry("mongo._leader", &["main", name], time_ms, number(leader)),
+    ]
+}
+
+#[test]
+fn columns_only_there_to_work_others_out_are_stored_like_any_other() {
+    let mut store = in_memory();
+    say(&mut store, "a", member(1000, "db2", "1", "940", "1000"));
+    say(&mut store, "a", member(16000, "db2", "0", "955", "1015"));
+    say(&mut store, "a", member(17000, "db2", "1", "1016", "1016"));
+    let reader = working_out(&store, Value::Null);
+
+    // Nothing describes them, and the store is only asked for them by name.
+    let stored: Vec<String> = reader
+        .stored_metrics("a")
+        .unwrap()
+        .into_iter()
+        .map(|metric| metric.name)
+        .collect();
+    assert_eq!(stored, ["mongo._health", "mongo._leader", "mongo._optime"]);
+
+    let lag = worked_out(MONGO, "mongo.lag", &["instance", "member"]);
+    let chart = chart_from(&reader, "a", &lag);
+    assert_eq!(names(&chart), ["main, db2"]);
+    assert_eq!(
+        only_series(&chart),
+        [(0, 60.0, 60.0, 60.0), (15000, 0.0, 30.0, 60.0)]
+    );
+
+    // A yes or no that's worked out is no more averaged than one that's stored: a
+    // span that was both is halfway.
+    let healthy = yes_or_no(worked_out(MONGO, "mongo.healthy", &["instance", "member"]));
+    let chart = chart_from(&reader, "a", &healthy);
+    assert_eq!(
+        only_series(&chart),
+        [(0, 1.0, 1.0, 1.0), (15000, 0.0, 0.5, 1.0)]
+    );
+}
+
+#[test]
+fn only_the_highest_worked_out_series_are_kept_and_the_rest_are_counted() {
+    let mut store = in_memory();
+    for (database, hits) in [("blog", "1010"), ("shop", "1090"), ("wiki", "1050")] {
+        say(&mut store, "a", cache(1000, database, "1000", "500", "3"));
+        say(&mut store, "a", cache(16000, database, hits, "510", "3"));
+    }
+    let reader = working_out(&store, Value::Null);
+    let metric = cache_hit();
+    let range = TimeRange::new(ms(0), ms(HOUR_MS)).unwrap();
+    let query = |max_series, only| SeriesQuery {
+        host_id: "a",
+        metric: &metric,
+        range,
+        max_series,
+        only,
+    };
+
+    let top = reader.series(&query(2, None)).unwrap();
+    assert_eq!(names(&top), ["main, shop", "main, wiki"]);
+    assert_eq!(top.hidden, 1);
+    // One asked for by name is the only one there is to choose from.
+    let one = reader.series(&query(1, Some("main, blog"))).unwrap();
+    assert_eq!(only_series(&one), [(15000, 50.0, 50.0, 50.0)]);
+    assert_eq!(one.hidden, 0);
+    let none = reader.series(&query(1, Some("main, gone"))).unwrap();
+    assert_eq!(none, SeriesResult::default());
+}
+
+const IIS: &str = r#"
+    template "iis" {
+      name    = "IIS"
+      service = "W3SVC"
+      counters "pools" {
+        object  = "APP_POOL_WAS"
+        label   = "pool"
+        metrics = {
+          pool_running = { counter = "Current Application Pool State", value = "value == 3" }
+          pool_cpu     = { counter = "% Processor Time", value = "value / facts.cpu.logical_cores" }
+        }
+      }
+    }
+"#;
+
+#[test]
+fn a_counters_value_is_worked_out_from_its_own_stored_reading_and_the_hosts_facts() {
+    let mut store = in_memory();
+    let pool = |time_ms: i64, state: &str, cpu: &str| {
+        vec![
+            entry("iis.pool_running", &["web"], time_ms, number(state)),
+            entry("iis.pool_cpu", &["web"], time_ms, number(cpu)),
+        ]
+    };
+    say(&mut store, "a", pool(1000, "3", "50"));
+    say(&mut store, "a", pool(16000, "5", "200"));
+    let reader = working_out(&store, json!({ "cpu": { "logical_cores": 4 } }));
+
+    // What's stored under its name is what the counter read, which what's worked
+    // out is read in place of.
+    let running = yes_or_no(worked_out(IIS, "iis.pool_running", &["pool"]));
+    let chart = chart_from(&reader, "a", &running);
+    assert_eq!(names(&chart), ["web"]);
+    assert_eq!(
+        only_series(&chart),
+        [(0, 1.0, 1.0, 1.0), (15000, 0.0, 0.0, 0.0)]
+    );
+    let cpu = worked_out(IIS, "iis.pool_cpu", &["pool"]);
+    assert_eq!(
+        only_series(&chart_from(&reader, "a", &cpu)),
+        [(0, 12.5, 12.5, 12.5), (15000, 50.0, 50.0, 50.0)]
+    );
+
+    // A host without the fact has no value, rather than a wrong one.
+    let reader = working_out(&store, json!({}));
+    assert_eq!(chart_from(&reader, "a", &cpu), SeriesResult::default());
+}
+
+#[test]
+fn a_metric_that_is_read_as_it_is_stored_is_left_to_the_store() {
+    let mut store = in_memory();
+    say(&mut store, "a", vec![entry("cpu.usage", &[], 1000, number("12.5"))]);
+    let reader = working_out(&store, Value::Null);
+
+    assert_eq!(chart_from(&reader, "a", &cpu()), chart(&store, "a", &cpu()));
+    assert_eq!(only_series(&chart_from(&reader, "a", &cpu())), [(0, 12.5, 12.5, 12.5)]);
 }

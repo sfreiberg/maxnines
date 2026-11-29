@@ -16,7 +16,7 @@
 //! stored, and a `value` metric is worked out from that each time it's read, by
 //! [`ReadValue`], so one whose CEL changes is right for all the time there is.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use cel::common::ast::IdedExpr;
 use cel::extractors::Arguments;
@@ -29,7 +29,7 @@ use maxnines_protocol::templates::work::{QUERY_FIELD, TemplateWork, collector_of
 use maxnines_protocol::templates::{Metric, Template};
 
 use crate::cel_env::{FUNCTIONS, add_sums, fractions};
-use crate::metrics::INSTANCE_LABEL;
+use crate::metrics::{INSTANCE_LABEL, Input, WorkedOut};
 use crate::times::Timestamp;
 
 /// A running total's change each second, for a template's `value` metrics.
@@ -111,8 +111,6 @@ fn compiled(value: &str) -> Option<IdedExpr> {
 ///
 /// For a counters block's metric, the input its CEL calls `value` is the stored
 /// reading of the metric itself, which what's worked out is read in place of.
-// Nothing reads a metric this way yet but the tests.
-#[cfg_attr(not(test), expect(dead_code))]
 pub struct ReadValue {
     expr: IdedExpr,
     /// What the CEL calls each input and whether it's a running total, in the
@@ -123,13 +121,11 @@ pub struct ReadValue {
 /// What a series' inputs were read as the time before, and how many seconds
 /// before that was.
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(not(test), expect(dead_code))]
 pub struct Before<'a> {
     pub secs: f64,
     pub read: &'a [Option<f64>],
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl ReadValue {
     /// A metric's CEL and its inputs, each as what the CEL calls it and whether
     /// it's a running total. Nothing if it isn't CEL, which saving a template
@@ -139,6 +135,21 @@ impl ReadValue {
             expr: compiled(value)?,
             inputs: inputs.into_iter().collect(),
         })
+    }
+
+    /// A metric as its description says it's worked out, whose readings are given
+    /// in the order the description names its inputs.
+    pub fn of(described: &WorkedOut) -> Option<Self> {
+        let inputs = described.inputs.iter();
+        Self::compile(
+            &described.expr,
+            inputs.map(|input| (input.name.clone(), input.total)),
+        )
+    }
+
+    /// Whether its CEL reads the host's facts, which needn't be found if not.
+    pub fn reads_facts(&self) -> bool {
+        self.expr.references().has_variable(FACTS)
     }
 
     /// The metric's value at one time, from what each input was read as then, in
@@ -201,9 +212,61 @@ impl ReadValue {
 
 /// A host's facts, in their natural shape, as a `value` metric's CEL reads them
 /// under `facts`. They're made ready once, however many values use them.
-#[cfg_attr(not(test), expect(dead_code))]
 pub fn facts_of(facts: &Value) -> CelValue {
     cel::to_value(facts).unwrap_or(CelValue::Null)
+}
+
+/// How each of a template's `value` metrics is worked out when it's read, by the
+/// metric's whole name, for its description to say. The inputs are what its CEL
+/// names: for a query's metric, the query's columns, each stored under its own
+/// name, and a total if the query says so, and for a counters block's, the block's
+/// counters, with `value` the metric's own stored reading. A name that's neither is
+/// an input all the same, one that's never read, so the metric isn't worked out.
+/// One that isn't CEL is left out, as saving a template refuses it.
+#[cfg_attr(not(test), expect(dead_code))]
+pub fn read_values(template: &Template) -> Vec<(String, WorkedOut)> {
+    let stored_as = |key: &str| format!("{}.{key}", template.key);
+    // In order of name, so a description is the same each time it's made.
+    let named = |value: &str| -> Option<BTreeSet<String>> {
+        let expr = compiled(value)?;
+        let references = expr.references();
+        let names = references.variables().into_iter();
+        let inputs = names.filter(|name| *name != FACTS);
+        Some(inputs.map(str::to_string).collect())
+    };
+    let mut all = Vec::new();
+    let blocks = template
+        .queries
+        .iter()
+        .map(|query| (&query.metrics, false))
+        .chain(template.counters.iter().map(|block| (&block.metrics, true)));
+    for (metrics, counters) in blocks {
+        for metric in metrics {
+            let Some(value) = &metric.value else {
+                continue;
+            };
+            let Some(names) = named(value) else {
+                continue;
+            };
+            let inputs = names.into_iter().map(|name| {
+                let key = match counters && name == VALUE {
+                    true => &metric.key,
+                    false => &name,
+                };
+                Input {
+                    metric: stored_as(key),
+                    total: metrics.iter().any(|other| other.key == *key && other.total),
+                    name,
+                }
+            });
+            let described = WorkedOut {
+                expr: value.clone(),
+                inputs: inputs.collect(),
+            };
+            all.push((stored_as(&metric.key), described));
+        }
+    }
+    all
 }
 
 /// When each query last sent each series on a connection, to work out rates.
