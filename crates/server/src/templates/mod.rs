@@ -15,6 +15,8 @@ pub mod runs;
 pub mod values;
 pub mod work;
 
+use std::collections::HashMap;
+
 use anyhow::{Result, bail};
 use cel::{Context as CelContext, Program, Value as CelValue};
 use chrono::TimeDelta;
@@ -25,6 +27,7 @@ use sqlparser::dialect::{
 };
 use sqlparser::parser::Parser;
 
+use maxnines_protocol::entries::is_metric_name;
 use maxnines_protocol::templates::{
     Alert, Asked, Place, Problem, Problems, Target, Template, check_command, filled_sql, is_key,
     is_show, parse_duration, redis_command,
@@ -33,7 +36,9 @@ use maxnines_protocol::templates::{
 use crate::alert_conditions::{Names, Variable};
 use crate::alerting::{AlertRuleInput, check_rule_in};
 use crate::catalog::Catalog;
-use crate::metrics::{INSTANCE_LABEL, Kind, Labelled, Metric, ShowChart, Source, Unit};
+use crate::metrics::{
+    INSTANCE_LABEL, Kind, Labelled, Metric, ShowChart, Source, Stored, StoredKind, Unit, WorkedOut,
+};
 
 /// Something that can't be done to a template or one of its alert rules, such as
 /// changing a built-in template's HCL, which says why to whoever asked.
@@ -637,6 +642,13 @@ pub fn collector_of(key: &str) -> String {
 /// A database template runs once for each database, so each of its series is
 /// labelled with which, before the query's own labels. A metric that several
 /// queries give has the labels of them all.
+///
+/// Each says how it's stored when it's said as entries: with those labels in that
+/// order, as a running total if the template says it's one, a database at a time
+/// for a database template, and, for one with a `value`, how that's worked out
+/// when it's read. A column that's only there for others to be worked out from,
+/// whose name starts with `_`, is among them, as it's stored too: it's
+/// [hidden](Metric::is_hidden), so nothing lists it.
 pub fn metrics_of(template: &Template) -> Vec<(Metric, bool)> {
     struct Found {
         key: String,
@@ -724,18 +736,37 @@ pub fn metrics_of(template: &Template) -> Vec<(Metric, bool)> {
         }
     }
 
+    let mut worked_out: HashMap<String, WorkedOut> =
+        values::read_values(template).into_iter().collect();
     found
         .into_iter()
         // What's read is written into the stores' queries by name, so only names
         // a template's checks allow are read.
         .filter(|metric| {
+            let name = format!("{}.{}", template.key, metric.key);
             is_key(&template.key)
-                && is_key(&metric.key)
+                && !metric.key.contains('.')
+                && is_metric_name(&name)
                 && metric.labels.iter().all(|label| is_key(label))
         })
         .map(|metric| {
+            let name = format!("{}.{}", template.key, metric.key);
+            let stored = Stored {
+                labels: metric.labels.clone(),
+                // For a counters block's metric with a `value`, this is of the
+                // counter's own reading, which is what's stored under its name.
+                total: metric.total,
+                kind: match metric.kind {
+                    Kind::Flag => Some(StoredKind::Flag),
+                    Kind::Number | Kind::Seconds => Some(StoredKind::Number),
+                    // Only the database knows, so only the store does.
+                    Kind::Unknown => None,
+                },
+                per_item: instance,
+                worked_out: worked_out.remove(&name),
+            };
             let read = Metric {
-                name: format!("{}.{}", template.key, metric.key),
+                name,
                 title: metric.title.unwrap_or_else(|| {
                     format!("{} {}", template.name, metric.key.replace('_', " "))
                 }),
@@ -750,7 +781,7 @@ pub fn metrics_of(template: &Template) -> Vec<(Metric, bool)> {
                     total: metric.total,
                 }),
                 chart: ShowChart::WithData,
-                stored: None,
+                stored: Some(stored),
             };
             (read, metric.on)
         })

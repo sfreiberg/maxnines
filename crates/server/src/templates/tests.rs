@@ -854,10 +854,25 @@ fn mongodb_is_asked_with_commands_whose_fields_become_metrics() {
     assert_eq!(problems(DOCS), Vec::<String>::new());
     let template = parse(DOCS).unwrap();
     assert_eq!(discovered_names(&template), ["primary", "replica_set"]);
-    // What's only for working others out isn't a metric.
-    let metrics: Vec<(String, Kind)> = metrics_of(&template)
+    // What's only for working others out is stored, and isn't a metric anyone
+    // is shown.
+    let (hidden, shown): (Vec<Metric>, Vec<Metric>) = metrics_of(&template)
         .into_iter()
-        .map(|(metric, _)| (metric.name, metric.kind))
+        .map(|(metric, _)| metric)
+        .partition(Metric::is_hidden);
+    let hidden: Vec<&str> = hidden.iter().map(|metric| metric.name.as_str()).collect();
+    assert_eq!(
+        hidden,
+        [
+            "docs._health",
+            "docs._state",
+            "docs._optime",
+            "docs._leader"
+        ]
+    );
+    let metrics: Vec<(String, Kind)> = shown
+        .into_iter()
+        .map(|metric| (metric.name, metric.kind))
         .collect();
     assert_eq!(
         metrics,
@@ -1065,4 +1080,153 @@ fn the_built_in_redis_template_reads_what_real_redis_says() {
     assert_eq!(down["receiving"], 0.0);
     // Redis says -1 when it hasn't heard at all, which is nothing to chart.
     assert!(down.get("last_received").is_none(), "{down}");
+}
+
+/// One of the templates MaxNines comes with, by its key.
+fn shipped(key: &str) -> Template {
+    let all = built_in::all().unwrap().into_iter();
+    let mut templates = all.map(|built_in| parse(&built_in.source).unwrap());
+    templates.find(|template| template.key == key).unwrap()
+}
+
+#[test]
+fn a_templates_metrics_say_how_they_are_stored() {
+    use crate::metrics::{Input, StoredKind};
+
+    let postgres = own(&parse(&postgres_as_pg()).unwrap());
+    let stored = |name: &str| postgres[name].stored.clone().unwrap();
+    // With the labels a series' values come in, a database at a time.
+    assert_eq!(stored("slot_retained").labels, ["instance", "slot"]);
+    assert!(stored("slot_retained").per_item && stored("up").per_item);
+    assert_eq!(stored("up").kind, Some(StoredKind::Flag));
+    assert_eq!(stored("lag").kind, Some(StoredKind::Number));
+    // Only the database knows what this column is, so only the store does.
+    assert_eq!(stored("connections").kind, None);
+    assert!(stored("transactions").total && !stored("connections").total);
+    assert!(stored("transactions").worked_out.is_none());
+    // One with a `value` is worked out when it's read, from what's stored of the
+    // columns its CEL names.
+    let cache_hit = stored("cache_hit").worked_out.unwrap();
+    assert!(cache_hit.expr.contains("rate(blocks_hit)"));
+    let input = |name: &str| Input {
+        name: name.to_string(),
+        metric: format!("pg.{name}"),
+        total: true,
+    };
+    assert_eq!(
+        cache_hit.inputs,
+        [input("blocks_hit"), input("blocks_read")]
+    );
+    assert!(!stored("cache_hit").total);
+
+    // One that runs once on a host is read whole, and a counter's `value` is
+    // worked out from the counter's own reading, stored under the metric's name.
+    let iis = own(&parse(IIS).unwrap());
+    let running = iis["pool_running"].stored.clone().unwrap();
+    assert!(!running.per_item);
+    assert_eq!(running.labels, ["pool"]);
+    assert_eq!(running.kind, Some(StoredKind::Flag));
+    let worked_out = running.worked_out.unwrap();
+    assert_eq!(worked_out.inputs.len(), 1);
+    assert_eq!(worked_out.inputs[0].name, "value");
+    assert_eq!(worked_out.inputs[0].metric, "iis.pool_running");
+    assert!(!worked_out.inputs[0].total && !running.total);
+}
+
+#[test]
+fn a_counters_worked_out_metric_says_whether_its_own_reading_is_a_total() {
+    let template = parse(
+        r#"template "web" {
+             name    = "Web"
+             service = "W3SVC"
+             counters "sites" {
+               object  = "Web Service"
+               label   = "site"
+               metrics = {
+                 megabytes = { counter = "Total Bytes Sent", total = true, value = "rate(value) / 1048576" }
+                 busy      = { counter = "Current Connections", value = "value > 100" }
+               }
+             }
+           }"#,
+    )
+    .unwrap();
+    let web = own(&template);
+    let megabytes = web["megabytes"].stored.clone().unwrap();
+    // What's stored under its name is the counter's running total, which is
+    // rolled up as one, and which its CEL is given the change of.
+    assert!(megabytes.total);
+    let inputs = megabytes.worked_out.unwrap().inputs;
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].metric, "web.megabytes");
+    assert!(inputs[0].total);
+    let busy = web["busy"].stored.clone().unwrap();
+    assert!(!busy.total && !busy.worked_out.unwrap().inputs[0].total);
+}
+
+#[test]
+fn a_column_only_there_to_work_others_out_is_stored_and_never_listed() {
+    let mongodb = shipped("mongodb");
+    let catalog = Catalog::with_templates([&mongodb]);
+    let hidden = "mongodb._regular_asserts";
+
+    // A store asks how it's stored, as it's a running total to roll up as one.
+    let described = catalog.described(hidden).unwrap();
+    assert!(described.is_hidden());
+    let stored = described.stored.as_ref().unwrap();
+    assert!(stored.total && stored.per_item);
+    assert_eq!(stored.labels, ["instance"]);
+    assert!(catalog.describes(hidden) && catalog.describes("mongodb._resident_mb"));
+    assert!(
+        !catalog
+            .described("mongodb._resident_mb")
+            .unwrap()
+            .stored
+            .as_ref()
+            .unwrap()
+            .total
+    );
+
+    // Nothing else finds it: not a list, not something to choose from, not a
+    // condition, and not the template's own metrics.
+    let listed = |name: &str| catalog.all().iter().any(|metric| metric.name == name);
+    assert!(!listed(hidden) && listed("mongodb.asserts"));
+    assert!(catalog.numbers().all(|metric| !metric.is_hidden()));
+    assert!(catalog.find(hidden).is_none() && catalog.find_known(hidden).is_none());
+    assert!(
+        catalog
+            .of_template("mongodb")
+            .all(|metric| !metric.is_hidden())
+    );
+    assert!(catalog.of_template("mongodb").count() > 10);
+
+    // What's worked out from it names it as it's stored.
+    let asserts = catalog.find("mongodb.asserts").unwrap();
+    let worked_out = asserts
+        .stored
+        .as_ref()
+        .unwrap()
+        .worked_out
+        .as_ref()
+        .unwrap();
+    let inputs: Vec<(&str, bool)> = worked_out
+        .inputs
+        .iter()
+        .map(|input| (input.metric.as_str(), input.total))
+        .collect();
+    assert_eq!(
+        inputs,
+        [
+            ("mongodb._regular_asserts", true),
+            ("mongodb._warning_asserts", true)
+        ]
+    );
+
+    // It goes with its template, and one that's off still has it described, as
+    // what it stored is still there.
+    let mut off = mongodb.clone();
+    off.enabled = false;
+    assert!(Catalog::with_templates([&off]).describes(hidden));
+    let mut without = mongodb.clone();
+    without.queries.clear();
+    assert!(!catalog.with_template(&without).describes(hidden));
 }

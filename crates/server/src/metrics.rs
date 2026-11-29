@@ -16,8 +16,12 @@ use maxnines_protocol::entries::split_metric;
 use maxnines_protocol::templates::work::ACCOUNTS;
 use serde::Serialize;
 use serde_json::Value;
+use tokio::runtime::Handle;
 
 use crate::calculations::CalculationQuery;
+use crate::facts::unflatten;
+use crate::models::Database;
+use crate::store::worked_out::{HostFacts, WorkedOutReader};
 use crate::store::{MetricsReader, StoreStats, StoredMetric, latest_sample};
 use crate::times::Timestamp;
 
@@ -2904,6 +2908,26 @@ fn current_values(
     hosts
 }
 
+/// Hosts' facts as they are now in the main database, for the metrics whose
+/// `value` reads them.
+///
+/// A store's reader isn't async, and everything read through [`Metrics`] is read
+/// on a thread that's allowed to wait, never on one that runs connections. So the
+/// facts are waited for right there, on that thread, and only when a metric's CEL
+/// names `facts`, for the hosts whose readings it's being worked out from.
+struct DatabaseFacts {
+    database: Database,
+    runtime: Handle,
+}
+
+impl HostFacts for DatabaseFacts {
+    fn current(&self, host_ids: &[&str]) -> Result<HashMap<String, Value>> {
+        let flat = self.runtime.block_on(self.database.facts_of(host_ids))?;
+        let facts = flat.into_iter();
+        Ok(facts.map(|(id, flat)| (id, unflatten(&flat))).collect())
+    }
+}
+
 /// Reads stored metrics. Queries run off the async threads, and a panic in one
 /// only fails that request.
 #[derive(Clone)]
@@ -2912,8 +2936,17 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    pub fn new(reader: Arc<dyn MetricsReader>) -> Self {
-        Self { reader }
+    /// Reads through a store's reader, working out the metrics that are worked
+    /// out when they're read, with hosts' facts from the main database. It's
+    /// made on the runtime that the main database's work runs on.
+    pub fn new(reader: Arc<dyn MetricsReader>, database: Database) -> Self {
+        let facts = DatabaseFacts {
+            database,
+            runtime: Handle::current(),
+        };
+        Self {
+            reader: Arc::new(WorkedOutReader::new(reader, Arc::new(facts))),
+        }
     }
 
     pub async fn series(

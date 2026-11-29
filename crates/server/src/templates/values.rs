@@ -243,7 +243,6 @@ pub fn facts_of(facts: &Value) -> CelValue {
 /// counters, with `value` the metric's own stored reading. A name that's neither is
 /// an input all the same, one that's never read, so the metric isn't worked out.
 /// One that isn't CEL is left out, as saving a template refuses it.
-#[cfg_attr(not(test), expect(dead_code))]
 pub fn read_values(template: &Template) -> Vec<(String, WorkedOut)> {
     let stored_as = |key: &str| format!("{}.{key}", template.key);
     // In order of name, so a description is the same each time it's made.

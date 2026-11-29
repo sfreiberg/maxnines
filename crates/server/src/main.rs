@@ -434,7 +434,7 @@ async fn serve(path: &Path) -> Result<()> {
     let hosts = database.load_hosts().await.context("loading hosts")?;
     let mut store = store::open(&config.metrics, config.retention)?;
     store.use_catalog(database.shared_catalog());
-    let metrics = Metrics::new(store.reader()?);
+    let metrics = Metrics::new(store.reader()?, database.clone());
     let status = Arc::new(ServerStatus::new(
         config.metrics.path().map(Path::to_path_buf),
     )?);

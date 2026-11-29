@@ -957,8 +957,10 @@ mod tests {
             let markdown = file(&format!("{page}.md")).unwrap();
             let listed = metrics_listed(&markdown);
             let read = crate::templates::metrics_of(template);
+            // What's only there for others to be worked out from isn't listed.
             let expected: HashSet<&str> = read
                 .iter()
+                .filter(|(metric, _)| !metric.is_hidden())
                 .map(|(metric, _)| metric.name.as_str())
                 .collect();
             let mut missing: Vec<_> = expected.difference(&listed).collect();

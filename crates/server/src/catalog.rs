@@ -24,6 +24,9 @@ pub struct Catalog {
     /// Nothing lists, charts or keeps them, but a condition that names one can
     /// still be read, and finds no readings.
     off: HashMap<String, Arc<Metric>>,
+    /// Metrics that are only there for a template's others to be worked out from.
+    /// They're stored, so a store asks how, and nothing else finds them.
+    hidden: HashMap<String, Arc<Metric>>,
 }
 
 impl Default for Catalog {
@@ -43,6 +46,7 @@ impl Catalog {
                 .collect(),
             metrics,
             off: HashMap::new(),
+            hidden: HashMap::new(),
         }
     }
 
@@ -66,6 +70,7 @@ impl Catalog {
         catalog.metrics.retain(|metric| !theirs(metric));
         catalog.by_name.retain(|_, metric| !theirs(metric));
         catalog.off.retain(|_, metric| !theirs(metric));
+        catalog.hidden.retain(|_, metric| !theirs(metric));
         for (metric, _) in crate::templates::metrics_of(template) {
             catalog.insert(metric, true);
         }
@@ -104,6 +109,10 @@ impl Catalog {
             return;
         }
         let metric = Arc::new(metric);
+        if metric.is_hidden() {
+            self.hidden.insert(metric.name.clone(), metric);
+            return;
+        }
         if on {
             self.by_name.insert(metric.name.clone(), metric.clone());
             self.metrics.push(metric);
@@ -135,10 +144,17 @@ impl Catalog {
         self.find(name).or_else(|| self.off.get(name))
     }
 
-    /// Whether anything describes a metric of this name, on or off. One nothing
-    /// describes is read as [`Self::raw`] has it.
+    /// What describes the metric stored under this name, if anything does: one
+    /// that's read, one that's turned off, or one that's hidden. It's what a store
+    /// asks how a metric is stored, as a hidden one is stored like any other.
+    pub fn described(&self, name: &str) -> Option<&Arc<Metric>> {
+        self.find_known(name).or_else(|| self.hidden.get(name))
+    }
+
+    /// Whether anything describes a metric of this name. One nothing describes is
+    /// read as [`Self::raw`] has it.
     pub fn describes(&self, name: &str) -> bool {
-        self.find_known(name).is_some()
+        self.described(name).is_some()
     }
 
     /// A metric nothing describes, to read as it was said, as

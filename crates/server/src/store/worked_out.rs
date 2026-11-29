@@ -13,10 +13,6 @@
 //! A reader of a store goes inside a [`WorkedOutReader`], which answers for these
 //! metrics and leaves every other to the store.
 
-// Nothing describes a metric as worked out until the catalog is made from what
-// describes them, so nothing but the tests makes one of these yet.
-#![cfg_attr(not(test), expect(dead_code))]
-
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 

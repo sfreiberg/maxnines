@@ -451,3 +451,94 @@ async fn what_a_host_says_is_charted_whether_or_not_anything_describes_it() {
         .await;
     assert!(!page.body.contains("myapp.queue_depth"));
 }
+
+const SHOP: &str = r#"
+    template "shop" {
+      name     = "Shop"
+      database = "postgres"
+      query "load" {
+        sql     = "SELECT numbackends AS backends, xact_commit AS committed FROM pg_stat_database"
+        metrics = {
+          committed = { title = "Shop transactions committed", total = true }
+          per_core  = { title = "Shop sessions a core", value = "backends / facts.cpu.logical_cores" }
+          commits   = { title = "Shop commits", value = "rate(committed)", unit = "/s" }
+        }
+      }
+    }
+"#;
+
+/// Nothing is stored for a template's `value` metric: the server works it out
+/// each time it's read, from what the host said of the columns it names and from
+/// the host's facts, which are in the main database.
+#[tokio::test]
+async fn a_templates_value_is_worked_out_as_it_is_read_with_the_hosts_facts() {
+    let (server, reader) = start_storing().await;
+    let host = identity();
+    let id = host.id();
+    let mut client = server.connect_approved(&host, "db-1").await;
+    let template = crate::templates::load(SHOP, &json!({}), &server.state.catalog()).unwrap();
+    let database = &server.state.database;
+    database
+        .create_template(&template, crate::times::now())
+        .await
+        .unwrap();
+    let facts = AgentMessage::Facts {
+        facts: json!({ "cpu": { "logical_cores": 4 } }),
+    };
+    send(&mut client, &facts).await;
+    server.wait_for_facts(&id, 1).await;
+
+    let second = lately(30);
+    let first = second - TimeDelta::seconds(15);
+    let read = |time: Timestamp, backends: &str, commits: &str| {
+        vec![
+            entry("shop.backends", &["main"], time, number(backends)),
+            entry("shop.committed", &["main"], time, number(commits)),
+        ]
+    };
+    let mut said = read(first, "8", "1000");
+    said.extend(read(second, "12", "1060"));
+    let sent_at = lately(0);
+    send(&mut client, &entries(sent_at, said)).await;
+    wait_for_ack(&mut client, sent_at).await;
+
+    let key = Some(server.api_key.as_str());
+    let points = async |metric: &str| {
+        let path = format!("/api/v1/hosts/{id}/metrics/{metric}");
+        let body = json_body(&server.http("GET", &path, key).await);
+        assert_eq!(body["series"].as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(body["series"][0]["name"], "main");
+        let points = body["series"][0]["points"].as_array().unwrap().clone();
+        let highest = points.iter().filter_map(|point| point["max"].as_f64());
+        let lowest = points.iter().filter_map(|point| point["min"].as_f64());
+        (
+            lowest.fold(f64::INFINITY, f64::min),
+            highest.fold(f64::NEG_INFINITY, f64::max),
+        )
+    };
+    // 8 and then 12 sessions on 4 cores.
+    assert_eq!(points("shop.per_core").await, (2.0, 3.0));
+    // 60 commits in the 15 seconds between the two readings.
+    assert_eq!(points("shop.commits").await, (4.0, 4.0));
+
+    // Only what was read is stored. A column of a type only the database knows is
+    // read as the number it turned out to be, and a running total as its rate.
+    assert_eq!(
+        stored_names(&reader, &host),
+        ["shop.backends", "shop.committed"]
+    );
+    assert_eq!(points("shop.backends").await, (8.0, 12.0));
+    assert_eq!(points("shop.committed").await, (4.0, 4.0));
+    // Everything it said is described by its template.
+    let undescribed = server
+        .http("GET", &format!("/api/v1/hosts/{id}/metrics"), key)
+        .await;
+    assert_eq!(json_body(&undescribed), json!([]));
+
+    // The host's page charts what's worked out, under its title.
+    let page = Browser::default()
+        .get(&server, &format!("/hosts/{id}/metrics"))
+        .await;
+    assert!(page.body.contains("Shop sessions a core"));
+    assert!(page.body.contains("Shop commits"));
+}

@@ -100,7 +100,7 @@ impl ClickHouseStore {
             .context("listing the metrics to roll up")?;
         let catalog = self.catalog.get();
         let is_total = |name: &String| {
-            let described = catalog.find_known(name);
+            let described = catalog.described(name);
             described
                 .is_some_and(|metric| metric.stored.as_ref().is_some_and(|stored| stored.total))
         };
