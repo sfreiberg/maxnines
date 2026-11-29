@@ -1,0 +1,763 @@
+//! Entries in DuckDB: each reading in a table of its own kind, and the latest of
+//! every series in one row, under tables named `entry_` until the ones for
+//! collectors' output are gone.
+
+use std::collections::hash_map::Entry as Slot;
+use std::collections::{HashMap, HashSet};
+
+use anyhow::Result;
+use duckdb::types::{ToSqlOutput, ValueRef};
+use duckdb::{Connection, Transaction, appender_params_from_iter, params};
+use maxnines_protocol::entries::Entry;
+use tracing::warn;
+
+use super::super::can_store;
+use super::super::entries::{Arrival, Kept, Kind, Latest, Value, kept};
+use super::super::shared::MAX_SERIES_PER_HOST;
+use super::timestamp;
+use crate::times::Timestamp;
+
+/// Where a batch's changes to the latest readings wait to be made in one go. It's
+/// the connection's own, as nothing else has a use for it.
+const CREATE_CHANGES_TABLE: &str = "
+    CREATE TEMPORARY TABLE IF NOT EXISTS entry_latest_changes (
+        series_id       BIGINT    NOT NULL,
+        time            TIMESTAMP NOT NULL,
+        number          DOUBLE,
+        flag            BOOLEAN,
+        text            VARCHAR,
+        previous_time   TIMESTAMP,
+        previous_number DOUBLE
+    );
+";
+
+/// Makes what the writer's connection needs that isn't part of the database.
+pub(super) fn prepare(connection: &Connection) -> Result<()> {
+    connection.execute_batch(CREATE_CHANGES_TABLE)?;
+    Ok(())
+}
+
+/// Everything needed to turn an entry into rows without asking the database, as
+/// the writer is the only thing that adds to these tables.
+#[derive(Default)]
+pub(super) struct Memory {
+    /// Each metric's number, and its kind once it's had a value.
+    metrics: HashMap<String, (i32, Option<Kind>)>,
+    /// Each series' number, by its host and metric and then its values in order.
+    series: HashMap<(i32, i32), HashMap<Vec<String>, i64>>,
+    pub(super) series_per_host: HashMap<i32, usize>,
+    next_series: i64,
+    latest: HashMap<i64, Latest>,
+    /// Text that's current, so that only a change is written.
+    texts: HashMap<i64, String>,
+    /// Hosts and metrics already warned about, so a noisy one doesn't fill the log.
+    over_limit: HashSet<i32>,
+    mismatched: HashSet<i32>,
+}
+
+/// The latest reading of a series, as its row holds it.
+struct LatestRow {
+    /// Whether the series is new with this batch, so its row is too.
+    new: bool,
+    time: Timestamp,
+    number: Option<f64>,
+    flag: Option<bool>,
+    text: Option<String>,
+    previous: Option<(Timestamp, f64)>,
+}
+
+/// What a batch's entries add, gathered first so it can be written in one go.
+#[derive(Default)]
+pub(super) struct Rows {
+    metrics: Vec<(i32, String, Option<Kind>)>,
+    /// Metrics whose kind changed, or that have one now.
+    kinds: Vec<(i32, Kind)>,
+    series: Vec<(i64, i32, i32)>,
+    values: Vec<(i64, i32, String)>,
+    numbers: Vec<(Timestamp, i32, i64, f64)>,
+    flags: Vec<(Timestamp, i32, i64, bool)>,
+    texts: Vec<(Timestamp, i64, Option<String>)>,
+    /// One for each series whose latest reading changed, however often it did.
+    latest: HashMap<i64, LatestRow>,
+}
+
+impl Memory {
+    pub(super) fn load(connection: &Connection) -> Result<Self> {
+        let mut memory = Self::default();
+        let mut statement = connection.prepare("SELECT id, name, kind FROM entry_metrics")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i32>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, name, kind) = row?;
+            let kind = kind.as_deref().and_then(Kind::parse);
+            memory.metrics.insert(name, (id, kind));
+        }
+
+        let mut values: HashMap<i64, Vec<String>> = HashMap::new();
+        let mut statement = connection.prepare(
+            "SELECT series_id, value FROM entry_series_values ORDER BY series_id, position",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, value) = row?;
+            values.entry(id).or_default().push(value);
+        }
+
+        let mut statement =
+            connection.prepare("SELECT id, metric_id, host_number FROM entry_series")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i32>(1)?,
+                row.get::<_, i32>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, metric, host) = row?;
+            let known = memory.series.entry((host, metric)).or_default();
+            known.insert(values.remove(&id).unwrap_or_default(), id);
+            *memory.series_per_host.entry(host).or_default() += 1;
+            memory.next_series = memory.next_series.max(id + 1);
+        }
+
+        let mut statement = connection.prepare(
+            "SELECT series_id, time, number, previous_time, previous_number FROM entry_latest",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Timestamp>(1)?,
+                row.get::<_, Option<f64>>(2)?,
+                row.get::<_, Option<Timestamp>>(3)?,
+                row.get::<_, Option<f64>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, time, number, previous_time, previous_number) = row?;
+            let latest = Latest {
+                time,
+                number,
+                previous: previous_time.zip(previous_number),
+            };
+            memory.latest.insert(id, latest);
+        }
+
+        let mut statement = connection.prepare(
+            "SELECT series_id, arg_max_null(value, time) FROM entry_texts GROUP BY series_id
+             HAVING arg_max_null(value, time) IS NOT NULL",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, text) = row?;
+            memory.texts.insert(id, text);
+        }
+        Ok(memory)
+    }
+
+    /// A metric's number, for a value of this kind or for a run with nothing to
+    /// say, which has none. `None` for a value its metric can't hold.
+    fn metric(&mut self, name: &str, kind: Option<Kind>, rows: &mut Rows) -> Option<i32> {
+        let Some((id, known)) = self.metrics.get_mut(name) else {
+            let id = i32::try_from(self.metrics.len()).unwrap_or(i32::MAX) + 1;
+            self.metrics.insert(name.to_string(), (id, kind));
+            rows.metrics.push((id, name.to_string(), kind));
+            return Some(id);
+        };
+        let id = *id;
+        let (Some(kind), Some(stored)) = (kind, *known) else {
+            if let Some(kind) = kind {
+                *known = Some(kind);
+                rows.kinds.push((id, kind));
+            }
+            return Some(id);
+        };
+        let Some(now) = stored.with(kind) else {
+            if self.mismatched.insert(id) {
+                warn!(
+                    metric = name,
+                    stored = stored.as_str(),
+                    sent = kind.as_str(),
+                    "a value isn't the kind its metric was first stored as, ignoring it"
+                );
+            }
+            return None;
+        };
+        if now != stored {
+            *known = Some(now);
+            rows.kinds.push((id, now));
+        }
+        Some(id)
+    }
+
+    /// A series' number and whether it's new, or `None` once a host has as many
+    /// series as it's allowed.
+    fn series(
+        &mut self,
+        metric: i32,
+        host: i32,
+        values: &[String],
+        rows: &mut Rows,
+    ) -> Option<(i64, bool)> {
+        let known = self.series.entry((host, metric)).or_default();
+        if let Some(id) = known.get(values) {
+            return Some((*id, false));
+        }
+        let count = self.series_per_host.entry(host).or_default();
+        if *count >= MAX_SERIES_PER_HOST {
+            if self.over_limit.insert(host) {
+                warn!(
+                    host,
+                    "a host reached the limit on series, ignoring new ones"
+                );
+            }
+            return None;
+        }
+        *count += 1;
+        let id = self.next_series.max(1);
+        self.next_series = id + 1;
+        known.insert(values.to_vec(), id);
+        rows.series.push((id, metric, host));
+        for (position, value) in values.iter().enumerate() {
+            let position = i32::try_from(position).unwrap_or(i32::MAX);
+            rows.values.push((id, position, value.clone()));
+        }
+        Some((id, true))
+    }
+
+    /// Turns a host's entries into rows. Each has a time of its own, and one no
+    /// store can keep is refused outright, as a sample's is.
+    pub(super) fn add(&mut self, host: i32, entries: &[Entry], rows: &mut Rows) -> Result<()> {
+        for entry in entries {
+            let time = entry.time;
+            anyhow::ensure!(can_store(time), "an entry's time is out of range");
+            let Some(kept) = kept(entry) else {
+                continue;
+            };
+            let value = match kept {
+                Kept::Value(_, value) => Some(value),
+                Kept::Nothing => None,
+            };
+            let kind = match kept {
+                Kept::Value(kind, _) => Some(kind),
+                Kept::Nothing => None,
+            };
+            let Some(metric) = self.metric(&entry.metric, kind, rows) else {
+                continue;
+            };
+            let Some((series, new)) = self.series(metric, host, &entry.series, rows) else {
+                continue;
+            };
+
+            let number = value.and_then(|value| value.number());
+            let (arrival, latest) = match self.latest.entry(series) {
+                Slot::Occupied(slot) => {
+                    let latest = slot.into_mut();
+                    (latest.take(time, number), *latest)
+                }
+                Slot::Vacant(slot) => (Arrival::Newest, *slot.insert(Latest::first(time, number))),
+            };
+            let row = match arrival {
+                Arrival::Repeat => continue,
+                Arrival::Late => None,
+                Arrival::Newest => Some(LatestRow {
+                    new,
+                    time,
+                    number,
+                    flag: match value {
+                        Some(Value::Flag(flag)) => Some(flag),
+                        _ => None,
+                    },
+                    text: match value {
+                        Some(Value::Text(text)) => Some(text.to_string()),
+                        _ => None,
+                    },
+                    previous: latest.previous,
+                }),
+                // Only a number is ever the one before, so its series has no flag
+                // or text.
+                Arrival::Before => Some(LatestRow {
+                    new,
+                    time: latest.time,
+                    number: latest.number,
+                    flag: None,
+                    text: None,
+                    previous: latest.previous,
+                }),
+            };
+            if let Some(mut row) = row {
+                match rows.latest.entry(series) {
+                    Slot::Occupied(mut slot) => {
+                        row.new = slot.get().new;
+                        slot.insert(row);
+                    }
+                    Slot::Vacant(slot) => {
+                        slot.insert(row);
+                    }
+                }
+            }
+
+            match value {
+                Some(Value::Number(number)) => rows.numbers.push((time, metric, series, number)),
+                Some(Value::Flag(flag)) => rows.flags.push((time, metric, series, flag)),
+                Some(Value::Text(text)) => {
+                    if self.texts.get(&series).is_none_or(|known| known != text) {
+                        self.texts.insert(series, text.to_string());
+                        rows.texts.push((time, series, Some(text.to_string())));
+                    }
+                }
+                // Text its run no longer has anything to say for has stopped, so
+                // the same text again is news.
+                None => {
+                    if arrival == Arrival::Newest && self.texts.remove(&series).is_some() {
+                        rows.texts.push((time, series, None));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn double(number: Option<f64>) -> ToSqlOutput<'static> {
+    ToSqlOutput::Borrowed(number.map_or(ValueRef::Null, ValueRef::Double))
+}
+
+fn moment(time: Option<Timestamp>) -> ToSqlOutput<'static> {
+    time.map_or(ToSqlOutput::Borrowed(ValueRef::Null), timestamp)
+}
+
+/// Each appender is flushed by hand, because dropping one hides any failure.
+pub(super) fn write_rows(transaction: &Transaction<'_>, rows: &Rows) -> Result<()> {
+    if !rows.metrics.is_empty() {
+        let mut appender = transaction.appender("entry_metrics")?;
+        for (id, name, kind) in &rows.metrics {
+            appender.append_row(params![id, name, kind.map(Kind::as_str)])?;
+        }
+        appender.flush()?;
+    }
+    for (metric, kind) in &rows.kinds {
+        transaction.execute(
+            "UPDATE entry_metrics SET kind = ? WHERE id = ?",
+            params![kind.as_str(), metric],
+        )?;
+    }
+    if !rows.series.is_empty() {
+        let mut appender = transaction.appender("entry_series")?;
+        for (id, metric, host) in &rows.series {
+            appender.append_row(params![id, metric, host])?;
+        }
+        appender.flush()?;
+    }
+    if !rows.values.is_empty() {
+        let mut appender = transaction.appender("entry_series_values")?;
+        for (series, position, value) in &rows.values {
+            appender.append_row(params![series, position, value])?;
+        }
+        appender.flush()?;
+    }
+    if !rows.numbers.is_empty() {
+        let mut appender = transaction.appender("entry_numbers")?;
+        for (time, metric, series, value) in &rows.numbers {
+            let row = [
+                timestamp(*time),
+                ToSqlOutput::Borrowed(ValueRef::Int(*metric)),
+                ToSqlOutput::Borrowed(ValueRef::BigInt(*series)),
+                ToSqlOutput::Borrowed(ValueRef::Double(*value)),
+            ];
+            appender.append_row(appender_params_from_iter(row))?;
+        }
+        appender.flush()?;
+    }
+    if !rows.flags.is_empty() {
+        let mut appender = transaction.appender("entry_flags")?;
+        for (time, metric, series, value) in &rows.flags {
+            let row = [
+                timestamp(*time),
+                ToSqlOutput::Borrowed(ValueRef::Int(*metric)),
+                ToSqlOutput::Borrowed(ValueRef::BigInt(*series)),
+                ToSqlOutput::Borrowed(ValueRef::Boolean(*value)),
+            ];
+            appender.append_row(appender_params_from_iter(row))?;
+        }
+        appender.flush()?;
+    }
+    if !rows.texts.is_empty() {
+        let mut appender = transaction.appender("entry_texts")?;
+        for (time, series, text) in &rows.texts {
+            let value = text
+                .as_deref()
+                .map_or(ValueRef::Null, |text| ValueRef::Text(text.as_bytes()));
+            let row = [
+                timestamp(*time),
+                ToSqlOutput::Borrowed(ValueRef::BigInt(*series)),
+                ToSqlOutput::Borrowed(value),
+            ];
+            appender.append_row(appender_params_from_iter(row))?;
+        }
+        appender.flush()?;
+    }
+    write_latest(transaction, rows)
+}
+
+/// A new series' row is added, and the rest are changed together from a table of
+/// what they are now, as changing them a row at a time is far slower.
+fn write_latest(transaction: &Transaction<'_>, rows: &Rows) -> Result<()> {
+    for (new, table) in [(true, "entry_latest"), (false, "entry_latest_changes")] {
+        let mut wanted = rows.latest.iter().filter(|(_, row)| row.new == new);
+        if wanted.clone().next().is_none() {
+            continue;
+        }
+        let mut appender = transaction.appender(table)?;
+        for (series, latest) in &mut wanted {
+            let text = latest
+                .text
+                .as_deref()
+                .map_or(ValueRef::Null, |text| ValueRef::Text(text.as_bytes()));
+            let flag = latest.flag.map_or(ValueRef::Null, ValueRef::Boolean);
+            let row = [
+                ToSqlOutput::Borrowed(ValueRef::BigInt(*series)),
+                timestamp(latest.time),
+                double(latest.number),
+                ToSqlOutput::Borrowed(flag),
+                ToSqlOutput::Borrowed(text),
+                moment(latest.previous.map(|(time, _)| time)),
+                double(latest.previous.map(|(_, number)| number)),
+            ];
+            appender.append_row(appender_params_from_iter(row))?;
+        }
+        appender.flush()?;
+        drop(appender);
+        if !new {
+            transaction.execute_batch(
+                "UPDATE entry_latest
+                 SET time = changed.time, number = changed.number, flag = changed.flag,
+                     text = changed.text, previous_time = changed.previous_time,
+                     previous_number = changed.previous_number
+                 FROM entry_latest_changes changed
+                 WHERE entry_latest.series_id = changed.series_id;
+                 DELETE FROM entry_latest_changes;",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Deletes every entry of a host, by its number, which is free to be given to
+/// another host afterwards.
+pub(super) fn delete_host(transaction: &Transaction<'_>, host: i32) -> Result<()> {
+    let tables = [
+        "entry_numbers",
+        "entry_flags",
+        "entry_texts",
+        "entry_latest",
+        "entry_series_values",
+    ];
+    for table in tables {
+        transaction.execute(
+            &format!(
+                "DELETE FROM {table} WHERE series_id IN
+                     (SELECT id FROM entry_series WHERE host_number = ?)"
+            ),
+            params![host],
+        )?;
+    }
+    transaction.execute(
+        "DELETE FROM entry_series WHERE host_number = ?",
+        params![host],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use duckdb::Connection;
+
+    use super::super::DuckDbStore;
+    use super::MAX_SERIES_PER_HOST;
+    use crate::store::rollups::Retention;
+
+    type TestStore = DuckDbStore;
+
+    include!("../entry_contract_tests.rs");
+
+    fn in_memory() -> TestStore {
+        let connection = Connection::open_in_memory().unwrap();
+        DuckDbStore::with_connection(connection, Retention::KEEP_EVERYTHING).unwrap()
+    }
+
+    /// A writer starting on the same database, with nothing in memory but what
+    /// it loads.
+    fn restarted(store: TestStore) -> TestStore {
+        let connection = store.connection.try_clone().unwrap();
+        drop(store);
+        DuckDbStore::with_connection(connection, Retention::KEEP_EVERYTHING).unwrap()
+    }
+
+    fn at_its_limit(store: &mut TestStore, host: &str) {
+        say(store, host, vec![entry("host.up", &[], 1, flag(true))]);
+        let names = store.names.as_mut().unwrap();
+        let number = names.hosts[host];
+        let series = &mut names.entries.series_per_host;
+        series.insert(number, MAX_SERIES_PER_HOST);
+    }
+
+    /// Every row of a query.
+    fn rows<T>(
+        store: &TestStore,
+        sql: &str,
+        read: impl Fn(&duckdb::Row<'_>) -> duckdb::Result<T>,
+    ) -> Vec<T> {
+        let mut statement = store.connection.prepare(sql).unwrap();
+        let rows = statement.query_map([], |row| read(row)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    fn count(store: &TestStore, sql: &str) -> i64 {
+        let connection = &store.connection;
+        connection.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    fn stored_entries(store: &TestStore) -> HeldEntries {
+        let mut values: std::collections::HashMap<i64, Vec<String>> = Default::default();
+        let positions = rows(
+            store,
+            "SELECT series_id, position, value FROM entry_series_values
+             ORDER BY series_id, position",
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, usize>(1)?, row.get(2)?)),
+        );
+        for (series, position, value) in positions {
+            let values = values.entry(series).or_default();
+            assert_eq!(position, values.len(), "positions count from 0");
+            values.push(value);
+        }
+        let series: std::collections::HashMap<i64, (String, String)> = rows(
+            store,
+            "SELECT s.id, h.host_id, m.name FROM entry_series s
+             JOIN hosts h ON h.number = s.host_number
+             JOIN entry_metrics m ON m.id = s.metric_id",
+            |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))),
+        )
+        .into_iter()
+        .collect();
+        let named = |id: i64| {
+            let (host, metric) = series[&id].clone();
+            (host, metric, values.get(&id).cloned().unwrap_or_default())
+        };
+        let of_series = |id: i64, time_ms: i64| {
+            let (host, metric, series) = named(id);
+            (host, metric, series, time_ms)
+        };
+
+        let mut held = HeldEntries {
+            kinds: rows(
+                store,
+                "SELECT name, kind FROM entry_metrics WHERE kind IS NOT NULL",
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ),
+            ..HeldEntries::default()
+        };
+        // Each reading says its metric as well as its series, and they agree.
+        for table in ["entry_numbers", "entry_flags"] {
+            let sql = format!(
+                "SELECT count(*) FROM {table} r JOIN entry_series s ON s.id = r.series_id
+                 WHERE s.metric_id <> r.metric_id"
+            );
+            assert_eq!(count(store, &sql), 0, "{table}");
+        }
+        let numbers = rows(
+            store,
+            "SELECT series_id, epoch_ms(time), value FROM entry_numbers",
+            |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, f64>(2)?)),
+        );
+        for (id, time_ms, value) in numbers {
+            let (host, metric, series, time_ms) = of_series(id, time_ms);
+            held.numbers.push((host, metric, series, time_ms, value));
+        }
+        let flags = rows(
+            store,
+            "SELECT series_id, epoch_ms(time), value FROM entry_flags",
+            |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, bool>(2)?)),
+        );
+        for (id, time_ms, value) in flags {
+            let (host, metric, series, time_ms) = of_series(id, time_ms);
+            held.flags.push((host, metric, series, time_ms, value));
+        }
+        let texts = rows(
+            store,
+            "SELECT series_id, epoch_ms(time), value FROM entry_texts",
+            |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, Option<String>>(2)?)),
+        );
+        for (id, time_ms, value) in texts {
+            let (host, metric, series, time_ms) = of_series(id, time_ms);
+            held.texts.push((host, metric, series, time_ms, value));
+        }
+
+        let latest = rows(
+            store,
+            "SELECT series_id, epoch_ms(time), number, flag, text,
+                    epoch_ms(previous_time), previous_number
+             FROM entry_latest",
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<f64>>(2)?,
+                    row.get::<_, Option<bool>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<f64>>(6)?,
+                ))
+            },
+        );
+        assert_eq!(latest.len(), series.len(), "one for every series");
+        for (id, time_ms, number, flag, text, previous_ms, previous) in latest {
+            let (host, metric, series) = named(id);
+            let value = match (number, flag, text) {
+                (Some(number), None, None) => HeldValue::Number(number),
+                (None, Some(flag), None) => HeldValue::Flag(flag),
+                (None, None, Some(text)) => HeldValue::Text(text),
+                (None, None, None) => HeldValue::Nothing,
+                other => panic!("a reading with more than one value: {other:?}"),
+            };
+            held.latest.push(HeldLatest {
+                host,
+                metric,
+                series,
+                time_ms,
+                value,
+                previous: previous_ms.zip(previous),
+            });
+        }
+        let waiting = count(store, "SELECT count(*) FROM entry_latest_changes");
+        assert_eq!(waiting, 0, "every change was made");
+        held
+    }
+
+    #[test]
+    fn a_write_the_database_refuses_forgets_what_it_learned() {
+        let mut store = in_memory();
+        store
+            .connection
+            .execute_batch("DROP TABLE entry_flags")
+            .unwrap();
+
+        let entries = vec![
+            entry("cpu.usage", &[], 1000, number("1.5")),
+            entry("check.up", &["site"], 1000, flag(true)),
+        ];
+        assert!(store.write(&[said("a", 1000, entries)]).is_err());
+
+        let names = store.names.as_ref().unwrap();
+        assert!(names.hosts.is_empty());
+        assert!(names.entries.metrics.is_empty());
+        assert!(names.entries.series.is_empty());
+        assert!(names.entries.latest.is_empty());
+        assert_eq!(count(&store, "SELECT count(*) FROM entry_numbers"), 0);
+    }
+
+    /// A new connection has to make its own table of changes before the first
+    /// write changes a row.
+    #[test]
+    fn entries_survive_reopening_the_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("m.duckdb");
+        let entries = |time_ms, total| {
+            vec![
+                entry("network.received_bytes", &["eth0"], time_ms, number(total)),
+                entry("service.state", &["nginx"], time_ms, text("active")),
+            ]
+        };
+
+        let mut store = DuckDbStore::open(&path, "1GB", Retention::default()).unwrap();
+        say(&mut store, "a", entries(1000, "100"));
+        store.close().unwrap();
+        drop(store);
+
+        let mut store = DuckDbStore::open(&path, "1GB", Retention::default()).unwrap();
+        say(&mut store, "a", entries(2000, "250"));
+
+        let held = held(&store);
+        assert_eq!(held.numbers.len(), 2);
+        assert_eq!(held.texts.len(), 1, "unchanged text isn't saved again");
+        assert_eq!(
+            held.latest[0],
+            latest_of(
+                "a",
+                "network.received_bytes",
+                &["eth0"],
+                2000,
+                HeldValue::Number(250.0),
+                Some((1000, 100.0))
+            )
+        );
+    }
+
+    /// A host's number is given to the next new host once it's deleted, which
+    /// mustn't find the deleted host's entries under it.
+    #[test]
+    fn a_deleted_hosts_entries_are_gone_before_its_number_is_used_again() {
+        let mut store = in_memory();
+        let entries = |total| {
+            vec![
+                entry("network.received_bytes", &["eth0"], 5000, number(total)),
+                entry("check.up", &["site"], 5000, flag(true)),
+                entry("service.state", &["nginx"], 5000, text("active")),
+                entry("postgres.lag", &["main"], 5000, Reading::Nothing),
+            ]
+        };
+        say(&mut store, "kept", entries("100"));
+        let kept = held(&store);
+        say(&mut store, "gone", entries("200"));
+
+        store.delete_host("gone").unwrap();
+
+        assert_eq!(held(&store), kept);
+        for table in [
+            "entry_numbers",
+            "entry_flags",
+            "entry_texts",
+            "entry_latest",
+            "entry_series_values",
+        ] {
+            let sql = format!(
+                "SELECT count(*) FROM {table}
+                 WHERE series_id NOT IN (SELECT id FROM entry_series)"
+            );
+            assert_eq!(count(&store, &sql), 0, "{table}");
+        }
+
+        // An older reading than the deleted host's isn't late for the new one.
+        say(
+            &mut store,
+            "new",
+            vec![entry(
+                "network.received_bytes",
+                &["eth0"],
+                1000,
+                number("7"),
+            )],
+        );
+        let held = held(&store);
+        assert_eq!(held.latest.len(), kept.latest.len() + 1);
+        assert_eq!(
+            held.latest[4],
+            latest_of(
+                "new",
+                "network.received_bytes",
+                &["eth0"],
+                1000,
+                HeldValue::Number(7.0),
+                None
+            )
+        );
+    }
+}

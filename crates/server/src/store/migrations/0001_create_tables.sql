@@ -104,3 +104,71 @@ CREATE TABLE rollup_progress (
 CREATE TABLE rollup_redo (
     hour TIMESTAMP NOT NULL
 );
+
+-- What's said as entries, one reading of one metric for one series at a time, in
+-- tables of its own until the ones above for collectors' output are gone, when
+-- these take their names.
+--
+-- A metric by its whole name, like cpu.usage. Its kind is whatever its first value
+-- was, int, float, flag or text, and a number that's ever had a fraction is a float
+-- from then on. There's none until it has a value, as a run with nothing to say for
+-- a metric doesn't say what it is.
+CREATE TABLE entry_metrics (
+    id   INTEGER NOT NULL PRIMARY KEY,
+    name VARCHAR NOT NULL,
+    kind VARCHAR
+);
+
+CREATE TABLE entry_series (
+    id          BIGINT  NOT NULL PRIMARY KEY,
+    metric_id   INTEGER NOT NULL,
+    host_number INTEGER NOT NULL
+);
+
+-- What tells a series from its metric's others, like a disk's mount point: a list
+-- of values, in the order the metric's description names them, which is all there
+-- is to tell them by. Most have one or none.
+CREATE TABLE entry_series_values (
+    series_id BIGINT  NOT NULL,
+    position  INTEGER NOT NULL,
+    value     VARCHAR NOT NULL
+);
+
+-- Numbers as they were sent, at the time each was read. A running total is kept as
+-- the total, and its rate is worked out when it's read.
+CREATE TABLE entry_numbers (
+    time      TIMESTAMP NOT NULL,
+    metric_id INTEGER   NOT NULL,
+    series_id BIGINT    NOT NULL,
+    value     DOUBLE    NOT NULL
+);
+
+-- Yes or no.
+CREATE TABLE entry_flags (
+    time      TIMESTAMP NOT NULL,
+    metric_id INTEGER   NOT NULL,
+    series_id BIGINT    NOT NULL,
+    value     BOOLEAN   NOT NULL
+);
+
+-- Text, only when it changes. No value, NULL, means it stopped.
+CREATE TABLE entry_texts (
+    time      TIMESTAMP NOT NULL,
+    series_id BIGINT    NOT NULL,
+    value     VARCHAR
+);
+
+-- The latest reading of each series: when it was read, and its value in the column
+-- for its kind. All three are NULL when its run had nothing to say, which is still
+-- worth a row, as it says the run happened. A number has the one read before it
+-- too, so the latest rate of a running total takes one row to work out. A reading
+-- that arrives late never replaces a newer one here.
+CREATE TABLE entry_latest (
+    series_id       BIGINT    NOT NULL PRIMARY KEY,
+    time            TIMESTAMP NOT NULL,
+    number          DOUBLE,
+    flag            BOOLEAN,
+    text            VARCHAR,
+    previous_time   TIMESTAMP,
+    previous_number DOUBLE
+);

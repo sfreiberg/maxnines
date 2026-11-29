@@ -1,3 +1,5 @@
+mod entries;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -74,6 +76,8 @@ struct Names {
     text_series: HashMap<(i32, i32), HashMap<i64, String>>,
     /// Agents already warned about, so a noisy one doesn't fill the log.
     over_limit: HashSet<i32>,
+    /// The same for what's said as entries, which has tables of its own.
+    entries: entries::Memory,
 }
 
 impl Names {
@@ -152,6 +156,7 @@ impl Names {
             }
             names.texts.insert(id, text);
         }
+        names.entries = entries::Memory::load(connection)?;
         Ok(names)
     }
 }
@@ -167,6 +172,7 @@ struct Rows {
     labels: Vec<(i64, String, String)>,
     numbers: Vec<(Timestamp, i32, i64, f64)>,
     texts: Vec<(Timestamp, i64, Option<String>)>,
+    entries: entries::Rows,
 }
 
 impl Names {
@@ -250,11 +256,11 @@ impl Names {
     fn add_sample(&mut self, new: &NewSample, rows: &mut Rows) -> Result<()> {
         let time = new.time;
         anyhow::ensure!(can_store(time), "a sample's time is out of range");
-        // Entries aren't stored yet, and nothing sends them.
-        let Said::Collected(metrics) = &new.said else {
-            return Ok(());
-        };
         let host = self.host(&new.host_id, rows);
+        let metrics = match &new.said {
+            Said::Collected(metrics) => metrics,
+            Said::Entries(entries) => return self.entries.add(host, entries, &mut rows.entries),
+        };
         for (name, output) in metrics {
             if name.len() > MAX_NAME_BYTES {
                 continue;
@@ -415,7 +421,7 @@ fn write_rows(transaction: &Transaction<'_>, rows: &Rows) -> Result<()> {
         }
         appender.flush()?;
     }
-    Ok(())
+    entries::write_rows(transaction, &rows.entries)
 }
 
 pub struct DuckDbStore {
@@ -451,6 +457,7 @@ impl DuckDbStore {
 
     fn with_connection(mut connection: Connection, retention: Retention) -> Result<Self> {
         migrate(&mut connection, MIGRATIONS)?;
+        entries::prepare(&connection).context("preparing to store entries")?;
         let names = Names::load(&connection).context("loading metric names")?;
         let mut statement = connection.prepare("SELECT metric, done_until FROM rollup_progress")?;
         let progress = statement
@@ -558,6 +565,7 @@ impl DuckDbStore {
             )?;
         }
         transaction.execute("DELETE FROM series WHERE host_number = ?", params![host])?;
+        entries::delete_host(&transaction, host)?;
         transaction.execute("DELETE FROM hosts WHERE number = ?", params![host])?;
         transaction.commit()?;
         Ok(())

@@ -5,6 +5,7 @@
 
 mod clickhouse;
 mod duckdb;
+mod entries;
 mod flatten;
 pub mod rollups;
 mod shared;

@@ -856,6 +856,13 @@ erDiagram
     series ||..o{ samples_recent : "new numbers"
     series ||..o{ samples : "numbers"
     series ||..o{ texts : "text"
+    entry_metrics ||..o{ entry_series : "measured as"
+    hosts ||..o{ entry_series : "reports"
+    entry_series ||..o{ entry_series_values : "told apart by"
+    entry_series ||..o{ entry_numbers : "numbers"
+    entry_series ||..o{ entry_flags : "yes or no"
+    entry_series ||..o{ entry_texts : "text"
+    entry_series ||..|| entry_latest : "latest reading"
 
     collectors {
         int id PK
@@ -925,10 +932,64 @@ erDiagram
     rollup_redo {
         timestamp hour "its start"
     }
+    entry_metrics {
+        int id PK
+        string name "the metric's whole name, like cpu.usage"
+        string kind "int, float, flag or text, NULL until it has a value"
+    }
+    entry_series {
+        bigint id PK
+        int metric_id
+        int host_number
+    }
+    entry_series_values {
+        bigint series_id
+        int position "from 0"
+        string value "like a disk's mount point"
+    }
+    entry_numbers {
+        timestamp time
+        int metric_id
+        bigint series_id
+        double value
+    }
+    entry_flags {
+        timestamp time
+        int metric_id
+        bigint series_id
+        boolean value
+    }
+    entry_texts {
+        timestamp time
+        bigint series_id
+        string value "NULL when it stopped"
+    }
+    entry_latest {
+        bigint series_id PK
+        timestamp time "when it was last read"
+        double number "NULL unless it's a number"
+        boolean flag "NULL unless it's a yes or no"
+        string text "NULL unless it's text"
+        timestamp previous_time "when the number before it was read"
+        double previous_number
+    }
 ```
 
 The view `all_samples` is `samples` and `samples_recent` together, and
 `schema_migrations` records the migrations that have run.
+
+The `entry_` tables hold what's sent as entries, one reading of one metric for one
+series at a time, and take over from the tables above, whose names they get once
+those are gone. A metric is known by its whole name, and is the kind its first
+value was: a number, a yes or no kept as a real `BOOLEAN`, or text. A series is a
+metric on a host for one list of values, which `entry_series_values` keeps in
+order, as there are no names to keep them by. Numbers and yes-or-nos are kept
+every time they're read, at the time each was read, and text only when it changes.
+`entry_latest` has one row for every series: when it was last read and what it
+was, in the column for its kind, or in none of them when its run had nothing to
+say. For a number it also keeps the one read before, which is what a running
+total's rate is worked out from. A reading that arrives late is stored and never
+replaces a newer row there. Errors aren't kept in the metrics store.
 
 ## Metrics store: ClickHouse
 
