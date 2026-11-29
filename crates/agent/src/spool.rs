@@ -3,9 +3,11 @@
 //! which keeps them through a restart. Either way the newest samples win when space
 //! runs out, because recent data is what people want after an outage.
 //!
-//! A sample stays here until the server says it's stored. Losing the connection puts
-//! everything it hadn't confirmed back in line, and the server ignores any sample it
-//! did store but couldn't say so in time.
+//! A sample stays here until the server says it's stored. One the server hasn't said
+//! so of a minute after it went goes again, as a message can be lost on a connection
+//! that stays up. Losing the connection puts everything it hadn't confirmed back in
+//! line. Either way the server ignores any sample it did store but couldn't say so
+//! in time, and says so again.
 //!
 //! After an outage every agent has a backlog at once, so saved samples go at a slow,
 //! steady pace behind live ones. That keeps dashboards and alerts current, and keeps
@@ -45,11 +47,12 @@ const FILES_KEPT: u64 = 16;
 /// about an hour and a half to send, and a thousand agents catching up add about
 /// 1,000 samples a second.
 const BACKLOG_GAP: Duration = Duration::from_secs(1);
-/// How long to wait to hear about a saved sample before sending it again.
+/// How long to wait to hear about a sample before sending it again.
 const ACK_WAIT: Duration = Duration::from_secs(60);
-/// How many times a saved sample is sent while the server confirms others but not it.
-/// A server that can't store anything confirms nothing, and that never counts, so a
-/// database outage can't use these up. It keeps one bad sample from blocking the rest.
+/// How many times a sample is sent while the server confirms others but not it. A
+/// server that can't store anything confirms nothing, and that never counts, so a
+/// database outage can't use these up. It keeps one bad sample from being sent for
+/// ever, and a saved one from blocking the rest.
 const MAX_SENDS: u32 = 5;
 const LOCK_WAIT: Duration = Duration::from_millis(500);
 const LOCK_RETRY_EVERY: Duration = Duration::from_millis(10);
@@ -60,6 +63,30 @@ const LOCK_RETRY_EVERY: Duration = Duration::from_millis(10);
 struct Entry {
     text: Utf8Bytes,
     taken_at: DateTime<Utc>,
+    /// The last time it went to the server, for one in memory that has gone and
+    /// isn't confirmed yet.
+    sent: Option<Sent>,
+}
+
+impl Entry {
+    fn new(text: Utf8Bytes, taken_at: DateTime<Utc>) -> Self {
+        Self {
+            text,
+            taken_at,
+            sent: None,
+        }
+    }
+}
+
+/// The last time a sample in memory went to the server.
+#[derive(Debug, Clone, Copy)]
+struct Sent {
+    at: Instant,
+    /// How many samples the server had confirmed by then, which says whether it
+    /// has confirmed any other since.
+    confirmed: u64,
+    /// How many times it has gone again while the server was confirming others.
+    wasted_sends: u32,
 }
 
 /// A saved sample that's been sent, to remove it once the server confirms it.
@@ -106,7 +133,10 @@ struct Shared {
 struct State {
     memory: VecDeque<Entry>,
     /// How many of the samples in memory have been sent, counting from the oldest.
+    /// Each of those says when it last went.
     unconfirmed: usize,
+    /// How many samples the server has confirmed.
+    confirmed: u64,
     disk: Disk,
     /// Whether the disk's thread has samples it's still saving.
     saving: bool,
@@ -121,7 +151,8 @@ struct State {
     saved_unconfirmed: Option<SavedPlace>,
     /// How many times that sample went while the server was confirming others.
     wasted_sends: u32,
-    others_confirmed: bool,
+    /// How many samples the server had confirmed when that sample last went.
+    saved_confirmed: u64,
     online: bool,
     backlog_due: Instant,
     warned_of_drops: bool,
@@ -146,6 +177,7 @@ impl Spool {
             state: Mutex::new(State {
                 memory: VecDeque::new(),
                 unconfirmed: 0,
+                confirmed: 0,
                 disk: Disk::Opening,
                 saving: false,
                 removals: Vec::new(),
@@ -153,7 +185,7 @@ impl Spool {
                 saved_bytes: 0,
                 saved_unconfirmed: None,
                 wasted_sends: 0,
-                others_confirmed: false,
+                saved_confirmed: 0,
                 online: false,
                 backlog_due: Instant::now(),
                 warned_of_drops: false,
@@ -193,10 +225,7 @@ impl Spool {
     }
 
     pub fn push(&self, text: String, taken_at: DateTime<Utc>) {
-        let entry = Entry {
-            text: text.into(),
-            taken_at,
-        };
+        let entry = Entry::new(text.into(), taken_at);
         let mut state = self.state();
         state.memory.push_back(entry);
         if state.memory.len() > MAX_IN_MEMORY && !state.can_save() {
@@ -219,7 +248,7 @@ impl Spool {
             state.warned_of_drops = false;
             state.warned_of_saving = false;
         } else {
-            state.unconfirmed = 0;
+            state.forget_sends();
             state.saved_unconfirmed = None;
             state.wasted_sends = 0;
             state.backlog_due = Instant::now();
@@ -241,13 +270,11 @@ impl Spool {
 
     /// The next sample to send, which stays here until [`Spool::acked`]. If sending it
     /// fails the connection ends, and that puts it back in line. Live samples come
-    /// first, then saved ones when one is due.
+    /// first: one that hasn't gone yet, then one that went long enough ago to go
+    /// again. Then saved ones, when one is due.
     pub fn next(&self) -> Option<Utf8Bytes> {
         let mut state = self.state();
-        let unconfirmed = state.unconfirmed;
-        if let Some(entry) = state.memory.get(unconfirmed) {
-            let text = entry.text.clone();
-            state.unconfirmed += 1;
+        if let Some(text) = state.next_live(Instant::now(), self.shared.ack_wait) {
             return Some(text);
         }
         if Instant::now() < state.backlog_due {
@@ -260,6 +287,7 @@ impl Spool {
         }
         let (text, place) = state.backlog.clone()?;
         state.saved_unconfirmed = Some(place);
+        state.saved_confirmed = state.confirmed;
         state.backlog_due = Instant::now() + self.shared.ack_wait;
         Some(text)
     }
@@ -270,6 +298,7 @@ impl Spool {
         let place = state.saved_unconfirmed.filter(|p| p.taken_at == taken_at);
         if let Some(place) = place {
             state.backlog_due = Instant::now() + self.shared.backlog_gap;
+            state.confirmed += 1;
             state.remove_saved(place);
             drop(state);
             self.ask_disk();
@@ -285,7 +314,7 @@ impl Spool {
         if let Some(index) = found {
             state.memory.remove(index);
             state.unconfirmed -= 1;
-            state.others_confirmed = true;
+            state.confirmed += 1;
         }
     }
 
@@ -306,17 +335,20 @@ impl Spool {
         self.state().saved_bytes
     }
 
-    /// Waits until there's something to send. Only one task may wait.
+    /// Waits until there's something to send: a new sample, one that went long
+    /// enough ago to go again, or a saved one that's due. Only one task may wait.
     pub async fn wait(&self) {
         loop {
-            let backlog_due = {
+            let due = {
                 let state = self.state();
                 if state.memory.len() > state.unconfirmed {
                     return;
                 }
-                state.backlog.is_some().then_some(state.backlog_due)
+                let backlog_due = state.backlog.is_some().then_some(state.backlog_due);
+                let resend_due = state.resend_due(self.shared.ack_wait);
+                backlog_due.into_iter().chain(resend_due).min()
             };
-            match backlog_due {
+            match due {
                 Some(due) => tokio::select! {
                     () = sleep_until(due) => return,
                     () = self.shared.arrived.notified() => {}
@@ -356,14 +388,74 @@ impl State {
             && (!self.online || self.memory.len() > MAX_IN_MEMORY)
     }
 
-    /// What's to be saved, which leaves memory as it goes.
+    /// What's to be saved, which leaves memory as it goes. Once saved, a sample
+    /// that had been sent is sent again as a saved one is.
     fn take_for_saving(&mut self) -> Option<Vec<Entry>> {
         if !self.wants_saving() {
             return None;
         }
-        self.unconfirmed = 0;
+        self.forget_sends();
         self.saving = true;
         Some(self.memory.drain(..).collect())
+    }
+
+    /// Puts every sample in memory back in line, as though none had been sent.
+    fn forget_sends(&mut self) {
+        self.unconfirmed = 0;
+        for entry in &mut self.memory {
+            entry.sent = None;
+        }
+    }
+
+    /// The next live sample to send, at `now`: the oldest that hasn't gone, or
+    /// else, of those that went `ack_wait` ago or longer and still aren't
+    /// confirmed, the one that went longest ago, which goes again. One the server
+    /// has confirmed others since, time after time, is given up on, as it never
+    /// will be.
+    fn next_live(&mut self, now: Instant, ack_wait: Duration) -> Option<Utf8Bytes> {
+        let confirmed = self.confirmed;
+        if let Some(entry) = self.memory.get_mut(self.unconfirmed) {
+            entry.sent = Some(Sent {
+                at: now,
+                confirmed,
+                wasted_sends: 0,
+            });
+            self.unconfirmed += 1;
+            return Some(entry.text.clone());
+        }
+        loop {
+            let (index, mut sent) = self
+                .sent()
+                .filter(|(_, sent)| now >= sent.at + ack_wait)
+                .min_by_key(|(_, sent)| sent.at)?;
+            if sent.confirmed != confirmed {
+                sent.wasted_sends += 1;
+            }
+            if sent.wasted_sends >= MAX_SENDS {
+                warn!("the server keeps refusing a sample, skipping it");
+                self.memory.remove(index);
+                self.unconfirmed -= 1;
+                continue;
+            }
+            sent.at = now;
+            sent.confirmed = confirmed;
+            let entry = &mut self.memory[index];
+            entry.sent = Some(sent);
+            return Some(entry.text.clone());
+        }
+    }
+
+    /// The samples in memory that have gone and aren't confirmed, each with where
+    /// it is and when it last went.
+    fn sent(&self) -> impl Iterator<Item = (usize, Sent)> + '_ {
+        let sent = self.memory.iter().take(self.unconfirmed).enumerate();
+        sent.filter_map(|(index, entry)| Some((index, entry.sent?)))
+    }
+
+    /// When the first of the samples that have gone is due to go again, if any
+    /// are waiting to be confirmed.
+    fn resend_due(&self, ack_wait: Duration) -> Option<Instant> {
+        self.sent().map(|(_, sent)| sent.at + ack_wait).min()
     }
 
     /// Samples that couldn't be saved stay in memory, behind those sent since, and
@@ -396,7 +488,6 @@ impl State {
     fn remove_saved(&mut self, place: SavedPlace) {
         self.saved_unconfirmed = None;
         self.wasted_sends = 0;
-        self.others_confirmed = false;
         if self
             .backlog
             .as_ref()
@@ -413,9 +504,9 @@ impl State {
         let Some(place) = self.saved_unconfirmed else {
             return false;
         };
-        if self.others_confirmed {
+        if self.confirmed != self.saved_confirmed {
             self.wasted_sends += 1;
-            self.others_confirmed = false;
+            self.saved_confirmed = self.confirmed;
         }
         if self.wasted_sends < MAX_SENDS {
             return false;
@@ -930,10 +1021,7 @@ mod tests {
     fn samples_that_could_not_be_saved_make_way_for_newer_ones() {
         let (_parent, path) = folder();
         let spool = unpaced(&path);
-        let entry = |time: u64| Entry {
-            text: sample(time).into(),
-            taken_at: at(time),
-        };
+        let entry = |time: u64| Entry::new(sample(time).into(), at(time));
         let mut state = spool.state();
         state.memory.clear();
         // Three sent since the save began, waiting to be confirmed.
@@ -1091,6 +1179,145 @@ mod tests {
 
         settle(&spool);
         assert_eq!(drain(&spool), ["1"], "the connection went before it did");
+    }
+
+    /// Sends live samples again as soon as asked for them, and saved ones never,
+    /// so only what's in memory is being sent.
+    fn impatient_live(folder: &Path) -> Spool {
+        opened(Spool::with_limits(
+            folder,
+            MAX_SAVED_BYTES,
+            Duration::from_secs(3600),
+            Duration::ZERO,
+            LOCK_WAIT,
+        ))
+    }
+
+    /// On a paused clock, so the wait is exactly what it's told and no shorter.
+    #[tokio::test(start_paused = true)]
+    async fn a_live_sample_not_heard_of_goes_again_after_the_wait_and_not_before() {
+        let (_parent, path) = folder();
+        let ack_wait = Duration::from_millis(200);
+        let spool = opened(Spool::with_limits(
+            &path,
+            MAX_SAVED_BYTES,
+            Duration::ZERO,
+            ack_wait,
+            LOCK_WAIT,
+        ));
+        spool.set_online(true);
+        spool.push(sample(1), at(1));
+        spool.push(sample(2), at(2));
+        settle(&spool);
+        assert_eq!(next(&spool), Some(sample(1)));
+        let sent = Instant::now();
+        assert_eq!(next(&spool), Some(sample(2)));
+        assert_eq!(next(&spool), None, "neither is due again yet");
+        // The second is heard of, so only the first goes again.
+        spool.acked(at(2));
+
+        spool.wait().await;
+
+        assert_eq!(sent.elapsed(), ack_wait);
+        assert_eq!(next(&spool), Some(sample(1)));
+        assert_eq!(next(&spool), None, "it waits again from when it last went");
+        let sent_again = Instant::now();
+        spool.wait().await;
+        assert_eq!(sent_again.elapsed(), ack_wait);
+        assert_eq!(next(&spool), Some(sample(1)));
+
+        // Heard of at last, wherever it is among those sent, it's gone, and
+        // nothing is waited for.
+        spool.acked(at(1));
+        assert_eq!(spool.unconfirmed(), 0);
+        assert_eq!(next(&spool), None);
+        assert!(timeout(ack_wait * 10, spool.wait()).await.is_err());
+        assert!(files_in(&path).is_empty(), "it never went to disk");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_sample_goes_before_one_going_again_and_does_not_wait_for_it() {
+        let (_parent, path) = folder();
+        let ack_wait = Duration::from_millis(200);
+        let spool = opened(Spool::with_limits(
+            &path,
+            MAX_SAVED_BYTES,
+            Duration::ZERO,
+            ack_wait,
+            LOCK_WAIT,
+        ));
+        spool.set_online(true);
+        spool.push(sample(1), at(1));
+        settle(&spool);
+        assert_eq!(next(&spool), Some(sample(1)));
+        tokio::time::advance(ack_wait).await;
+
+        spool.push(sample(2), at(2));
+        settle(&spool);
+        let asked = Instant::now();
+        spool.wait().await;
+        assert_eq!(asked.elapsed(), Duration::ZERO);
+        assert_eq!(next(&spool), Some(sample(2)));
+        assert_eq!(next(&spool), Some(sample(1)), "which was due as well");
+        assert_eq!(next(&spool), None);
+    }
+
+    #[test]
+    fn a_server_confirming_nothing_never_uses_up_a_live_samples_tries() {
+        let (_parent, path) = folder();
+        let spool = impatient_live(&path);
+        spool.set_online(true);
+        spool.push(sample(1), at(1));
+        settle(&spool);
+
+        for _ in 0..MAX_SENDS * 3 {
+            assert_eq!(next(&spool), Some(sample(1)));
+        }
+        assert_eq!(spool.unconfirmed(), 1);
+    }
+
+    #[test]
+    fn a_live_sample_the_server_will_not_take_is_given_up_on_while_others_are_confirmed() {
+        let (_parent, path) = folder();
+        let spool = impatient_live(&path);
+        spool.set_online(true);
+        spool.push(sample(1), at(1));
+        settle(&spool);
+        assert_eq!(next(&spool), Some(sample(1)));
+
+        // Each time it goes again, the server has confirmed another since.
+        for live in 0..u64::from(MAX_SENDS) {
+            spool.push(sample(100 + live), at(100 + live));
+            settle(&spool);
+            assert_eq!(deliver(&spool), Some(100 + live));
+            let again = live + 1 < u64::from(MAX_SENDS);
+            assert_eq!(next(&spool), again.then(|| sample(1)), "after {live}");
+        }
+
+        // It's gone for good, not saved to be sent later.
+        assert_eq!(spool.unconfirmed(), 0);
+        spool.set_online(false);
+        settle(&spool);
+        assert!(next(&spool).is_none());
+        assert!(files_in(&path).is_empty());
+    }
+
+    #[test]
+    fn losing_the_connection_sends_a_sample_that_went_twice_once_more() {
+        let (_parent, path) = folder();
+        let spool = impatient(&path);
+        spool.set_online(true);
+        spool.push(sample(1), at(1));
+        spool.push(sample(2), at(2));
+        settle(&spool);
+        assert_eq!(next(&spool), Some(sample(1)));
+        assert_eq!(next(&spool), Some(sample(2)));
+        assert!(next(&spool).is_some(), "one of them goes again");
+
+        spool.set_online(false);
+        settle(&spool);
+
+        assert_eq!(drain(&spool), ["1", "2"]);
     }
 
     #[test]
