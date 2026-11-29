@@ -22,6 +22,21 @@ impl TestServer {
         json_body(&self.http("GET", &path, Some(self.api_key.as_str())).await)
     }
 
+    /// Has every host's agent run these collectors, with these settings, as well
+    /// as the ones every agent runs.
+    async fn tell_to_read(&self, collectors: Value) {
+        let rule = RuleInput {
+            name: "collectors".to_string(),
+            priority: 100,
+            applies_to: Some("true".to_string()),
+            operating_systems: Vec::new(),
+            enabled: true,
+            settings: json!({ "collectors": collectors }),
+        };
+        self.state.database.create_rule(&rule).await.unwrap();
+        self.state.config_changed();
+    }
+
     /// Waits until this many things are kept as going wrong on a host, which is
     /// written after what it said is answered, however long the database takes.
     async fn wait_for_error_count(&self, host: &Identity, count: usize) {
@@ -426,5 +441,102 @@ async fn whether_a_hosts_clock_is_synced_is_read_by_its_metrics_names() {
     assert_eq!(
         server.host_api(&linux, "time-sync").await["synced"],
         json!(true)
+    );
+}
+
+#[tokio::test]
+async fn a_hosts_services_are_read_by_their_metrics_names() {
+    let (server, _reader) = start_storing().await;
+    let host = identity();
+    let mut client = server.connect_approved(&host, "web-1").await;
+
+    // A host that has said nothing of its services has none.
+    say(
+        &mut client,
+        vec![entry("cpu.usage", &[], lately(5), number("12.5"))],
+    )
+    .await;
+    assert_eq!(
+        server.host_api(&host, "services").await,
+        json!({ "watched": [], "failed": null })
+    );
+
+    // What's going wrong is only said of what a host is still told to read.
+    let names = ["nginx.service", "sshd.service", "ghost.service"];
+    server
+        .tell_to_read(json!({ "services": { "names": names } }))
+        .await;
+    let time = lately(5);
+    let missing = "Unit ghost.service could not be found";
+    let mut said = of_item(
+        "nginx.service",
+        time,
+        vec![
+            ("service.running", flag(false)),
+            ("service.state", text("failed")),
+        ],
+    );
+    said.extend(of_item(
+        "sshd.service",
+        time,
+        vec![
+            ("service.running", flag(true)),
+            ("service.state", text("active")),
+        ],
+    ));
+    // One that couldn't be asked about says why.
+    said.extend(of_item(
+        "ghost.service",
+        time,
+        vec![
+            ("service.running", error(missing)),
+            ("service.state", error(missing)),
+        ],
+    ));
+    said.extend(of_host(
+        time,
+        vec![
+            ("system.failed_services", number("5")),
+            (
+                "system.failed_service_names",
+                text("backup.timer, nginx.service and 3 more"),
+            ),
+        ],
+    ));
+    say(&mut client, said).await;
+    server.wait_for_error_count(&host, 2).await;
+    assert_eq!(
+        server.host_api(&host, "services").await,
+        json!({
+            "watched": [
+                { "name": "ghost.service", "running": false, "state": missing },
+                { "name": "nginx.service", "running": false, "state": "failed" },
+                // One that's running has no need of its state.
+                { "name": "sshd.service", "running": true, "state": null },
+            ],
+            "failed": { "count": 5, "names": ["backup.timer", "nginx.service"], "unnamed": 3 },
+        })
+    );
+    let page = Browser::default()
+        .get(&server, &format!("/hosts/{}/metrics", host.id()))
+        .await;
+    assert!(page.body.contains("nginx.service"));
+    assert!(page.body.contains(missing));
+
+    // A system with no such state counts none, and names none.
+    say(
+        &mut client,
+        of_host(
+            lately(2),
+            vec![
+                ("system.failed_services", Reading::Nothing),
+                ("system.failed_service_names", Reading::Nothing),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(
+        server.host_api(&host, "services").await["failed"],
+        Value::Null
     );
 }

@@ -2,10 +2,13 @@
 //! them.
 
 use anyhow::Result;
+use maxnines_collectors::descriptions::SERVICE;
+use maxnines_protocol::descriptions::names_of;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::Reader;
+use super::{Reader, Said};
+
 /// A watched service as its host's service manager last described it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WatchedService {
@@ -28,14 +31,40 @@ impl WatchedService {
         })
     }
 
-    /// Each service the services collector last read, in its order.
+    /// From what was last read of each service's metrics. A service is a series
+    /// of them, and one that couldn't be asked about says why in place of its
+    /// state.
+    fn said(said: &Said) -> Vec<Self> {
+        let service = |name: &str| {
+            let series = [name];
+            let running = said.flag("service.running", &series) == Some(true);
+            let state = || said.text("service.state", &series);
+            Self {
+                name: name.to_string(),
+                running,
+                state: said.error(&series).or_else(state).filter(|_| !running),
+            }
+        };
+        let services = said.items_and_failing().into_iter();
+        services.map(service).collect()
+    }
+
+    /// Each service a host was last asked about: in order of name, or in its
+    /// collector's order.
     pub async fn load(reader: &Reader<'_>) -> Result<Vec<Self>> {
+        if let Some(said) = reader.said(&SERVICE_METRICS).await? {
+            return Ok(Self::said(&said));
+        }
+        // Until every host says entries, one that hasn't is read from its
+        // collectors' output.
         Ok(match reader.output("services").await? {
             Some(Value::Array(items)) => items.iter().filter_map(Self::of).collect(),
             _ => Vec::new(),
         })
     }
 }
+
+const SERVICE_METRICS: [&str; 2] = names_of(&SERVICE);
 
 /// The services a host last said had stopped with an error, by name, so a count of
 /// them always comes with which they are.
@@ -52,8 +81,20 @@ impl FailedServices {
     /// that have such a state, so on others there's nothing to say.
     pub fn of(output: &Value) -> Option<Self> {
         let count = output["failed_services"].as_f64()? as u64;
-        // The agent joins them as `a, b and 3 more`.
         let listed = output["failed_service_names"].as_str().unwrap_or_default();
+        Some(Self::listed(count, listed))
+    }
+
+    /// From what was last read of how many there are and which. A system with no
+    /// such state has nothing for either.
+    fn said(said: &Said) -> Option<Self> {
+        let count = said.count(FAILED_SERVICES, &[])?;
+        let listed = said.text(FAILED_SERVICE_NAMES, &[]).unwrap_or_default();
+        Some(Self::listed(count, &listed))
+    }
+
+    /// This many, which the agent names as `a, b and 3 more`.
+    fn listed(count: u64, listed: &str) -> Self {
         let listed = match listed.rsplit_once(" and ") {
             Some((named, more))
                 if more
@@ -69,18 +110,27 @@ impl FailedServices {
             .filter(|name| !name.is_empty())
             .map(String::from)
             .collect();
-        Some(Self {
+        Self {
             count,
             unnamed: count.saturating_sub(names.len() as u64),
             names,
-        })
+        }
     }
 
     pub async fn load(reader: &Reader<'_>) -> Result<Option<Self>> {
+        let metrics = [FAILED_SERVICES, FAILED_SERVICE_NAMES];
+        if let Some(said) = reader.said(&metrics).await? {
+            return Ok(Self::said(&said));
+        }
+        // Until every host says entries, one that hasn't is read from its
+        // collectors' output.
         let output = reader.output("system").await?;
         Ok(output.as_ref().and_then(Self::of))
     }
 }
+
+const FAILED_SERVICES: &str = "system.failed_services";
+const FAILED_SERVICE_NAMES: &str = "system.failed_service_names";
 
 #[cfg(test)]
 mod tests {

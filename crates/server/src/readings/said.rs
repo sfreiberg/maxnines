@@ -141,6 +141,14 @@ impl Said {
         items.into_iter().collect()
     }
 
+    /// The same, with what something is going wrong for and has no reading.
+    pub fn items_and_failing(&self) -> Vec<&str> {
+        let failing = self.errors.iter().filter_map(|error| error.series.first());
+        let mut items: BTreeSet<&str> = failing.map(String::as_str).collect();
+        items.extend(self.items());
+        items.into_iter().collect()
+    }
+
     /// What's going wrong reading exactly this series, by any of the metrics.
     pub fn error(&self, series: &[&str]) -> Option<String> {
         let error = self.errors.iter().find(|error| error.series == series)?;
