@@ -111,6 +111,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/hosts/{id}/updates", get(host_updates))
         .route("/hosts/{id}/time-sync", get(host_time_sync))
         .route("/hosts/{id}/services", get(host_services))
+        .route("/hosts/{id}/collector-errors", get(host_collector_errors))
         .route("/hosts/{id}/metrics", get(host_undescribed_metrics))
         .route("/hosts/{id}/metrics/{metric}", get(host_metric))
         .route("/metrics", get(metric_catalog))
@@ -1057,6 +1058,20 @@ impl MetricView {
             step_secs: range.step.num_seconds(),
             result,
         }
+    }
+}
+
+/// What's going wrong reading a host's collectors, as its page lists it.
+async fn host_collector_errors(
+    State(state): State<AppState>,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    let Some(host) = state.registry.get(&id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match state.collector_errors(&host.id).await {
+        Ok(errors) => Json(errors).into_response(),
+        Err(error) => server_error(&error),
     }
 }
 

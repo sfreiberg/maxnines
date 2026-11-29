@@ -3024,6 +3024,11 @@ impl Metrics {
         Ok(result)
     }
 
+    /// What says whether hosts are reporting, and what each is told to read.
+    pub fn reporting(&self) -> &Reporting {
+        &self.reporting
+    }
+
     /// What's current as of `now`, to read metrics' newest values with.
     pub fn as_of(&self, now: Timestamp) -> Currency {
         Currency {

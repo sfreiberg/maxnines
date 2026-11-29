@@ -260,6 +260,24 @@
 </section>
 {% endif %}
 
+{% if collector_errors %}
+<section class="card">
+  <h2>Collectors going wrong</h2>
+  <p class="hint">What this host couldn't read the last time it tried, by the collector that reads it. It's here until the collector reads it again, or is turned off.</p>
+  <div class="table-scroll"><table>
+    <thead><tr><th>Collector</th><th>Going wrong</th></tr></thead>
+    <tbody>
+      {% for group in collector_errors %}
+      <tr>
+        <td><code>{{ group.collector }}</code></td>
+        <td>{% for error in group.errors %}<div class="condition">{% if error.series %}<span class="badge bad">{{ error.series }}</span> {% endif %}{{ error.message }}<span class="under">{% for metric in error.metrics %}<code>{{ metric }}</code>{% if not loop.last %}, {% endif %}{% endfor %}{% if error.more_metrics > 0 %} and {{ error.more_metrics }} more{% endif %}{% if error.metrics %}. {% endif %}Since {{ error.since }}</span></div>{% endfor %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table></div>
+</section>
+{% endif %}
+
 {% if runs %}
 <section class="card">
   <h2>Templates</h2>

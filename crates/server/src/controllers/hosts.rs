@@ -637,6 +637,10 @@ async fn show(State(state): State<AppState>, Path(id): Path<String>, token: Csrf
         Ok(runs) => runs,
         Err(error) => return server_error(&error),
     };
+    let collector_errors = match state.collector_errors(&id).await {
+        Ok(errors) => collector_error_rows(errors),
+        Err(error) => return server_error(&error),
+    };
     let reach = state.presence.reach(&host);
     let health = Health::of(reach, &here);
     let mut row = row(&state, host.clone(), Some(&flat), reach, health);
@@ -650,6 +654,7 @@ async fn show(State(state): State<AppState>, Path(id): Path<String>, token: Csrf
         .with("checks", &checks)
         .with("runs", &runs)
         .with("more_runs", &more_runs)
+        .with("collector_errors", &collector_errors)
         .with("drives", &drives)
         .with("drives_problem", &drives_problem)
         .with("arrays", &arrays)
@@ -1164,6 +1169,60 @@ struct OpenAlert<'a> {
     lasted: String,
     /// When it began, where the viewer is.
     began: String,
+}
+
+/// What's going wrong reading one of a host's collectors, as its page lists it.
+#[derive(Serialize)]
+struct CollectorErrorsRow {
+    collector: String,
+    errors: Vec<CollectorErrorRow>,
+}
+
+#[derive(Serialize)]
+struct CollectorErrorRow {
+    /// The series it's of, as charts name it, or empty for the collector as a
+    /// whole.
+    series: String,
+    /// The metrics it couldn't read, or none where that's all the collector has.
+    metrics: Vec<String>,
+    /// How many more metrics than are named.
+    more_metrics: usize,
+    message: String,
+    since: String,
+}
+
+/// The most metrics one error names on the page. The API names them all.
+const MOST_METRICS_NAMED: usize = 3;
+
+fn collector_error_rows(
+    errors: Vec<crate::metric_errors::CollectorErrors>,
+) -> Vec<CollectorErrorsRow> {
+    let rows = errors.into_iter().map(|group| {
+        let every = crate::metric_errors::metrics_of(&group.collector);
+        let errors = group.errors.into_iter().map(|error| {
+            let all = error.metrics.len() == every;
+            let named = match all {
+                true => 0,
+                false => error.metrics.len().min(MOST_METRICS_NAMED),
+            };
+            let more_metrics = match all {
+                true => 0,
+                false => error.metrics.len() - named,
+            };
+            CollectorErrorRow {
+                series: crate::metrics::series_name(error.series.iter().map(String::as_str)),
+                metrics: error.metrics.into_iter().take(named).collect(),
+                more_metrics,
+                message: error.message,
+                since: local_time(error.since),
+            }
+        });
+        CollectorErrorsRow {
+            collector: group.collector,
+            errors: errors.collect(),
+        }
+    });
+    rows.collect()
 }
 
 #[cfg(test)]

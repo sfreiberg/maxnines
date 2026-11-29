@@ -16,6 +16,7 @@ use crate::controllers::host_list::HostSearch;
 use crate::events::EventInput;
 use crate::facts::unflatten;
 use crate::maintenance::{self, MaintenanceWindowInput};
+use crate::metric_errors::CollectorErrors;
 use crate::metric_errors::MetricErrors;
 use crate::metrics::{Metric, Metrics};
 use crate::metrics_pages::{self, MetricsPageInput, PageReads, SignIn};
@@ -267,6 +268,18 @@ impl AppState {
     /// The metrics there are now.
     pub fn catalog(&self) -> Arc<Catalog> {
         self.database.catalog()
+    }
+
+    /// What's going wrong reading a host's collectors, by collector, for what the
+    /// host is still told to run.
+    pub async fn collector_errors(&self, host_id: &str) -> Result<Vec<CollectorErrors>> {
+        let errors = self.database.metric_errors(host_id).await?;
+        if errors.is_empty() {
+            return Ok(Vec::new());
+        }
+        let told = self.metrics.reporting().items(host_id).await?;
+        let runs = |collector: &str, series: &[String]| told.runs(collector, series);
+        Ok(crate::metric_errors::by_collector(&errors, runs))
     }
 
     /// The metrics a host has said that nothing describes, each to be read as it

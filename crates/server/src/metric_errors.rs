@@ -30,7 +30,8 @@ use std::sync::LazyLock;
 
 use maxnines_protocol::entries::{Entry, Reading, split_metric};
 use maxnines_protocol::templates::Target;
-use maxnines_protocol::templates::work::MAX_ERROR_LEN;
+use maxnines_protocol::templates::work::{ACCOUNTS, MAX_ERROR_LEN};
+use serde::Serialize;
 
 use crate::models::{MetricError, MetricErrorChanges};
 use crate::templates::hosts::RunningTemplates;
@@ -79,6 +80,87 @@ pub fn per_item(metric: &str, templates: &RunningTemplates) -> bool {
         let template = assigned.template();
         template.key == key && matches!(template.target, Some(Target::Database(_)))
     })
+}
+
+/// What's going wrong reading one of a host's collectors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CollectorErrors {
+    /// The collector, by the name a config rule turns it on with.
+    pub collector: String,
+    pub errors: Vec<CollectorError>,
+}
+
+/// Something one collector couldn't read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CollectorError {
+    /// The metrics it couldn't read, in order of name.
+    pub metrics: Vec<String>,
+    /// The series it's of, which is every series that starts with these parts.
+    pub series: Vec<String>,
+    pub message: String,
+    /// When the first of them first said this.
+    pub since: Timestamp,
+}
+
+/// The collector that describes each built-in metric, but for the metrics of
+/// databases' accounts, which are read with templates and shown where they run.
+static READ_BY: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
+    crate::metrics::by_collector()
+        .filter(|(collector, _)| *collector != ACCOUNTS)
+        .flat_map(|(collector, table)| table.iter().map(move |one| (one.name, collector)))
+        .collect()
+});
+
+/// What's going wrong on a host, by the collector that reads each metric, in
+/// order of collector. `runs` says whether the host still runs what reads a
+/// series of a collector's: nothing ends an error for what's no longer read, as
+/// nothing runs to say it's over, so those are left out. A collector that fails
+/// outright says so of every metric it has, which is one error here, not one for
+/// each. A template's metrics aren't a collector's, and are shown where the
+/// template runs.
+pub fn by_collector(
+    errors: &[MetricError],
+    runs: impl Fn(&str, &[String]) -> bool,
+) -> Vec<CollectorErrors> {
+    type Wrong<'a> = BTreeMap<(&'a [String], &'a str), (Vec<String>, Timestamp)>;
+    let mut found: BTreeMap<&str, Wrong> = BTreeMap::new();
+    for error in errors {
+        let Some(collector) = READ_BY.get(error.metric.as_str()) else {
+            continue;
+        };
+        if !runs(collector, &error.series) {
+            continue;
+        }
+        let wrong = found.entry(collector).or_default();
+        let same = (error.series.as_slice(), error.message.as_str());
+        let (metrics, since) = wrong.entry(same).or_insert((Vec::new(), error.since));
+        metrics.push(error.metric.clone());
+        *since = (*since).min(error.since);
+    }
+    let by_collector = found.into_iter().map(|(collector, wrong)| CollectorErrors {
+        collector: collector.to_string(),
+        errors: wrong
+            .into_iter()
+            .map(|((series, message), (mut metrics, since))| {
+                metrics.sort();
+                CollectorError {
+                    metrics,
+                    series: series.to_vec(),
+                    message: message.to_string(),
+                    since,
+                }
+            })
+            .collect(),
+    });
+    by_collector.collect()
+}
+
+/// How many metrics a collector describes, to tell an error of all of them.
+pub fn metrics_of(collector: &str) -> usize {
+    READ_BY
+        .values()
+        .filter(|read_by| **read_by == collector)
+        .count()
 }
 
 /// What it takes to turn what was `kept` as going wrong into what's going wrong

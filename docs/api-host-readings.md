@@ -213,3 +213,40 @@ curl -H "Authorization: Bearer $MAXNINES_API_KEY" \
   "failed": { "count": 1, "names": ["postgresql.service"], "unnamed": 0 }
 }
 ```
+
+## Get what a host's collectors couldn't read
+
+`GET /api/v1/hosts/{id}/collector-errors`
+
+What went wrong the last time the host's collectors read, as the host's page shows it
+under **Collectors going wrong**, by `collector`, the name a
+[config rule](agents.md#config-rules) turns it on with. Each of its `errors` has the `metrics` it
+couldn't read, the `series` it's of, which is empty for the collector as a whole and
+otherwise what the series starts with, such as a drive or a watched file, the `message`,
+and `since`, when it first said that. A collector that fails outright is one error naming
+every metric it has. An error stays until its collector reads again, and one from a
+collector that's been turned off, or for a check or file the host is no longer told to
+read, isn't listed. What goes wrong reading a [template](templates.md) is listed
+[where it runs](api-template-parts.md#where-a-template-runs) instead. A host with nothing going
+wrong has an empty list.
+
+```sh
+curl -H "Authorization: Bearer $MAXNINES_API_KEY" \
+  "$MAXNINES_URL/api/v1/hosts/$HOST_ID/collector-errors"
+```
+
+```json
+[
+  {
+    "collector": "files",
+    "errors": [
+      {
+        "metrics": ["file.exists", "file.size"],
+        "series": ["/var/log/app.log"],
+        "message": "permission denied",
+        "since": "2026-11-22T09:00:00Z"
+      }
+    ]
+  }
+]
+```

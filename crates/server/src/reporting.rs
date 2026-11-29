@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use chrono::TimeDelta;
+use maxnines_collectors::descriptions::AGENT_COLLECTOR;
 use maxnines_protocol::{CollectorSettings, default_status_page, metrics_page_name};
 use tracing::error;
 
@@ -151,11 +152,14 @@ impl Reporting {
             return Ok(items);
         }
         let resolved = self.configs.config_for(host_id).await?;
+        let mut collectors = HashSet::new();
         for (collector, settings) in &resolved.config.collectors {
             if settings.enabled {
                 items.add_configured(collector, settings);
+                collectors.insert(collector.clone());
             }
         }
+        items.collectors = Some(collectors);
         Ok(items)
     }
 }
@@ -175,7 +179,12 @@ fn status_page_name(url: &str) -> &str {
 
 /// What a host is told to read now, by the collector that reads it.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct Items(HashMap<&'static str, HashSet<String>>);
+pub struct Items {
+    items: HashMap<&'static str, HashSet<String>>,
+    /// The collectors its agent's config has turned on, or nothing for a host the
+    /// server reads itself, which is never told to stop.
+    collectors: Option<HashSet<String>>,
+}
 
 impl Items {
     /// Whether a collector is one whose items the server knows, so that one it
@@ -188,7 +197,7 @@ impl Items {
     }
 
     fn add(&mut self, collector: &'static str, item: String) {
-        self.0.entry(collector).or_default().insert(item);
+        self.items.entry(collector).or_default().insert(item);
     }
 
     /// Adds what a config's settings for a collector have it read.
@@ -233,9 +242,25 @@ impl Items {
 
     /// Whether the host is still told to read this item of a collector's.
     pub fn has(&self, collector: &str, item: &str) -> bool {
-        self.0
-            .get(collector)
-            .is_some_and(|items| items.contains(item))
+        let items = self.items.get(collector);
+        items.is_some_and(|items| items.contains(item))
+    }
+
+    /// Whether the host still runs what reads a series of one of a collector's
+    /// metrics: the item the series is of, for a collector whose items are known,
+    /// or any of them for what's said of them all, and otherwise the collector
+    /// itself. Every agent reads its own use of the host, whatever its config.
+    pub fn runs(&self, collector: &str, series: &[String]) -> bool {
+        if let Some(known) = Self::known_for(collector) {
+            return match series.first() {
+                Some(item) => self.has(known, item),
+                None => self.items.get(known).is_some_and(|items| !items.is_empty()),
+            };
+        }
+        match &self.collectors {
+            Some(on) => collector == AGENT_COLLECTOR || on.contains(collector),
+            None => true,
+        }
     }
 }
 
@@ -287,5 +312,30 @@ mod tests {
         assert!(!items.has("services", "nginx.service"));
         assert_eq!(Items::known_for("services"), None);
         assert_eq!(Items::known_for("files"), Some("files"));
+    }
+
+    #[test]
+    fn a_collector_runs_while_its_host_is_told_to_run_it() {
+        let series =
+            |parts: &[&str]| -> Vec<String> { parts.iter().map(|part| part.to_string()).collect() };
+        let mut items = Items::default();
+        items.add_configured("files", &settings(json!({ "paths": ["/var/log/app.log"] })));
+        items.collectors = Some(HashSet::from(["files".to_string(), "smart".to_string()]));
+
+        assert!(items.runs("smart", &series(&[])));
+        assert!(items.runs("smart", &series(&["disk0"])));
+        assert!(!items.runs("gpu", &series(&[])));
+        // Whatever its config says.
+        assert!(items.runs(AGENT_COLLECTOR, &series(&[])));
+        // One whose items are known runs each of those, and none it has no items for.
+        assert!(items.runs("files", &series(&["/var/log/app.log", "x"])));
+        assert!(items.runs("files", &series(&[])));
+        assert!(!items.runs("files", &series(&["/gone"])));
+        assert!(!items.runs("checks", &series(&[])));
+
+        // What the server reads itself is never told to stop.
+        let own = Items::default();
+        assert!(own.runs("server", &series(&[])) && own.runs("unifi", &series(&[])));
+        assert!(!own.runs("checks", &series(&["site"])));
     }
 }
