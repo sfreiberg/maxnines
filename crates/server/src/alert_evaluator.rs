@@ -36,7 +36,8 @@ use crate::catalog::Catalog;
 use crate::facts::{FlatFacts, unflatten};
 use crate::metric_charts::format_value;
 use crate::metrics::{
-    self, INSTANCE_LABEL, Metric, Metrics, NewestReading, TimeRange, Trend, series_values,
+    self, Currency, Described, INSTANCE_LABEL, Metric, Metrics, NewestReading, TimeRange, Trend,
+    series_values,
 };
 use crate::models::{Database, HeldLevel};
 use crate::presence::Presence;
@@ -45,6 +46,7 @@ use crate::remote_checks::{FLEET_HOST_ID, FLEET_HOSTNAME};
 use crate::reporting;
 use crate::rule_engine::{Condition, Host};
 use crate::server_stats::ServerStatus;
+use crate::store::Current;
 use crate::templates::hosts::RunningTemplates;
 use crate::templates::work::{self as template_work, Discoveries};
 use crate::times::{self, Timestamp};
@@ -320,9 +322,19 @@ struct Reported {
     checked: bool,
 }
 
+/// The states a host's services or containers are in, as it last said them.
+enum States {
+    /// What it last read of whether each is working and of its state.
+    Said(Vec<Current>),
+    /// What their collector last sent, for a host that has said no entries.
+    Output(Value),
+}
+
 /// Everything one pass looks at, loaded once.
 struct Snapshot {
     now: Timestamp,
+    /// Which hosts are reporting as of then, and what each is told to read.
+    currency: Currency,
     in_grace: bool,
     /// The metrics there are, as the rules' conditions were read against.
     catalog: Arc<Catalog>,
@@ -858,6 +870,7 @@ impl Evaluator {
 
         Ok(Snapshot {
             now,
+            currency,
             in_grace: now - self.started_at < STARTUP_GRACE,
             catalog,
             rules,
@@ -873,6 +886,35 @@ impl Evaluator {
             online,
             reporting,
         })
+    }
+
+    /// The states a host last said the series of a metric that describes itself
+    /// are in: what it last read of the metric and of the one that holds its
+    /// state. If that can't be read, an alert goes without the word.
+    async fn states(
+        &self,
+        host_id: &str,
+        metric: &Arc<Metric>,
+        described: &Described,
+        snapshot: &Snapshot,
+    ) -> States {
+        let state = snapshot.catalog.find(described.state_metric).cloned();
+        let read: Vec<Arc<Metric>> = [Some(metric.clone()), state]
+            .into_iter()
+            .flatten()
+            .collect();
+        let said = self.metrics.current_of(host_id, &read, &snapshot.currency);
+        if let Ok(Some(said)) = said.await
+            && !said.readings.is_empty()
+        {
+            return States::Said(said.readings);
+        }
+        // Until every host says entries, one that hasn't is read from its
+        // collectors' output.
+        let latest = self
+            .metrics
+            .latest_output(host_id, &metric.collector, snapshot.now);
+        States::Output(latest.await.ok().flatten().unwrap_or(Value::Null))
     }
 
     /// Whether a host is online, and since when. The server reads itself, so it's
@@ -1318,8 +1360,9 @@ impl Evaluator {
             .primary()
             .filter(|primary| !primary.bracketed && !primary.forecast)
             .and_then(|primary| metrics::described(&primary.metric));
-        // What the collector last sent, read once and only if an alert needs its words.
-        let mut output = None;
+        // The states the host last said, read once and only if an alert needs
+        // their words.
+        let mut states = None;
 
         for series in series {
             let key = Key {
@@ -1410,14 +1453,16 @@ impl Evaluator {
                     let metric = primary
                         .map(|primary| &primary.metric)
                         .context("no metric")?;
-                    if output.is_none() {
-                        let latest =
-                            self.metrics
-                                .latest_output(&host.id, &metric.collector, snapshot.now);
-                        output = Some(latest.await.ok().flatten().unwrap_or(Value::Null));
+                    if states.is_none() {
+                        states = Some(self.states(&host.id, metric, &described, snapshot).await);
                     }
-                    let state =
-                        described.state_of(output.as_ref().unwrap_or(&Value::Null), &series);
+                    let state = match &states {
+                        Some(States::Said(said)) => {
+                            described.state_said(&metric.name, said, &series)
+                        }
+                        Some(States::Output(output)) => described.state_of(output, &series),
+                        None => None,
+                    };
                     state.map(|state| {
                         AlertRuleInput::state_summary(described.noun, &hostname, &series, &state)
                     })

@@ -595,6 +595,98 @@ async fn how_long_a_host_and_its_agent_have_been_up_is_read_by_metric_name() {
     assert!(!body.contains("<dt>Agent memory</dt>"));
 }
 
+/// An alert about a service or a container that's down says the state it's in,
+/// in its own system's word, which a host says as text beside whether it's
+/// working.
+#[tokio::test]
+async fn an_alert_says_the_state_a_host_said_of_what_is_down() {
+    use crate::alerting::AlertRuleInput;
+
+    let (server, _reader) = start_storing().await;
+    let host = identity();
+    let mut client = server.connect_approved(&host, "web-1").await;
+    let database = &server.state.database;
+    for (name, condition) in [
+        ("Service stopped", "service.running < 1"),
+        ("Container down", "container.up < 1"),
+    ] {
+        let rule = AlertRuleInput {
+            hold: TimeDelta::seconds(60),
+            ..AlertRuleInput::with_conditions(name, None, Some(condition))
+        };
+        database.create_alert_rule(&rule).await.unwrap();
+    }
+    let now = crate::times::now();
+    let started = now - TimeDelta::hours(1);
+    let mut evaluator = crate::alert_evaluator::Evaluator::new(&server.state, started);
+
+    let read = |secs_ago: i64, state: &str| {
+        let time = lately(secs_ago);
+        let service = |name, running, state| {
+            let read = vec![("service.running", flag(running)), ("service.state", state)];
+            of_item(name, time, read)
+        };
+        let mut said = service("nginx.service", false, text(state));
+        said.extend(service("sshd.service", true, text("active")));
+        // One whose service manager has no word for how it is.
+        said.extend(service("quiet.service", false, Reading::Nothing));
+        let container = vec![
+            ("container.up", flag(false)),
+            ("container.state", text("exited")),
+        ];
+        said.extend(of_item("web", time, container));
+        said
+    };
+    let summaries = async || {
+        let open = database.open_alerts().await.unwrap();
+        let mut summaries: Vec<(String, String)> = open
+            .into_iter()
+            .map(|alert| (alert.series.unwrap_or_default(), alert.summary))
+            .collect();
+        summaries.sort();
+        summaries
+    };
+    let of = |series: &str, summary: &str| (series.to_string(), summary.to_string());
+
+    // Down for a moment isn't down for long enough.
+    say(&mut client, read(70, "activating")).await;
+    evaluator
+        .evaluate(now - TimeDelta::seconds(65))
+        .await
+        .unwrap();
+    assert_eq!(summaries().await, []);
+
+    say(&mut client, read(5, "activating")).await;
+    evaluator.evaluate(now).await.unwrap();
+    let open = summaries().await;
+    assert_eq!(open.len(), 3, "{open:?}");
+    assert_eq!(
+        open[0],
+        of(
+            "nginx.service",
+            "Service nginx.service on web-1 is activating"
+        )
+    );
+    // With no word for its state, it says what any alert does.
+    assert_eq!(open[1].0, "quiet.service");
+    assert!(
+        open[1].1.starts_with("Service stopped on web-1"),
+        "{open:?}"
+    );
+    assert_eq!(open[2], of("web", "Container web on web-1 is exited"));
+
+    // Its state changing while it's still down rewords the alert.
+    say(&mut client, read(3, "failed")).await;
+    evaluator
+        .evaluate(now + TimeDelta::seconds(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        summaries().await[0],
+        of("nginx.service", "Service nginx.service on web-1 is failed")
+    );
+}
+
 /// Each row of a page's tables, as the text of its cells.
 fn table_rows(body: &str) -> Vec<String> {
     let text_of = |row: &str| {

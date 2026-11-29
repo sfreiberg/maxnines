@@ -24,7 +24,7 @@ use crate::facts::unflatten;
 use crate::models::Database;
 use crate::reporting::{Items, Reporting};
 use crate::store::worked_out::{HostFacts, WorkedOutReader};
-use crate::store::{Current, MetricsReader, StoreStats, StoredMetric, latest_sample};
+use crate::store::{Current, CurrentValue, MetricsReader, StoreStats, StoredMetric, latest_sample};
 use crate::times::Timestamp;
 
 /// The most points a series is split into. Charts can't show more than this
@@ -301,26 +301,51 @@ impl From<&StaticMetric> for Metric {
 pub struct Described {
     /// What each series is, such as `Service`.
     pub noun: &'static str,
-    /// Where an item's state is, and the number that says it's working.
+    /// The metric that holds the word, as text, for each series this one has.
+    pub state_metric: &'static str,
+    /// In a collector's output, where an item's state is, and the number that
+    /// says it's working.
     pub state: &'static str,
     pub working: &'static str,
 }
 
 /// How a metric's series describe themselves, for the few that do.
 pub fn described(metric: &Metric) -> Option<Described> {
-    let described = |noun, working| Described {
+    let described = |noun, state_metric, working| Described {
         noun,
+        state_metric,
         state: "state",
         working,
     };
     match metric.name.as_str() {
-        "service.running" => Some(described("Service", "running")),
-        "container.up" => Some(described("Container", "up")),
+        "service.running" => Some(described("Service", "service.state", "running")),
+        "container.up" => Some(described("Container", "container.state", "up")),
         _ => None,
     }
 }
 
 impl Described {
+    /// The state of the series called `series`, in what a host last said of the
+    /// metric and of the one that holds its state, unless it's working by now. A
+    /// host chooses the word, so it loses what could forge a line.
+    pub fn state_said(&self, metric: &str, said: &[Current], series: &str) -> Option<String> {
+        let last = |metric: &str| {
+            let of_series = |reading: &&Current| {
+                let name = series_name(reading.series.iter().map(String::as_str));
+                reading.metric == metric && crate::alerting::clean(&name) == series
+            };
+            said.iter().find(of_series).map(|reading| &reading.value)
+        };
+        if last(metric) == Some(&CurrentValue::Flag(true)) {
+            return None;
+        }
+        let Some(CurrentValue::Text(state)) = last(self.state_metric) else {
+            return None;
+        };
+        let state = crate::alerting::clean(state);
+        (!state.trim().is_empty()).then(|| state.chars().take(MAX_STATE_CHARS).collect())
+    }
+
     /// The state of the item called `series` in what the collector last sent,
     /// unless it's working by now.
     pub fn state_of(&self, output: &Value, series: &str) -> Option<String> {
@@ -3347,6 +3372,61 @@ mod tests {
             Some("exited")
         );
         assert!(described_of("cpu.usage").is_none());
+    }
+
+    #[test]
+    fn the_state_a_host_said_as_text_is_the_word_for_what_is_not_working() {
+        let services = find("service.running").and_then(|metric| described(&metric));
+        let services = services.unwrap();
+        assert_eq!(services.state_metric, "service.state");
+        assert!(find(services.state_metric).is_some());
+        let read = |metric: &str, service: &str, value: CurrentValue| Current {
+            metric: metric.to_string(),
+            series: vec![service.to_string()],
+            time: from_ms(1000),
+            value,
+        };
+        let running = |service, yes| read("service.running", service, CurrentValue::Flag(yes));
+        let word = |service, word: &str| {
+            read(
+                "service.state",
+                service,
+                CurrentValue::Text(word.to_string()),
+            )
+        };
+        let said = [
+            running("nginx.service", false),
+            word("nginx.service", "failed"),
+            running("sshd.service", true),
+            word("sshd.service", "active"),
+            running("bad.service", false),
+            word("bad.service", "fail\ned\u{7}"),
+            running("quiet.service", false),
+            read("service.state", "quiet.service", CurrentValue::Nothing),
+            running("long.service", false),
+            word("long.service", &"x".repeat(500)),
+            // A word that isn't text isn't one, and nor is a state with no word.
+            running("odd.service", false),
+            read("service.state", "odd.service", CurrentValue::Number(3.0)),
+            word("a, b", "stopped"),
+        ];
+        let state = |series: &str| services.state_said("service.running", &said, series);
+        assert_eq!(state("nginx.service").as_deref(), Some("failed"));
+        // One that's working by now has nothing to say, and nor has one unheard of.
+        assert_eq!(state("sshd.service"), None);
+        assert_eq!(state("other.service"), None);
+        assert_eq!(state("quiet.service"), None);
+        assert_eq!(state("odd.service"), None);
+        // A host chooses the word, so it loses what could forge a line.
+        assert_eq!(state("bad.service").as_deref(), Some("failed"));
+        assert_eq!(state("long.service").map(|state| state.len()), Some(60));
+        // A series is called what an alert about it is.
+        assert_eq!(state("a\\, b").as_deref(), Some("stopped"));
+        assert_eq!(services.state_said("service.running", &[], "x"), None);
+
+        let containers = find("container.up").and_then(|metric| described(&metric));
+        assert_eq!(containers.unwrap().state_metric, "container.state");
+        assert!(find("container.state").is_some());
     }
 
     #[test]
