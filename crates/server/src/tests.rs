@@ -1156,6 +1156,47 @@ async fn a_hosts_clock_is_asked_for_and_saved_under_the_servers_time() {
     );
 }
 
+#[tokio::test]
+async fn a_clock_nothing_was_said_of_is_going_wrong_until_it_is_read() {
+    let server = start_asking_the_time().await;
+    let host = identity();
+    let mut client = server.connect_approved(&host, "web-1").await;
+    let database = &server.state.database;
+
+    // Asked again with the last question still unanswered.
+    asked_the_time(&mut client).await;
+    asked_the_time(&mut client).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let said = loop {
+        let said = database.metric_errors(&host.id()).await.unwrap();
+        if !said.is_empty() {
+            break said;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "nothing was said to be going wrong"
+        );
+        sleep(Duration::from_millis(10)).await;
+    };
+    let metrics: Vec<&str> = said.iter().map(|error| error.metric.as_str()).collect();
+    assert_eq!(metrics, ["clock.difference", "clock.round_trip"]);
+    for error in &said {
+        assert_eq!(error.message, crate::clock::UNANSWERED);
+        assert!(error.series.is_empty());
+    }
+
+    // A busy host can be asked again before its answer arrives, so each question
+    // is answered until one has counted.
+    while !database.metric_errors(&host.id()).await.unwrap().is_empty() {
+        let nonce = asked_the_time(&mut client).await;
+        let answer = AgentMessage::Time {
+            nonce,
+            answered_at: crate::times::now(),
+        };
+        send(&mut client, &answer).await;
+    }
+}
+
 /// Reads in the background as an agent would, counting the server's pings.
 fn count_pings(receiver: futures_util::stream::SplitStream<Client>) -> Arc<AtomicU64> {
     let pings = Arc::new(AtomicU64::new(0));
@@ -3612,10 +3653,11 @@ async fn a_clock_reading_reaches_the_hosts_charts() {
     let _client = server.connect_approved(&host, "web-1").await;
     // Behind by as much reads the same as ahead.
     let reading = crate::clock::Reading {
-        offset: TimeDelta::milliseconds(-7500),
+        offset: Some(TimeDelta::milliseconds(-7500)),
         round_trip: Duration::from_millis(12),
     };
-    let sample = reading.sample(&host.id(), "web-1", crate::times::now());
+    let now = crate::times::now();
+    let sample = crate::clock::sample(&host.id(), "web-1", reading.entries(now), now);
     let saved = store::WriterCommand::Save(sample);
     server.state.writer.send(saved).await.unwrap();
 

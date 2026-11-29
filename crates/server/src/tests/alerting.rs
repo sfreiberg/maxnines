@@ -3126,18 +3126,18 @@ async fn every_server_starts_with_a_rule_for_agents_sending_no_metrics() {
     check_rule(&rule).unwrap();
 }
 
-/// Waits until the store has the server's reading of a host's clock.
-async fn wait_for_clock_reading(server: &TestServer, at: Timestamp) {
-    let clock = crate::metrics::find("clock.difference").unwrap();
+/// Waits until the store has the server's reading of a host's clock. It isn't
+/// current while the host says nothing itself, so it's looked for as stored.
+async fn wait_for_clock_reading(server: &TestServer, host_id: &str) {
     let deadline = Instant::now() + std::time::Duration::from_secs(30);
-    while server
-        .state
-        .metrics
-        .newest(&clock, at)
-        .await
-        .unwrap()
-        .is_empty()
-    {
+    loop {
+        let stored = server.state.metrics.stored_metrics(host_id).await.unwrap();
+        if stored
+            .iter()
+            .any(|metric| metric.name == "clock.difference")
+        {
+            return;
+        }
         assert!(Instant::now() < deadline, "the clock reading never arrived");
         sleep(std::time::Duration::from_millis(10)).await;
     }
@@ -3172,18 +3172,19 @@ async fn an_agent_whose_samples_are_all_refused_alerts_until_they_are_stored_aga
     // The server still reads the host's clock, and saves that under the host, but
     // that's not the agent sending anything.
     let reading = crate::clock::Reading {
-        offset: TimeDelta::zero(),
+        offset: Some(TimeDelta::zero()),
         round_trip: std::time::Duration::from_millis(3),
     };
     let checked = connected + MINUTE * 4;
-    let sample = reading.sample(&host.id(), "web-1", checked);
+    let entries = reading.entries(checked);
+    let sample = crate::clock::sample(&host.id(), "web-1", entries, checked);
     server
         .state
         .writer
         .send(crate::store::WriterCommand::Save(sample))
         .await
         .unwrap();
-    wait_for_clock_reading(&server, checked).await;
+    wait_for_clock_reading(&server, &host.id()).await;
 
     evaluator
         .evaluate(connected + TimeDelta::seconds(299))

@@ -5,35 +5,48 @@
 //! server asks over the agent's connection, the agent answers at once, and the
 //! server times the round trip. The agent's clock was read somewhere inside it,
 //! so comparing with the middle is out by no more than half of it, and an answer
-//! that took too long is thrown away.
+//! that took too long says nothing of where its clock is.
 //!
-//! The result is saved as a sample dated by the server, as the agent's clock is
-//! what's in question. It says how far apart the clocks are, whichever is ahead.
+//! The result is said as entries read by the server's clock, as the agent's is
+//! what's in question: how far apart the clocks are, whichever is ahead, and how
+//! long the answer took. An answer too slow to use, or none at all, is why how far
+//! apart they are couldn't be read, until an answer that can be used comes.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::TimeDelta;
-use maxnines_protocol::Sample;
+use maxnines_collectors::entries::Entries;
 use maxnines_protocol::descriptions::{Description, Unit};
-use serde_json::json;
+use maxnines_protocol::entries::Entry;
 use tokio::time::Instant;
 
-use crate::store::NewSample;
+use crate::store::{NewSample, Said};
 use crate::times::Timestamp;
 
-/// What the readings are saved as. No agent has a collector of this name, so these
-/// are the only samples under an agent's host that the agent didn't send.
+/// What reads these, as a collector's name would say. No agent has a collector of
+/// this name: the server reads them of every host whose agent is connected.
 pub const COLLECTOR: &str = "clock";
+
+const DIFFERENCE: &str = "clock.difference";
+const ROUND_TRIP: &str = "clock.round_trip";
 
 /// What the readings are, described here as a collector describes its metrics, as
 /// nothing an agent has reads them.
-pub const DESCRIPTIONS: [Description; 1] = [Description::new(
-    "clock.difference",
-    "Clock difference from the server",
-    Unit::Seconds,
-)
-.described("How far the host's clock is from the server's, whichever is ahead")];
+pub const DESCRIPTIONS: [Description; 2] = [
+    Description::new(
+        DIFFERENCE,
+        "Clock difference from the server",
+        Unit::Seconds,
+    )
+    .described("How far the host's clock is from the server's, whichever is ahead"),
+    Description::new(ROUND_TRIP, "Clock answer round trip", Unit::Seconds)
+        .described("How long the host took to say what its clock read"),
+];
+
+/// Why a host's clock couldn't be compared, when its answer took too long.
+pub const TOO_SLOW: &str = "the host took too long to say what its clock read";
+/// Why a host's clock couldn't be compared, when it never answered.
+pub const UNANSWERED: &str = "the host didn't say what its clock read";
 
 /// How often each connected agent is asked. Clocks drift slowly.
 pub const ASK_EVERY: Duration = Duration::from_secs(60);
@@ -65,9 +78,7 @@ impl Asked {
     /// What an answer saying the host's clock read `host_time` means, if it's the
     /// answer to this.
     pub fn answered(&self, nonce: &str, host_time: Timestamp) -> Option<Reading> {
-        (nonce == self.nonce)
-            .then(|| reading(self.sent_at, self.sent.elapsed(), host_time))
-            .flatten()
+        (nonce == self.nonce).then(|| reading(self.sent_at, self.sent.elapsed(), host_time))
     }
 }
 
@@ -75,50 +86,68 @@ impl Asked {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reading {
     /// How far ahead of the server's the host's clock is. Behind is negative.
-    pub offset: TimeDelta,
+    /// Nothing when the answer took too long to say where in the round trip the
+    /// host's clock was read.
+    pub offset: Option<TimeDelta>,
     pub round_trip: Duration,
 }
 
-/// Compares what the host said with the middle of the round trip, or nothing if
-/// that took too long to say where in it the host's clock was read.
-fn reading(sent_at: Timestamp, round_trip: Duration, host_time: Timestamp) -> Option<Reading> {
-    if round_trip > MAX_ROUND_TRIP {
-        return None;
-    }
-    let middle = sent_at + TimeDelta::from_std(round_trip / 2).ok()?;
-    Some(Reading {
-        offset: host_time - middle,
-        round_trip,
-    })
+/// Compares what the host said with the middle of the round trip, unless that took
+/// too long to say where in it the host's clock was read.
+fn reading(sent_at: Timestamp, round_trip: Duration, host_time: Timestamp) -> Reading {
+    let middle = || Some(sent_at + TimeDelta::from_std(round_trip / 2).ok()?);
+    let offset = match round_trip > MAX_ROUND_TRIP {
+        true => None,
+        false => middle().map(|middle| host_time - middle),
+    };
+    Reading { offset, round_trip }
 }
 
 impl Reading {
-    /// As a sample from the host, dated by the server. Only how far apart the
-    /// clocks are is kept, not which is ahead: either way the host's is wrong,
-    /// and one number is one thing to alert on.
-    pub fn sample(self, host_id: &str, hostname: &str, now: Timestamp) -> NewSample {
-        let apart = self.offset.abs();
-        let clock = json!({
-            "difference_secs": apart.num_milliseconds() as f64 / 1000.0,
-            "round_trip_secs": self.round_trip.as_secs_f64(),
-        });
-        let sample = Sample {
-            time: now,
-            metrics: BTreeMap::from([(COLLECTOR.to_string(), clock)]),
-        };
-        NewSample::collected(host_id.to_string(), hostname.to_string(), sample)
+    /// What it says, as read by the server at `now`. Only how far apart the clocks
+    /// are is kept, not which is ahead: either way the host's is wrong, and one
+    /// number is one thing to alert on. An answer that took too long still says
+    /// how long it took, which is why how far apart they are wasn't read.
+    pub fn entries(self, now: Timestamp) -> Vec<Entry> {
+        let mut entries = Entries::at(now, &DESCRIPTIONS);
+        match self.offset {
+            Some(offset) => {
+                let apart = offset.abs().num_milliseconds() as f64 / 1000.0;
+                entries.number(DIFFERENCE, &[], Some(apart));
+            }
+            None => entries.error(DIFFERENCE, &[], TOO_SLOW),
+        }
+        entries.number(ROUND_TRIP, &[], Some(self.round_trip.as_secs_f64()));
+        entries.done()
+    }
+}
+
+/// What a question that was never answered says, as of `now`: why neither how far
+/// apart the clocks are nor how long an answer takes was read.
+pub fn unanswered(now: Timestamp) -> Vec<Entry> {
+    let mut entries = Entries::at(now, &DESCRIPTIONS);
+    entries.error(DIFFERENCE, &[], UNANSWERED);
+    entries.error(ROUND_TRIP, &[], UNANSWERED);
+    entries.done()
+}
+
+/// What was said of a host's clock at `now`, for the writer to store under the
+/// host, as these are the only readings there that its agent didn't send.
+pub fn sample(host_id: &str, hostname: &str, entries: Vec<Entry>, now: Timestamp) -> NewSample {
+    NewSample {
+        host_id: host_id.to_string(),
+        hostname: hostname.to_string(),
+        time: now,
+        said: Said::Entries(entries),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::store::Said;
-    use crate::times::from_ms;
+    use maxnines_collectors::entries::testing::{said, time as noon};
+    use serde_json::json;
 
-    fn noon() -> Timestamp {
-        from_ms(1_800_000_000_000)
-    }
+    use super::*;
 
     fn ms(milliseconds: i64) -> TimeDelta {
         TimeDelta::milliseconds(milliseconds)
@@ -128,26 +157,27 @@ mod tests {
     fn a_clock_is_compared_with_the_middle_of_the_round_trip() {
         // Asked at noon and answered 40 ms later, so it was read about 20 ms in.
         let took = Duration::from_millis(40);
-        let right = reading(noon(), took, noon() + ms(20)).unwrap();
-        assert_eq!((right.offset, right.round_trip), (ms(0), took));
+        let right = reading(noon(), took, noon() + ms(20));
+        assert_eq!((right.offset, right.round_trip), (Some(ms(0)), took));
 
-        let ahead = reading(noon(), took, noon() + ms(7020)).unwrap();
-        assert_eq!(ahead.offset, ms(7000));
-        let behind = reading(noon(), took, noon() - ms(2980)).unwrap();
-        assert_eq!(behind.offset, ms(-3000));
+        let ahead = reading(noon(), took, noon() + ms(7020));
+        assert_eq!(ahead.offset, Some(ms(7000)));
+        let behind = reading(noon(), took, noon() - ms(2980));
+        assert_eq!(behind.offset, Some(ms(-3000)));
     }
 
     #[test]
-    fn an_answer_that_took_too_long_is_not_used() {
-        assert!(reading(noon(), MAX_ROUND_TRIP, noon()).is_some());
+    fn an_answer_that_took_too_long_is_not_compared() {
+        assert!(reading(noon(), MAX_ROUND_TRIP, noon()).offset.is_some());
         let late = MAX_ROUND_TRIP + Duration::from_millis(1);
-        assert_eq!(reading(noon(), late, noon()), None);
+        let slow = reading(noon(), late, noon());
+        assert_eq!((slow.offset, slow.round_trip), (None, late));
     }
 
     #[test]
     fn a_time_that_cannot_be_true_does_not_overflow() {
-        let reading = reading(noon(), Duration::ZERO, Timestamp::MAX_UTC).unwrap();
-        assert!(reading.offset > TimeDelta::zero());
+        let reading = reading(noon(), Duration::ZERO, Timestamp::MAX_UTC);
+        assert!(reading.offset.unwrap() > TimeDelta::zero());
     }
 
     #[tokio::test]
@@ -158,35 +188,73 @@ mod tests {
     }
 
     #[test]
-    fn a_reading_is_saved_as_how_far_apart_and_dated_by_the_server() {
+    fn a_reading_says_how_far_apart_and_how_long_it_took_as_the_server_read_it() {
         let round_trip = Duration::from_millis(12);
         let ahead = Reading {
-            offset: ms(7500),
+            offset: Some(ms(7500)),
             round_trip,
         };
-        let saved = ahead.sample("abc", "web-1", noon());
+        let entries = ahead.entries(noon());
         assert_eq!(
-            (saved.host_id.as_str(), saved.hostname.as_str()),
-            ("abc", "web-1")
+            said(&entries),
+            [
+                ("clock.difference".to_string(), json!(7.5)),
+                ("clock.round_trip".to_string(), json!(0.012)),
+            ]
         );
-        assert_eq!(saved.time, noon());
-        let clock = &collected(&saved)["clock"];
-        assert_eq!(clock["difference_secs"], 7.5);
-        assert_eq!(clock["round_trip_secs"], 0.012);
+        // Read by the server's clock, and of the host as a whole.
+        for entry in &entries {
+            assert_eq!((entry.time, entry.series.len()), (noon(), 0));
+        }
 
         let behind = Reading {
-            offset: ms(-250),
+            offset: Some(ms(-250)),
             round_trip,
         };
-        let behind = behind.sample("abc", "web-1", noon());
-        assert_eq!(collected(&behind)["clock"]["difference_secs"], 0.25);
+        assert_eq!(
+            said(&behind.entries(noon()))[0],
+            ("clock.difference".to_string(), json!(0.25))
+        );
     }
 
-    /// The collectors' output a sample holds.
-    fn collected(sample: &NewSample) -> &BTreeMap<String, serde_json::Value> {
-        match &sample.said {
-            Said::Collected(metrics) => metrics,
-            Said::Entries(_) => panic!("a clock's reading is a collector's output"),
+    #[test]
+    fn an_answer_too_slow_to_use_or_none_at_all_is_why_nothing_was_read() {
+        let slow = Reading {
+            offset: None,
+            round_trip: Duration::from_secs(3),
+        };
+        assert_eq!(
+            said(&slow.entries(noon())),
+            [
+                ("clock.difference".to_string(), json!({ "error": TOO_SLOW })),
+                // How long it took was still read.
+                ("clock.round_trip".to_string(), json!(3.0)),
+            ]
+        );
+        assert_eq!(
+            said(&unanswered(noon())),
+            [
+                (
+                    "clock.difference".to_string(),
+                    json!({ "error": UNANSWERED })
+                ),
+                (
+                    "clock.round_trip".to_string(),
+                    json!({ "error": UNANSWERED })
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_entry_is_for_a_metric_described_here() {
+        let slow = Reading {
+            offset: None,
+            round_trip: Duration::ZERO,
+        };
+        for entry in slow.entries(noon()).iter().chain(&unanswered(noon())) {
+            let described = DESCRIPTIONS.iter().any(|one| one.name == entry.metric);
+            assert!(described, "{}", entry.metric);
         }
     }
 }

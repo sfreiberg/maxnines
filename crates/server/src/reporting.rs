@@ -249,7 +249,8 @@ impl Items {
     /// Whether the host still runs what reads a series of one of a collector's
     /// metrics: the item the series is of, for a collector whose items are known,
     /// or any of them for what's said of them all, and otherwise the collector
-    /// itself. Every agent reads its own use of the host, whatever its config.
+    /// itself. Every agent reads its own use of the host, whatever its config, and
+    /// the server reads the clock of every host that has one.
     pub fn runs(&self, collector: &str, series: &[String]) -> bool {
         if let Some(known) = Self::known_for(collector) {
             return match series.first() {
@@ -258,7 +259,11 @@ impl Items {
             };
         }
         match &self.collectors {
-            Some(on) => collector == AGENT_COLLECTOR || on.contains(collector),
+            Some(on) => {
+                collector == AGENT_COLLECTOR
+                    || collector == crate::clock::COLLECTOR
+                    || on.contains(collector)
+            }
             None => true,
         }
     }
@@ -327,6 +332,7 @@ mod tests {
         assert!(!items.runs("gpu", &series(&[])));
         // Whatever its config says.
         assert!(items.runs(AGENT_COLLECTOR, &series(&[])));
+        assert!(items.runs(crate::clock::COLLECTOR, &series(&[])));
         // One whose items are known runs each of those, and none it has no items for.
         assert!(items.runs("files", &series(&["/var/log/app.log", "x"])));
         assert!(items.runs("files", &series(&[])));

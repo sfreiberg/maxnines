@@ -329,6 +329,10 @@ asked for again a few seconds later. The reading is dated by the server, as the 
 clock is the one in question. It compares with the server's clock, so the server's own
 has to be right.
 
+An answer that took too long, or a question the agent never answered, shows on the
+host's page as an error reading its clock, until an answer that can be used comes.
+How long each answer took is kept too, as `clock.round_trip`.
+
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
 | `clock.difference` | Seconds | One | How far the host's clock is from the server's, whichever is ahead |

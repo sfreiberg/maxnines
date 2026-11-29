@@ -29,7 +29,7 @@ use tracing::{debug, info, warn};
 use crate::actions::Actions;
 use crate::agent_versions::NEWEST_AGENT_VERSION;
 use crate::app_state::AppState;
-use crate::clock::Asked;
+use crate::clock::{self, Asked};
 use crate::events::{BOOT_TIME_SLACK, EventKind, restarted};
 use crate::facts::flatten;
 use crate::metric_errors::can_keep;
@@ -439,7 +439,11 @@ async fn serve(
                 if send(socket, &ServerMessage::AskTime { nonce }).await.is_err() {
                     return "send failed";
                 }
-                asked = Some(question);
+                // The last question had a whole turn to be answered in.
+                if asked.replace(question).is_some() {
+                    let now = times::now();
+                    say_of_clock(clock::unanswered(now), now, &agent, state, &errors_changed);
+                }
             }
             Some(text) = configs.recv() => {
                 if socket.send(Message::text(text)).await.is_err() {
@@ -727,7 +731,8 @@ fn receive(
     } = connection;
     let job = match serde_json::from_str(text) {
         Ok(AgentMessage::Time { nonce, answered_at }) => {
-            *time_came_late = !save_time(&nonce, answered_at, agent, state, asked);
+            let used = save_time(&nonce, answered_at, agent, state, asked, errors_changed);
+            *time_came_late = !used;
             return None;
         }
         Ok(AgentMessage::Sample(sample)) if !can_store(sample.time()) => {
@@ -913,21 +918,41 @@ fn collected_boot_time(sample: &maxnines_protocol::Sample) -> Option<Timestamp> 
 
 /// Saves how the host's clock compares with the server's, if this answers the
 /// question that's waiting. Any other answer is ignored. Returns false only for
-/// the right answer taking too long to use.
+/// the right answer taking too long to use, which is saved as why the clocks
+/// couldn't be compared.
 fn save_time(
     nonce: &str,
     answered_at: Timestamp,
     agent: &Agent,
     state: &AppState,
     asked: &mut Option<Asked>,
+    errors_changed: &Notify,
 ) -> bool {
     let Some(question) = asked.take_if(|question| question.nonce == nonce) else {
         return true;
     };
     let Some(reading) = question.answered(nonce, answered_at) else {
-        return false;
+        return true;
     };
-    let sample = reading.sample(&agent.id, &agent.hostname, times::now());
+    let now = times::now();
+    say_of_clock(reading.entries(now), now, agent, state, errors_changed);
+    reading.offset.is_some()
+}
+
+/// Takes what the server read of the host's clock, or why it couldn't: what's
+/// going wrong is worked out here, in memory, and written by the connection's
+/// other task, and what was read goes to the writer.
+fn say_of_clock(
+    entries: Vec<Entry>,
+    now: Timestamp,
+    agent: &Agent,
+    state: &AppState,
+    errors_changed: &Notify,
+) {
+    if state.metric_errors.said(&agent.id, &entries) {
+        errors_changed.notify_one();
+    }
+    let sample = clock::sample(&agent.id, &agent.hostname, entries, now);
     // The next one is a minute away, so one the writer has no room for is let go.
     if state.writer.try_send(WriterCommand::Save(sample)).is_err() {
         warn!(
@@ -935,7 +960,6 @@ fn save_time(
             "no room to save a clock reading, skipping it"
         );
     }
-    true
 }
 
 /// Passes on when the host started, only when it's a later start than this
