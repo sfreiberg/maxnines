@@ -11,8 +11,12 @@
 //! late, after a newer one, as an agent sends samples it kept while away. A metric
 //! naming a column the row doesn't have isn't worked out, and nor is one left out
 //! where it runs, as its `since` is past the version found there.
+//!
+//! What agents say as entries isn't worked out as it arrives. Only what was read is
+//! stored, and a `value` metric is worked out from that each time it's read, by
+//! [`ReadValue`], so one whose CEL changes is right for all the time there is.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cel::common::ast::IdedExpr;
 use cel::extractors::Arguments;
@@ -60,12 +64,7 @@ pub fn worked_out(template: &Template) -> Vec<QueryValues> {
     let compiled = |metrics: &[Metric]| -> Vec<(String, IdedExpr)> {
         metrics
             .iter()
-            .filter_map(|metric| {
-                let program = Program::compile(metric.value.as_deref()?).ok()?;
-                let mut expr = program.expression().clone();
-                fractions(&mut expr);
-                Some((metric.key.clone(), expr))
-            })
+            .filter_map(|metric| Some((metric.key.clone(), compiled(metric.value.as_deref()?)?)))
             .collect()
     };
     let queries = template
@@ -88,6 +87,123 @@ pub fn worked_out(template: &Template) -> Vec<QueryValues> {
             metrics,
         })
         .collect()
+}
+
+/// A metric's CEL, ready to work out, or nothing if it isn't CEL.
+fn compiled(value: &str) -> Option<IdedExpr> {
+    let program = Program::compile(value).ok()?;
+    let mut expr = program.expression().clone();
+    fractions(&mut expr);
+    Some(expr)
+}
+
+/// A `value` metric as it's worked out when it's read, from readings of the stored
+/// metrics its CEL names, its inputs. Each value comes from one reading of each
+/// input, all for the same series of the same host and read at the same time, as
+/// the columns of a query's row are and the counters of a block.
+///
+/// An input that's a running total is stored as the total, and is here what it
+/// changed by since the reading before, as it was when agents sent the change, so
+/// `rate(x)` is that over the seconds between the two. A total that went backwards
+/// started again, which is no change. The reading before is the series' last at an
+/// earlier time, whichever of the inputs it had, so a total it didn't have has no
+/// change, and nor has any total at a series' first reading.
+///
+/// For a counters block's metric, the input its CEL calls `value` is the stored
+/// reading of the metric itself, which what's worked out is read in place of.
+// Nothing reads a metric this way yet but the tests.
+#[cfg_attr(not(test), expect(dead_code))]
+pub struct ReadValue {
+    expr: IdedExpr,
+    /// What the CEL calls each input and whether it's a running total, in the
+    /// order a reading gives them.
+    inputs: Vec<(String, bool)>,
+}
+
+/// What a series' inputs were read as the time before, and how many seconds
+/// before that was.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(test), expect(dead_code))]
+pub struct Before<'a> {
+    pub secs: f64,
+    pub read: &'a [Option<f64>],
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+impl ReadValue {
+    /// A metric's CEL and its inputs, each as what the CEL calls it and whether
+    /// it's a running total. Nothing if it isn't CEL, which saving a template
+    /// refuses.
+    pub fn compile(value: &str, inputs: impl IntoIterator<Item = (String, bool)>) -> Option<Self> {
+        Some(Self {
+            expr: compiled(value)?,
+            inputs: inputs.into_iter().collect(),
+        })
+    }
+
+    /// The metric's value at one time, from what each input was read as then, in
+    /// the order the inputs were given, with nothing for one that wasn't read.
+    /// Nothing if it can't be worked out, as when its CEL names an input that
+    /// wasn't read. `facts` are the host's, as [`facts_of`] gives them.
+    pub fn at(
+        &self,
+        read: &[Option<f64>],
+        before: Option<Before<'_>>,
+        facts: &CelValue,
+    ) -> Option<f64> {
+        let mut numbers = Map::new();
+        for (index, (name, total)) in self.inputs.iter().enumerate() {
+            let Some(now) = read.get(index).copied().flatten() else {
+                continue;
+            };
+            let number = match total {
+                false => now,
+                true => {
+                    let earlier = before.and_then(|before| before.read.get(index).copied());
+                    let Some(earlier) = earlier.flatten() else {
+                        continue;
+                    };
+                    (now - earlier).max(0.0)
+                }
+            };
+            numbers.insert(name.clone(), json!(number));
+        }
+        evaluate(
+            &self.expr,
+            &numbers,
+            facts,
+            before.map(|before| before.secs),
+        )
+    }
+
+    /// The metric's value at each time one series' inputs were read, in order of
+    /// time, for the times it can be worked out at.
+    pub fn over(
+        &self,
+        readings: &BTreeMap<Timestamp, Vec<Option<f64>>>,
+        facts: &CelValue,
+    ) -> Vec<(Timestamp, f64)> {
+        let mut values = Vec::new();
+        let mut last: Option<(Timestamp, &[Option<f64>])> = None;
+        for (time, read) in readings {
+            let before = last.map(|(earlier, read)| Before {
+                secs: (*time - earlier).as_seconds_f64(),
+                read,
+            });
+            if let Some(value) = self.at(read, before, facts) {
+                values.push((*time, value));
+            }
+            last = Some((*time, read));
+        }
+        values
+    }
+}
+
+/// A host's facts, in their natural shape, as a `value` metric's CEL reads them
+/// under `facts`. They're made ready once, however many values use them.
+#[cfg_attr(not(test), expect(dead_code))]
+pub fn facts_of(facts: &Value) -> CelValue {
+    cel::to_value(facts).unwrap_or(CelValue::Null)
 }
 
 /// When each query last sent each series on a connection, to work out rates.
@@ -513,5 +629,113 @@ mod tests {
         assert_eq!(rows[0]["pool_cpu"], 12.5);
         assert_eq!(rows[1]["pool_running"], 0.0);
         assert!(rows[1].get("pool_cpu").is_none(), "{}", rows[1]);
+    }
+
+    /// A `value` metric to work out when it's read, from inputs that are each what
+    /// its CEL calls them and whether they're running totals.
+    fn read_value(value: &str, inputs: &[(&str, bool)]) -> ReadValue {
+        let inputs = inputs
+            .iter()
+            .map(|(name, total)| (name.to_string(), *total));
+        ReadValue::compile(value, inputs).unwrap()
+    }
+
+    /// What one series' inputs were read as, by the second each was read at.
+    fn readings(rows: &[(i64, &[Option<f64>])]) -> BTreeMap<Timestamp, Vec<Option<f64>>> {
+        rows.iter()
+            .map(|(secs, read)| (crate::times::from_ms(secs * 1000), read.to_vec()))
+            .collect()
+    }
+
+    /// What was worked out, by the second it's for.
+    fn read(value: &ReadValue, rows: &[(i64, &[Option<f64>])], facts: &Value) -> Vec<(i64, f64)> {
+        let worked = value.over(&readings(rows), &facts_of(facts));
+        let seconds = |(time, value): (Timestamp, f64)| (time.timestamp(), value);
+        worked.into_iter().map(seconds).collect()
+    }
+
+    /// The throughput query's hits, reads, commits and backends.
+    const THROUGHPUT: [(&str, bool); 4] = [
+        ("hits", true),
+        ("reads", true),
+        ("commits", true),
+        ("backends", false),
+    ];
+
+    #[test]
+    fn a_value_is_worked_out_when_read_from_stored_numbers_and_totals() {
+        let rows: [(i64, &[Option<f64>]); 3] = [
+            (0, &[Some(1000.0), Some(500.0), Some(40.0), Some(3.0)]),
+            (10, &[Some(1090.0), Some(510.0), Some(60.0), Some(4.0)]),
+            (30, &[Some(1090.0), Some(540.0), Some(120.0), Some(5.0)]),
+        ];
+        // A total's first reading has nothing before it to have changed from.
+        let cache_hit = read_value("rate(hits) / (rate(hits) + rate(reads)) * 100", &THROUGHPUT);
+        assert_eq!(
+            read(&cache_hit, &rows, &Value::Null),
+            [(10, 90.0), (30, 0.0)]
+        );
+        // Over the seconds between one reading and the next, however many.
+        let per_sec = read_value("rate(commits)", &THROUGHPUT);
+        assert_eq!(read(&per_sec, &rows, &Value::Null), [(10, 2.0), (30, 3.0)]);
+        // A number that isn't a total is what it was read as, from the first.
+        let doubled = read_value("backends * 2", &THROUGHPUT);
+        assert_eq!(
+            read(&doubled, &rows, &Value::Null),
+            [(0, 6.0), (10, 8.0), (30, 10.0)]
+        );
+        let always = read_value("1", &THROUGHPUT);
+        assert_eq!(read(&always, &rows, &Value::Null).len(), 3);
+    }
+
+    #[test]
+    fn a_total_that_went_backwards_when_read_is_no_change() {
+        let per_sec = read_value("rate(commits)", &[("commits", true)]);
+        let rows: [(i64, &[Option<f64>]); 3] = [
+            (0, &[Some(500.0)]),
+            // The database restarted, and counts from nothing again.
+            (10, &[Some(30.0)]),
+            (20, &[Some(50.0)]),
+        ];
+        assert_eq!(read(&per_sec, &rows, &Value::Null), [(10, 0.0), (20, 2.0)]);
+    }
+
+    #[test]
+    fn a_value_naming_what_wasnt_read_isnt_worked_out_when_read() {
+        let inputs = [("hits", true), ("backends", false)];
+        let rows: [(i64, &[Option<f64>]); 4] = [
+            (0, &[Some(100.0), Some(3.0)]),
+            (10, &[Some(150.0), None]),
+            (20, &[None, Some(4.0)]),
+            // The reading before had no hits, so there's no knowing their change.
+            (30, &[Some(400.0), Some(5.0)]),
+        ];
+        let sum = read_value("rate(hits) + backends", &inputs);
+        assert_eq!(read(&sum, &rows, &Value::Null), []);
+        let hits = read_value("rate(hits)", &inputs);
+        assert_eq!(read(&hits, &rows, &Value::Null), [(10, 5.0)]);
+        let backends = read_value("backends", &inputs);
+        assert_eq!(
+            read(&backends, &rows, &Value::Null),
+            [(0, 3.0), (20, 4.0), (30, 5.0)]
+        );
+        // Nor one naming something that isn't an input at all, or that isn't CEL.
+        let unknown = read_value("backends + waiting", &inputs);
+        assert_eq!(read(&unknown, &rows, &Value::Null), []);
+        assert!(ReadValue::compile("backends +", Vec::new()).is_none());
+    }
+
+    #[test]
+    fn a_counters_value_is_worked_out_when_read_from_its_own_reading_and_the_hosts_facts() {
+        let facts = json!({ "cpu": { "logical_cores": 4 } });
+        let rows: [(i64, &[Option<f64>]); 2] = [(0, &[Some(3.0)]), (10, &[Some(5.0)])];
+        // A yes or no is 1 or 0.
+        let running = read_value("value == 3", &[(VALUE, false)]);
+        assert_eq!(read(&running, &rows, &facts), [(0, 1.0), (10, 0.0)]);
+        let cpu = read_value("value / facts.cpu.logical_cores", &[(VALUE, false)]);
+        assert_eq!(read(&cpu, &rows, &facts), [(0, 0.75), (10, 1.25)]);
+        // A host with no such fact has no value.
+        assert_eq!(read(&cpu, &rows, &json!({})), []);
+        assert_eq!(read(&cpu, &rows, &Value::Null), []);
     }
 }
