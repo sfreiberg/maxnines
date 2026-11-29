@@ -11,6 +11,7 @@ mod entries;
 mod events;
 mod heartbeats;
 mod mcp;
+mod metric_errors;
 mod proxies;
 mod roles;
 mod sign_ins;
@@ -252,6 +253,7 @@ async fn start_with_heartbeat(
         )),
         actions: crate::actions::Actions::new(database.clone()),
         configs: Arc::new(crate::agent_configs::AgentConfigs::new(database.clone())),
+        metric_errors: Arc::new(crate::metric_errors::MetricErrors::new(database.clone())),
         database,
         writer,
         metrics: Metrics::new(reader),

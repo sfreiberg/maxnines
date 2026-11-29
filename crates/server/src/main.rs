@@ -35,8 +35,6 @@ mod host_filter;
 mod locations;
 mod maintenance;
 mod metric_charts;
-// Nothing takes what it works out until connections keep their errors.
-#[cfg_attr(not(test), expect(dead_code))]
 mod metric_errors;
 mod metrics;
 mod metrics_pages;
@@ -455,6 +453,7 @@ async fn serve(path: &Path) -> Result<()> {
         )),
         actions: actions::Actions::new(database.clone()),
         configs: Arc::new(agent_configs::AgentConfigs::new(database.clone())),
+        metric_errors: Arc::new(metric_errors::MetricErrors::new(database.clone())),
         database,
         writer: writer.clone(),
         metrics,

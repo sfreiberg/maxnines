@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use axum::body::Bytes;
@@ -22,7 +23,7 @@ use serde_json::Value;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, sleep_until, timeout};
 use tracing::{debug, info, warn};
 
 use crate::actions::Actions;
@@ -31,6 +32,7 @@ use crate::app_state::AppState;
 use crate::clock::Asked;
 use crate::events::{BOOT_TIME_SLACK, EventKind, restarted};
 use crate::facts::flatten;
+use crate::metric_errors::can_keep;
 use crate::models::ConfigStatus;
 use crate::presence::Presence;
 use crate::registration::Admission;
@@ -62,13 +64,9 @@ const JOB_QUEUE_SIZE: usize = 8;
 /// More than an agent has waiting at once. A missed one only means a sample is sent
 /// twice.
 const ACK_QUEUE_SIZE: usize = 128;
-/// The longest one part of an entry's series can be, in bytes, which is the longest
-/// name the metrics stores keep.
-const MAX_SERIES_PART_LEN: usize = 512;
-/// Far more parts than any metric's series has, as a series has one for each of
-/// its metric's labels. An agent chooses how many it sends, and each is a row to a
-/// database.
-const MAX_SERIES_PARTS: usize = 32;
+/// How long to leave a failed write of what's going wrong reading a host's metrics
+/// before trying it again, when nothing else has changed to try it sooner.
+const ERRORS_RETRY: Duration = Duration::from_secs(30);
 /// The metric that says when a host started.
 const BOOTED_AT: &str = "host.booted_at";
 
@@ -144,10 +142,7 @@ impl Drop for ActionsGuard<'_> {
 }
 
 async fn handle(mut socket: WebSocket, source: IpAddr, state: AppState) {
-    let handshake = timeout(
-        state.heartbeat.timeout,
-        authenticate(&mut socket, source, &state),
-    );
+    let handshake = timeout(state.heartbeat.timeout, greet(&mut socket, source, &state));
     let agent = match handshake.await {
         Ok(Ok(Some(agent))) => agent,
         Ok(Ok(None)) => return,
@@ -183,6 +178,23 @@ async fn handle(mut socket: WebSocket, source: IpAddr, state: AppState) {
         reason,
         "agent offline"
     );
+}
+
+/// Everything that has to happen before anything an agent sends is read: finding
+/// out who it is, and for one that's approved, reading what was going wrong
+/// reading its metrics when it was last connected, for what it says now to carry
+/// on from, so that nothing is taken for new that isn't.
+async fn greet(
+    socket: &mut WebSocket,
+    source: IpAddr,
+    state: &AppState,
+) -> Result<Option<Arc<Agent>>> {
+    let agent = authenticate(socket, source, state).await?;
+    if let Some(agent) = &agent {
+        let loaded = state.metric_errors.load(&agent.id).await;
+        loaded.context("loading what's going wrong reading its metrics")?;
+    }
+    Ok(agent)
 }
 
 /// Challenges the agent and returns it if it is approved. Anything else ends
@@ -380,6 +392,10 @@ async fn serve(
     let mut last_sent = LastSent::default();
     let (config_sender, mut configs) = mpsc::channel(1);
     let (ack_sender, mut acks) = mpsc::channel(ACK_QUEUE_SIZE);
+    // Told each time what the agent says changes what's going wrong reading its
+    // metrics. It holds one telling at most, which is all it takes, as whatever
+    // has changed by the time it's heard is written together.
+    let errors_changed = Arc::new(Notify::new());
     let (action_link, mut action_requests) = state.actions.connected(&agent.id);
     let _actions = ActionsGuard {
         actions: &state.actions,
@@ -390,6 +406,7 @@ async fn serve(
         job_queue,
         config_sender,
         sent_work.clone(),
+        errors_changed.clone(),
         agent.clone(),
         state.clone(),
     ));
@@ -460,6 +477,7 @@ async fn serve(
                             time_came_late: false,
                             sent_work: &sent_work,
                             last_sent: &mut last_sent,
+                            errors_changed: &errors_changed,
                         };
                         waiting_sample = receive(&text, &agent, state, &mut connection);
                         // Asked for again soon, not a whole turn later.
@@ -484,6 +502,7 @@ async fn do_jobs(
     mut jobs: mpsc::Receiver<Job>,
     configs: mpsc::Sender<String>,
     sent_work: SentWork,
+    errors_changed: Arc<Notify>,
     agent: Arc<Agent>,
     state: AppState,
 ) -> &'static str {
@@ -499,14 +518,23 @@ async fn do_jobs(
     // When what's going wrong was last said of each template and database, as
     // samples the agent kept while it was away come after newer ones.
     let mut errors_said: HashMap<(String, Option<String>), Timestamp> = HashMap::new();
+    // When to try writing what's going wrong reading its metrics again, after a
+    // write that failed.
+    let mut retry_errors = None;
 
     send_config(&configs, agent, state, &mut sent).await;
-    loop {
+    let reason = loop {
         tokio::select! {
             Ok(()) = changes.changed() => {
                 if !state.registry.is_approved(&agent.id).await {
-                    return "revoked";
+                    break "revoked";
                 }
+            }
+            () = errors_changed.notified() => {
+                retry_errors = write_errors(agent, state).await;
+            }
+            () = sleep_until(retry_errors.unwrap_or_else(Instant::now)), if retry_errors.is_some() => {
+                retry_errors = write_errors(agent, state).await;
             }
             Ok(()) = config_changes.changed() => {
                 send_config(&configs, agent, state, &mut sent).await;
@@ -570,8 +598,27 @@ async fn do_jobs(
                         warn!(id = agent.id, error = format!("{error:#}"), "saving an action's result failed");
                     }
                 }
-                None => return "connection closed",
+                None => break "connection closed",
             }
+        }
+    };
+    // Whatever changed too late to be heard of above, or was never written.
+    write_errors(agent, state).await;
+    reason
+}
+
+/// Writes what's changed in what's going wrong reading the agent's metrics since
+/// it was last written. Gives when to try again, if it couldn't be.
+async fn write_errors(agent: &Agent, state: &AppState) -> Option<Instant> {
+    match state.metric_errors.write(&agent.id).await {
+        Ok(()) => None,
+        Err(error) => {
+            warn!(
+                id = agent.id,
+                error = format!("{error:#}"),
+                "saving what's going wrong reading metrics failed"
+            );
+            Some(Instant::now() + ERRORS_RETRY)
         }
     }
 }
@@ -639,6 +686,8 @@ struct Connection<'a> {
     sent_work: &'a SentWork,
     /// When each series of a template's rows was last sent, for rates.
     last_sent: &'a mut LastSent,
+    /// Told when what's going wrong reading the agent's metrics has changed.
+    errors_changed: &'a Notify,
 }
 
 /// What an agent was last sent to read for its templates.
@@ -674,6 +723,7 @@ fn receive(
         time_came_late,
         sent_work,
         last_sent,
+        errors_changed,
     } = connection;
     let job = match serde_json::from_str(text) {
         Ok(AgentMessage::Time { nonce, answered_at }) => {
@@ -689,6 +739,11 @@ fn receive(
         Ok(AgentMessage::Sample(EitherSample::Entries(sample))) => {
             let time = sample.time;
             let entries = entries_to_keep(sample, agent);
+            // Worked out here, in memory, and written by the connection's other
+            // task, so answering the agent never waits on the main database.
+            if state.metric_errors.said(&agent.id, &entries) {
+                errors_changed.notify_one();
+            }
             for booted_at in entries.iter().filter_map(boot_time) {
                 note_boot(booted_at, agent, jobs, last_boot);
             }
@@ -814,12 +869,7 @@ fn entries_to_keep(sample: maxnines_protocol::entries::Sample, agent: &Agent) ->
     entries.retain(|entry| {
         let why = if !can_store(entry.time) {
             "skipping an entry with an impossible time"
-        } else if entry.series.len() > MAX_SERIES_PARTS
-            || entry
-                .series
-                .iter()
-                .any(|part| part.len() > MAX_SERIES_PART_LEN)
-        {
+        } else if !can_keep(&entry.series) {
             "skipping an entry for a series with too long a name"
         } else {
             return true;

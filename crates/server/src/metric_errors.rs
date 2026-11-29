@@ -19,7 +19,11 @@
 //!   an agent sends what it kept while it was away after what it reads now.
 //!
 //! Nothing here waits or is saved: [`Errors`] is what's going wrong on one host,
-//! and applying a run gives what started, changed and ended.
+//! and applying a run gives what started, changed and ended. [`MetricErrors`]
+//! keeps one for each host, for everything that takes entries to share, and
+//! writes what changed.
+
+mod shared;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
@@ -31,6 +35,8 @@ use maxnines_protocol::templates::work::MAX_ERROR_LEN;
 use crate::models::{MetricError, MetricErrorChanges};
 use crate::templates::hosts::RunningTemplates;
 use crate::times::Timestamp;
+
+pub use shared::MetricErrors;
 
 /// The most that's kept as going wrong on one host at once. An agent chooses how
 /// many series it says are failing, and each is rows in the database.
@@ -73,6 +79,31 @@ pub fn per_item(metric: &str, templates: &RunningTemplates) -> bool {
         let template = assigned.template();
         template.key == key && matches!(template.target, Some(Target::Database(_)))
     })
+}
+
+/// What it takes to turn what was `kept` as going wrong into what's going wrong
+/// `now`: what started, what says something else or since another time, and what
+/// ended.
+pub fn changes_between(kept: &[MetricError], now: &[MetricError]) -> MetricErrorChanges {
+    let key = |error: &'_ MetricError| (error.metric.clone(), error.series.clone());
+    let kept: HashMap<(String, Vec<String>), &MetricError> =
+        kept.iter().map(|error| (key(error), error)).collect();
+    let mut changes = MetricErrorChanges::default();
+    let mut still: HashSet<(String, Vec<String>)> = HashSet::new();
+    for error in now {
+        match kept.get(&key(error)) {
+            Some(before) if *before == error => {}
+            Some(_) => changes.changed.push(error.clone()),
+            None => changes.started.push(error.clone()),
+        }
+        still.insert(key(error));
+    }
+    changes.ended = kept
+        .into_keys()
+        .filter(|key| !still.contains(key))
+        .collect();
+    changes.ended.sort();
+    changes
 }
 
 /// One reading of a metric: what was said of it at one time, of everything it
@@ -935,6 +966,33 @@ mod tests {
                 failing("disk.usage", &[longest.as_str()], "gone", 1000),
             ])
         );
+    }
+
+    #[test]
+    fn what_changed_is_what_differs_between_what_was_kept_and_what_is_so_now() {
+        let kept = [
+            failing("check.up", &["db"], "refused", 1000),
+            failing("check.up", &["web"], "refused", 1000),
+            failing("raid.degraded", &[], "no arrays", 1000),
+            failing("updates.pending", &[], "apt is locked", 1000),
+        ];
+        let now = [
+            // The same, saying something else, and saying the same since later.
+            failing("check.up", &["db"], "refused", 1000),
+            failing("check.up", &["web"], "timed out", 2000),
+            failing("raid.degraded", &[], "no arrays", 3000),
+            failing("smart.healthy", &["disk0"], "gone", 2000),
+        ];
+        assert_eq!(
+            changes_between(&kept, &now),
+            MetricErrorChanges {
+                started: vec![now[3].clone()],
+                changed: vec![now[1].clone(), now[2].clone()],
+                ended: vec![key("updates.pending", &[])],
+            }
+        );
+        assert_eq!(changes_between(&kept, &kept), nothing());
+        assert_eq!(changes_between(&[], &[]), nothing());
     }
 
     fn templates(key: &str, target: Option<Target>) -> RunningTemplates {

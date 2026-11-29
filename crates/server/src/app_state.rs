@@ -16,6 +16,7 @@ use crate::controllers::host_list::HostSearch;
 use crate::events::EventInput;
 use crate::facts::unflatten;
 use crate::maintenance::{self, MaintenanceWindowInput};
+use crate::metric_errors::MetricErrors;
 use crate::metrics::Metrics;
 use crate::metrics_pages::{self, MetricsPageInput, PageReads, SignIn};
 use crate::models::{Database, NewEvent, RuleInput};
@@ -72,6 +73,9 @@ pub struct AppState {
     pub configs: Arc<AgentConfigs>,
     pub writer: mpsc::Sender<WriterCommand>,
     pub metrics: Metrics,
+    /// What's going wrong reading each host's metrics, worked out from what
+    /// agents say and what the server reads itself.
+    pub metric_errors: Arc<MetricErrors>,
     /// What sending notifications needs.
     pub senders: Senders,
     /// How the checks the server runs itself last went.
@@ -195,6 +199,7 @@ impl AppState {
         }
         store::delete_host(&self.writer, id).await?;
         self.database.delete_host(id).await?;
+        self.metric_errors.forget(id);
         self.registry.forget(id).await;
         self.presence.forget(id);
         tracing::info!(host_id = id, "deleted a host and its metrics");
