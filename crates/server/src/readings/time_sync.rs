@@ -4,9 +4,7 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::text;
-use crate::metrics::Metrics;
-use crate::times::Timestamp;
+use super::{Reader, text};
 
 /// Whether a host's time service keeps its clock in sync, from the time_sync
 /// collector's newest reading.
@@ -41,8 +39,8 @@ impl TimeSync {
         })
     }
 
-    pub async fn load(metrics: &Metrics, host_id: &str, now: Timestamp) -> Result<Option<Self>> {
-        let output = metrics.latest_output(host_id, "time_sync", now).await?;
+    pub async fn load(reader: &Reader<'_>) -> Result<Option<Self>> {
+        let output = reader.output("time_sync").await?;
         Ok(output.as_ref().and_then(Self::of))
     }
 }

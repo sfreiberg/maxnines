@@ -18,7 +18,7 @@ use crate::metric_charts::{self, Chart, Frame, MAX_SERIES};
 use std::sync::Arc;
 
 use crate::metrics::{Metric, SeriesResult, ShowChart, TimeRange, Unit};
-use crate::readings::{FailedServices, WatchedService};
+use crate::readings::{FailedServices, Reader, WatchedService};
 use crate::times::{self, Timestamp};
 
 /// The ranges pages offer: what's in the URL, what's on the link, and its length.
@@ -450,11 +450,12 @@ pub(super) async fn host_page(
         Ok(_) => Vec::new(),
         Err(error) => return server_error(&error),
     };
-    let services = match WatchedService::load(&state.metrics, &host.id, times::now()).await {
+    let reader = Reader::new(&state, &host.id, times::now());
+    let services = match WatchedService::load(&reader).await {
         Ok(services) => services,
         Err(error) => return server_error(&error),
     };
-    let failed_services = match FailedServices::load(&state.metrics, &host.id, times::now()).await {
+    let failed_services = match FailedServices::load(&reader).await {
         Ok(failed) => failed,
         Err(error) => return server_error(&error),
     };
@@ -563,7 +564,7 @@ async fn data(
         Err(error) => return server_error(&error),
     }
     let failed_services = if metric.name == FAILED_SERVICES {
-        match FailedServices::load(&state.metrics, &host.id, times::now()).await {
+        match FailedServices::load(&Reader::new(&state, &host.id, times::now())).await {
             Ok(failed) => failed,
             Err(error) => return server_error(&error),
         }

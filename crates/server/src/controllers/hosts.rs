@@ -25,7 +25,7 @@ use crate::metric_charts::format_value;
 use crate::metrics::Unit;
 use crate::models::ConfigStatus;
 use crate::presence::Reach;
-use crate::readings::{Array, Arrays, Drive, Drives, FailedServices, TimeSync, Updates};
+use crate::readings::{Array, Arrays, Drive, Drives, FailedServices, Reader, TimeSync, Updates};
 use crate::registration::{HostRecord, HostState, Upgrade, short_id};
 use crate::rule_engine::Host;
 use crate::silences::{ActiveSilences, Cover, Silence, SilenceInput};
@@ -573,13 +573,14 @@ async fn show(State(state): State<AppState>, Path(id): Path<String>, token: Csrf
     let mut facts = Vec::new();
     fact_rows("", &unflatten(&flat), &mut facts);
     // Each is its own read of the metrics store, so they're asked at once.
+    let reader = Reader::new(&state, &id, now);
     let readings = tokio::try_join!(
         state.metrics.latest_output(&id, "agent", now),
-        Drives::load(&state.metrics, &id, now),
-        Arrays::load(&state.metrics, &id, now),
-        Updates::load(&state.metrics, &id, now),
-        TimeSync::load(&state.metrics, &id, now),
-        FailedServices::load(&state.metrics, &id, now),
+        Drives::load(&reader),
+        Arrays::load(&reader),
+        Updates::load(&reader),
+        TimeSync::load(&reader),
+        FailedServices::load(&reader),
         state.metrics.latest_output(&id, "host", now),
     );
     let (own, drives, arrays, updates, time_sync, failed_services, host_output) = match readings {

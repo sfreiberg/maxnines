@@ -1,12 +1,12 @@
 //! A host's drives, as its smart collector last read them.
 
 use anyhow::Result;
+use maxnines_collectors::descriptions::SMART;
+use maxnines_protocol::descriptions::names_of;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::text;
-use crate::metrics::Metrics;
-use crate::times::Timestamp;
+use super::{Reader, Said, text};
 
 /// One drive, from the smart collector's newest reading.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -55,11 +55,48 @@ impl Drives {
         drives
     }
 
-    pub async fn load(metrics: &Metrics, host_id: &str, now: Timestamp) -> Result<Self> {
-        let output = metrics.latest_output(host_id, "smart", now).await?;
+    /// From what was last read of each drive's metrics. A drive is a series of
+    /// them, and one that couldn't be read still says its device and whether it
+    /// was asleep. Why it couldn't is what's going wrong for its series, and why
+    /// none could be is what's going wrong for them all.
+    fn said(said: &Said) -> Self {
+        let drive = |name: &str| {
+            let series = [name];
+            let text = |metric| said.text(metric, &series);
+            // One that couldn't be read is named by its device alone.
+            let named = text("smart.model").is_some() || text("smart.serial").is_some();
+            Drive {
+                name: named.then(|| name.to_string()),
+                device: text("smart.device").unwrap_or_default(),
+                healthy: said.flag("smart.healthy", &series),
+                temperature_celsius: said.number("smart.temperature", &series),
+                asleep: said.flag("smart.asleep", &series) == Some(true),
+                note: said.error(&series),
+            }
+        };
+        let mut drives: Vec<Drive> = said.items().into_iter().map(drive).collect();
+        // In order of device, as an agent lists them.
+        drives.sort_by(|a, b| a.device.cmp(&b.device));
+        Self {
+            drives,
+            problem: said.error(&[]),
+        }
+    }
+
+    pub async fn load(reader: &Reader<'_>) -> Result<Self> {
+        if let Some(said) = reader.said(&SMART_METRICS).await? {
+            return Ok(Self::said(&said));
+        }
+        // Until every host says entries, one that hasn't is read from its
+        // collectors' output.
+        let output = reader.output("smart").await?;
         Ok(Self::of(output.as_ref()))
     }
 }
+
+/// Every metric a drive has, as what's going wrong reading any of them says why
+/// a drive couldn't be read.
+const SMART_METRICS: [&str; 19] = names_of(&SMART);
 
 #[cfg(test)]
 mod tests {

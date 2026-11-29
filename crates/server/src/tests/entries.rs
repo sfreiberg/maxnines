@@ -75,7 +75,7 @@ pub(super) fn stored(name: &str, labels: &[&str], kind: StoredKind) -> Metric {
 
 /// Starts with a real metrics database, and something to read it with by metric
 /// name.
-async fn start_storing() -> (TestServer, Arc<dyn MetricsReader>) {
+pub(super) async fn start_storing() -> (TestServer, Arc<dyn MetricsReader>) {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("metrics.duckdb");
     let text = format!("metrics \"duckdb\" {{\n  path = {path:?}\n}}\n");
@@ -544,7 +544,7 @@ async fn a_templates_value_is_worked_out_as_it_is_read_with_the_hosts_facts() {
 }
 
 /// Sends a host's entries, and returns once they're stored.
-async fn say(client: &mut Client, said: Vec<Entry>) {
+pub(super) async fn say(client: &mut Client, said: Vec<Entry>) {
     // No two of a host's samples are sent at the same moment.
     static SENT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
     let nth = SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

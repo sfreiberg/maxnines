@@ -24,7 +24,7 @@ use crate::facts::unflatten;
 use crate::models::Database;
 use crate::reporting::{Items, Reporting};
 use crate::store::worked_out::{HostFacts, WorkedOutReader};
-use crate::store::{MetricsReader, StoreStats, StoredMetric, latest_sample};
+use crate::store::{Current, MetricsReader, StoreStats, StoredMetric, latest_sample};
 use crate::times::Timestamp;
 
 /// The most points a series is split into. Charts can't show more than this
@@ -3197,6 +3197,44 @@ impl Metrics {
             .context("reading metrics")?
     }
 
+    /// What each series of these metrics was last read as on one host, by the
+    /// metrics' names and as whatever kind of value each holds, from what the
+    /// host said as entries. It's what's current, however long ago it was read,
+    /// so a host that isn't reporting has none, which is also what a host that
+    /// has said no entries has. Nor has a check, command, file or page the host
+    /// is no longer told to read.
+    pub async fn current_of(
+        &self,
+        host_id: &str,
+        metrics: &[Arc<Metric>],
+        currency: &Currency,
+    ) -> Result<Option<HostCurrent>> {
+        let reported = self.reported(currency).await?;
+        if !reported.reporting.contains(host_id) {
+            return Ok(None);
+        }
+        let reader = self.reader.clone();
+        let (id, read) = (host_id.to_string(), metrics.to_vec());
+        let mut readings = tokio::task::spawn_blocking(move || {
+            let read: Vec<&Metric> = read.iter().map(Arc::as_ref).collect();
+            reader.current(&id, &read)
+        })
+        .await
+        .context("reading metrics")??;
+        let told = self.items(currency, host_id).await?;
+        readings.retain(|reading| {
+            let metric = metrics.iter().find(|metric| metric.name == reading.metric);
+            match metric.and_then(|metric| configured(metric)) {
+                Some(collector) => {
+                    let item = reading.series.first();
+                    item.is_some_and(|item| told.has(collector, item))
+                }
+                None => true,
+            }
+        });
+        Ok(Some(HostCurrent { readings, told }))
+    }
+
     /// Each host's headline numbers, for the hosts that have any that are
     /// current.
     pub async fn current(&self, now: Timestamp) -> Result<BTreeMap<String, CurrentValues>> {
@@ -3230,6 +3268,14 @@ impl Metrics {
         let [cpu, memory, disks] = newest.try_into().unwrap_or_default();
         Ok(current_values(last, cpu, memory, disks))
     }
+}
+
+/// What a host that's reporting last read of some metrics.
+pub struct HostCurrent {
+    /// Each series' newest reading, in order of metric and then series.
+    pub readings: Vec<Current>,
+    /// What the host is told to read now.
+    pub told: Arc<Items>,
 }
 
 /// What's current as of one moment: which hosts are reporting, and what each is

@@ -38,7 +38,7 @@ use crate::models::User;
 use crate::models::{ConfigStatus, MAX_TIMELINE, RuleInput, UserChange, check_new_user, is_theme};
 use crate::notifier::{self, Notice};
 use crate::presence::{HostPresence, Reach};
-use crate::readings::{Arrays, Drives, FailedServices, TimeSync, Updates, WatchedService};
+use crate::readings::{Arrays, Drives, FailedServices, Reader, TimeSync, Updates, WatchedService};
 use crate::registration::{HostRecord, HostState, Upgrade};
 use crate::remote_checks::{LatestResults, RemoteCheck, RemoteCheckInput, SignInWith};
 use crate::roles::Role;
@@ -918,7 +918,7 @@ async fn host_drives(State(state): State<AppState>, UrlPath(id): UrlPath<String>
     if state.registry.get(&id).await.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match Drives::load(&state.metrics, &id, times::now()).await {
+    match Drives::load(&Reader::new(&state, &id, times::now())).await {
         Ok(drives) => Json(drives).into_response(),
         Err(error) => server_error(&error),
     }
@@ -930,7 +930,7 @@ async fn host_raid(State(state): State<AppState>, UrlPath(id): UrlPath<String>) 
     if state.registry.get(&id).await.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match Arrays::load(&state.metrics, &id, times::now()).await {
+    match Arrays::load(&Reader::new(&state, &id, times::now())).await {
         Ok(arrays) => Json(arrays).into_response(),
         Err(error) => server_error(&error),
     }
@@ -941,7 +941,7 @@ async fn host_updates(State(state): State<AppState>, UrlPath(id): UrlPath<String
     if state.registry.get(&id).await.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match Updates::load(&state.metrics, &id, times::now()).await {
+    match Updates::load(&Reader::new(&state, &id, times::now())).await {
         Ok(updates) => Json(updates).into_response(),
         Err(error) => server_error(&error),
     }
@@ -953,7 +953,7 @@ async fn host_time_sync(State(state): State<AppState>, UrlPath(id): UrlPath<Stri
     if state.registry.get(&id).await.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match TimeSync::load(&state.metrics, &id, times::now()).await {
+    match TimeSync::load(&Reader::new(&state, &id, times::now())).await {
         Ok(time_sync) => Json(time_sync).into_response(),
         Err(error) => server_error(&error),
     }
@@ -972,10 +972,10 @@ async fn host_services(State(state): State<AppState>, UrlPath(id): UrlPath<Strin
     if state.registry.get(&id).await.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let now = times::now();
+    let reader = Reader::new(&state, &id, times::now());
     let services = async {
-        let watched = WatchedService::load(&state.metrics, &id, now).await?;
-        let failed = FailedServices::load(&state.metrics, &id, now).await?;
+        let watched = WatchedService::load(&reader).await?;
+        let failed = FailedServices::load(&reader).await?;
         anyhow::Ok(ServicesView { watched, failed })
     };
     match services.await {

@@ -5,9 +5,7 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::metrics::Metrics;
-use crate::times::Timestamp;
-
+use super::Reader;
 /// A watched service as its host's service manager last described it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WatchedService {
@@ -31,13 +29,11 @@ impl WatchedService {
     }
 
     /// Each service the services collector last read, in its order.
-    pub async fn load(metrics: &Metrics, host_id: &str, now: Timestamp) -> Result<Vec<Self>> {
-        Ok(
-            match metrics.latest_output(host_id, "services", now).await? {
-                Some(Value::Array(items)) => items.iter().filter_map(Self::of).collect(),
-                _ => Vec::new(),
-            },
-        )
+    pub async fn load(reader: &Reader<'_>) -> Result<Vec<Self>> {
+        Ok(match reader.output("services").await? {
+            Some(Value::Array(items)) => items.iter().filter_map(Self::of).collect(),
+            _ => Vec::new(),
+        })
     }
 }
 
@@ -80,8 +76,8 @@ impl FailedServices {
         })
     }
 
-    pub async fn load(metrics: &Metrics, host_id: &str, now: Timestamp) -> Result<Option<Self>> {
-        let output = metrics.latest_output(host_id, "system", now).await?;
+    pub async fn load(reader: &Reader<'_>) -> Result<Option<Self>> {
+        let output = reader.output("system").await?;
         Ok(output.as_ref().and_then(Self::of))
     }
 }

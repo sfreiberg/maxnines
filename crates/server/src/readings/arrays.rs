@@ -4,9 +4,7 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::text;
-use crate::metrics::Metrics;
-use crate::times::Timestamp;
+use super::{Reader, text};
 
 /// One md array, ZFS pool, Storage Spaces virtual disk or AppleRAID set, from the
 /// raid collector's newest reading.
@@ -107,8 +105,8 @@ impl Arrays {
         arrays
     }
 
-    pub async fn load(metrics: &Metrics, host_id: &str, now: Timestamp) -> Result<Self> {
-        let output = metrics.latest_output(host_id, "raid", now).await?;
+    pub async fn load(reader: &Reader<'_>) -> Result<Self> {
+        let output = reader.output("raid").await?;
         Ok(Self::of(output.as_ref()))
     }
 }

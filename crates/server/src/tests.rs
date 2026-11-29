@@ -13,6 +13,7 @@ mod heartbeats;
 mod mcp;
 mod metric_errors;
 mod proxies;
+mod readings;
 mod roles;
 mod sign_ins;
 mod template_parts;
