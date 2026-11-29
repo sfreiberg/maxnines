@@ -86,7 +86,7 @@ impl Collector for UpdatesCollector {
             |known, missed, time| {
                 let why = format!("Updates couldn't be counted: {}", missed.why(ROUND_LIMIT));
                 look_entries(
-                    &json!({ "manager": known["manager"], "problem": why }),
+                    &json!({ "manager": known.map(|known| &known["manager"]), "problem": why }),
                     time,
                 )
             },

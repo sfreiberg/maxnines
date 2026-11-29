@@ -106,10 +106,9 @@ pub fn runtime() -> Result<Handle> {
 }
 
 /// An item's newest result.
-#[derive(Default)]
-struct Kept {
-    /// Null until it has one.
-    value: Value,
+struct Kept<T> {
+    /// None until it has one.
+    value: Option<T>,
     /// When it was finished.
     read: DateTime<Utc>,
     /// Whether it's still to be handed over as what was read then, which happens
@@ -124,25 +123,42 @@ struct Kept {
     unpublished: Option<DateTime<Utc>>,
     /// What an item that's one among others says of a round that panicked, which
     /// is what's read of one that panicked as it was published.
-    broke: Option<Value>,
+    broke: Option<T>,
 }
 
-impl Kept {
-    fn now(value: Value, missed: Option<Missed>) -> Self {
+impl<T> Kept<T> {
+    /// An item with no result yet, which says `broke` of a round that panicked as
+    /// it was published, when it's one among others.
+    fn waiting(broke: Option<T>) -> Self {
         Self {
-            value,
+            value: None,
+            read: DateTime::UNIX_EPOCH,
+            fresh: false,
+            missed: None,
+            unpublished: None,
+            broke,
+        }
+    }
+
+    fn now(value: T, missed: Option<Missed>) -> Self {
+        Self {
+            value: Some(value),
             read: maxnines_protocol::time::now(),
             fresh: true,
-            missed,
-            unpublished: None,
-            broke: None,
+            ..Self::waiting(None)
         }
+        .missing(missed)
+    }
+
+    fn missing(mut self, missed: Option<Missed>) -> Self {
+        self.missed = missed;
+        self
     }
 
     /// The newest round's result, which replaces whatever was kept of the rounds
     /// before it.
-    fn published(&mut self, value: Value, missed: Option<Missed>) {
-        self.value = value;
+    fn published(&mut self, value: T, missed: Option<Missed>) {
+        self.value = Some(value);
         self.read = maxnines_protocol::time::now();
         self.fresh = true;
         self.missed = missed;
@@ -157,36 +173,46 @@ impl Kept {
 }
 
 /// A round to hand over.
-struct Round {
-    /// What was published for it, or for the round before when it couldn't be.
-    result: Value,
+struct Round<T> {
+    /// What was published for it, or for the round before when it couldn't be,
+    /// which is none when no round before it was.
+    result: Option<T>,
     time: DateTime<Utc>,
     missed: Option<Missed>,
     /// Whether it panicked as it was published.
     unpublished: bool,
     /// What its item says of a round that panicked, for one that panicked as it
     /// was published, when its item is one among others.
-    broke: Option<Value>,
+    broke: Option<T>,
 }
 
 /// Repeats work in the background, each item on its own schedule, and keeps each
-/// one's newest result. It stops when dropped, which happens whenever the agent's
-/// config changes.
-#[derive(Default)]
-pub struct Background {
-    results: Arc<Mutex<Vec<Kept>>>,
+/// one's newest result, which is whatever its collector makes of what a round
+/// found. It stops when dropped, which happens whenever the agent's config
+/// changes.
+pub struct Background<T = Value> {
+    results: Arc<Mutex<Vec<Kept<T>>>>,
     tasks: Vec<AbortHandle>,
 }
 
-impl Background {
+impl<T: Clone + Send + 'static> Default for Background<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Clone + Send + 'static> Background<T> {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            results: Arc::new(Mutex::new(Vec::new())),
+            tasks: Vec::new(),
+        }
     }
 
     /// Adds an item whose result never changes, such as why one can't run. It's
     /// there at once, and said again every `every`, as read then, as an item that
     /// ran on that schedule would be: once each time, however often it's asked.
-    pub fn constant(&mut self, value: Value, every: Duration) -> Result<()> {
+    pub fn constant(&mut self, value: T, every: Duration) -> Result<()> {
         let runtime = runtime()?;
         let slot = {
             let mut results = self.lock();
@@ -215,12 +241,11 @@ impl Background {
     /// it can keep what it needs from one to the next.
     ///
     /// If it panics itself, nothing is published for that round: the result stays
-    /// as it was, which is what [`Self::latest`] and [`Self::rows`] go on giving,
-    /// and is still handed over as what its own round read if it hadn't been yet.
-    /// The round that couldn't be published is handed over after it as one that
-    /// panicked. [`Self::read_or`] gives it to what it's told a missed round's
-    /// entries are. [`Self::read`] has nothing to read it from, so it says nothing
-    /// of it, unless the item was added with [`Self::repeat_one`].
+    /// as it was, and is still handed over as what its own round read if it
+    /// hadn't been yet. The round that couldn't be published is handed over after
+    /// it as one that panicked. [`Self::read_or`] gives it to what it's told a
+    /// missed round's entries are. [`Self::read`] has nothing to read it from, so
+    /// it says nothing of it, unless the item was added with [`Self::repeat_one`].
     pub fn repeat<Found, Round, Work, Publish>(
         &mut self,
         every: Duration,
@@ -232,7 +257,7 @@ impl Background {
         Round: FnMut() -> Work + Send + 'static,
         Work: Future<Output = Found> + Send + 'static,
         Found: Send + 'static,
-        Publish: FnMut(Result<Found, Missed>) -> Value + Send + 'static,
+        Publish: FnMut(Result<Found, Missed>) -> T + Send + 'static,
     {
         self.start(every, every, limit, round, publish, None)
     }
@@ -249,13 +274,13 @@ impl Background {
         limit: Option<Duration>,
         round: Round,
         publish: Publish,
-        broke: Value,
+        broke: T,
     ) -> Result<()>
     where
         Round: FnMut() -> Work + Send + 'static,
         Work: Future<Output = Found> + Send + 'static,
         Found: Send + 'static,
-        Publish: FnMut(Result<Found, Missed>) -> Value + Send + 'static,
+        Publish: FnMut(Result<Found, Missed>) -> T + Send + 'static,
     {
         self.start(every, every, limit, round, publish, Some(broke))
     }
@@ -276,7 +301,7 @@ impl Background {
         Round: FnMut() -> Work + Send + 'static,
         Work: Future<Output = Found> + Send + 'static,
         Found: Send + 'static,
-        Publish: FnMut(Result<Found, Missed>) -> Value + Send + 'static,
+        Publish: FnMut(Result<Found, Missed>) -> T + Send + 'static,
     {
         self.start(first_within, every, limit, round, publish, None)
     }
@@ -290,21 +315,18 @@ impl Background {
         limit: Option<Duration>,
         mut round: Round,
         mut publish: Publish,
-        broke: Option<Value>,
+        broke: Option<T>,
     ) -> Result<()>
     where
         Round: FnMut() -> Work + Send + 'static,
         Work: Future<Output = Found> + Send + 'static,
         Found: Send + 'static,
-        Publish: FnMut(Result<Found, Missed>) -> Value + Send + 'static,
+        Publish: FnMut(Result<Found, Missed>) -> T + Send + 'static,
     {
         let runtime = runtime()?;
         let slot = {
             let mut results = self.lock();
-            results.push(Kept {
-                broke,
-                ..Kept::default()
-            });
+            results.push(Kept::waiting(broke));
             results.len() - 1
         };
         let results = self.results.clone();
@@ -346,14 +368,8 @@ impl Background {
         Ok(())
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Kept>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Kept<T>>> {
         self.results.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Each item's newest result, in the order they were added, with null for one
-    /// that has none yet.
-    pub fn latest(&self) -> Vec<Value> {
-        self.lock().iter().map(|kept| kept.value.clone()).collect()
     }
 
     /// Each round finished since this was last asked, in the order the items were
@@ -361,7 +377,7 @@ impl Background {
     /// nothing if it ran out of time or panicked. Each is handed over once. An
     /// item's newest result is one, and a round after it that panicked as it was
     /// published is another, which comes after it.
-    fn finished(&self) -> Vec<Round> {
+    fn finished(&self) -> Vec<Round<T>> {
         let mut rounds = Vec::new();
         for kept in self.lock().iter_mut() {
             if std::mem::take(&mut kept.fresh) {
@@ -393,15 +409,15 @@ impl Background {
     /// the round before's: it's handed over as what the item says of a round that
     /// panicked, when it was added with [`Self::repeat_one`], and has nothing here
     /// otherwise.
-    pub fn fresh(&self) -> Vec<(Value, DateTime<Utc>)> {
+    pub fn fresh(&self) -> Vec<(T, DateTime<Utc>)> {
         self.finished()
             .into_iter()
             .filter_map(|round| {
                 let result = match round.unpublished {
                     true => round.broke?,
-                    false => round.result,
+                    false => round.result?,
                 };
-                (!result.is_null()).then_some((result, round.time))
+                Some((result, round.time))
             })
             .collect()
     }
@@ -411,7 +427,7 @@ impl Background {
     /// published is read as [`Self::fresh`] says.
     ///
     /// [`Collector::read`]: maxnines_collectors::Collector::read
-    pub fn read(&self, entries: impl Fn(&Value, DateTime<Utc>) -> Vec<Entry>) -> Vec<Entry> {
+    pub fn read(&self, entries: impl Fn(&T, DateTime<Utc>) -> Vec<Entry>) -> Vec<Entry> {
         self.fresh()
             .iter()
             .flat_map(|(result, time)| entries(result, *time))
@@ -420,21 +436,35 @@ impl Background {
 
     /// As [`Self::read`], for a collector that publishes what it knew before for a
     /// round that ran out of time or panicked. That isn't a reading, so `missed`
-    /// says what such a round's entries are instead, given what was published. A
-    /// round that panicked as it was published is one of those too, with what was
-    /// published for the round before, which is read first, as its own round's,
-    /// if it hadn't been handed over yet.
+    /// says what such a round's entries are instead, given what was published,
+    /// which is none for a round that panicked as it was published before any
+    /// round before it had been. A round that panicked as it was published is one
+    /// of those too, with what was published for the round before, which is read
+    /// first, as its own round's, if it hadn't been handed over yet.
     pub fn read_or(
         &self,
-        entries: impl Fn(&Value, DateTime<Utc>) -> Vec<Entry>,
-        missed: impl Fn(&Value, Missed, DateTime<Utc>) -> Vec<Entry>,
+        entries: impl Fn(&T, DateTime<Utc>) -> Vec<Entry>,
+        missed: impl Fn(Option<&T>, Missed, DateTime<Utc>) -> Vec<Entry>,
     ) -> Vec<Entry> {
         self.finished()
             .iter()
-            .flat_map(|round| match round.missed {
-                Some(why) => missed(&round.result, why, round.time),
-                None => entries(&round.result, round.time),
+            .flat_map(|round| match (round.missed, &round.result) {
+                (Some(why), result) => missed(result.as_ref(), why, round.time),
+                (None, Some(result)) => entries(result, round.time),
+                (None, None) => Vec::new(),
             })
+            .collect()
+    }
+}
+
+/// What only a collector that still collects asks of its items.
+impl Background<Value> {
+    /// Each item's newest result, in the order they were added, with null for one
+    /// that has none yet.
+    pub fn latest(&self) -> Vec<Value> {
+        self.lock()
+            .iter()
+            .map(|kept| kept.value.clone().unwrap_or_default())
             .collect()
     }
 
@@ -442,12 +472,17 @@ impl Background {
     /// until something has a result, unless there's nothing to wait for.
     pub fn rows(&self) -> Value {
         let results = self.lock();
-        if !results.is_empty() && results.iter().all(|kept| kept.value.is_null()) {
+        let values = || {
+            results
+                .iter()
+                .map(|kept| kept.value.as_ref().unwrap_or(&Value::Null))
+        };
+        if !results.is_empty() && values().all(Value::is_null) {
             return Value::Null;
         }
         let mut rows = Vec::new();
-        for result in results.iter() {
-            match &result.value {
+        for value in values() {
+            match value {
                 Value::Null => {}
                 Value::Array(items) => rows.extend(items.iter().cloned()),
                 row => rows.push(row.clone()),
@@ -466,7 +501,7 @@ pub fn rows_of(result: &Value) -> &[Value] {
     }
 }
 
-impl Drop for Background {
+impl<T> Drop for Background<T> {
     fn drop(&mut self) {
         for task in &self.tasks {
             task.abort();
@@ -497,9 +532,15 @@ impl Drop for Busy {
 pub mod testing {
     use super::*;
 
-    impl Background {
+    impl<T: Clone + Send + 'static> Background<T> {
+        /// Each item's newest result, in the order they were added, with none for
+        /// one that has none yet.
+        pub fn newest(&self) -> Vec<Option<T>> {
+            self.lock().iter().map(|kept| kept.value.clone()).collect()
+        }
+
         /// Holding these results, each finished just now, and running nothing.
-        pub fn holding(results: impl IntoIterator<Item = Value>) -> Self {
+        pub fn holding(results: impl IntoIterator<Item = T>) -> Self {
             let background = Self::new();
             for result in results {
                 background.lock().push(Kept::now(result, None));
@@ -509,7 +550,7 @@ pub mod testing {
 
         /// Holding what was known before a round that panicked as it was
         /// published, and running nothing.
-        pub fn unpublished(known: Value) -> Self {
+        pub fn unpublished(known: T) -> Self {
             let background = Self::new();
             let mut kept = Kept {
                 fresh: false,
@@ -523,7 +564,7 @@ pub mod testing {
         /// Holding the result of one item among others that hasn't been handed
         /// over yet, and a round after it that panicked as it was published, of
         /// which the item says `broke`. It runs nothing.
-        pub fn unpublished_after(known: Value, broke: Value) -> Self {
+        pub fn unpublished_after(known: T, broke: T) -> Self {
             let background = Self::new();
             let mut kept = Kept {
                 broke: Some(broke),
@@ -536,7 +577,7 @@ pub mod testing {
 
         /// Holding what was published for a round that found nothing, and running
         /// nothing.
-        pub fn missing(published: Value, missed: Missed) -> Self {
+        pub fn missing(published: T, missed: Missed) -> Self {
             let background = Self::new();
             background.lock().push(Kept::now(published, Some(missed)));
             background
@@ -672,7 +713,7 @@ mod tests {
     }
 
     /// Counts its rounds, giving each one's number.
-    fn counting(background: &mut Background, every: Duration) -> Arc<AtomicUsize> {
+    fn counting(background: &mut Background<Value>, every: Duration) -> Arc<AtomicUsize> {
         let rounds = Arc::new(AtomicUsize::new(0));
         let counted = rounds.clone();
         background
@@ -707,8 +748,9 @@ mod tests {
         counting(&mut background, SHORT);
 
         wait_until(|| {
-            background.latest()[0]
-                .as_u64()
+            background.newest()[0]
+                .as_ref()
+                .and_then(Value::as_u64)
                 .is_some_and(|count| count >= 3)
         });
     }
@@ -721,13 +763,13 @@ mod tests {
                 found.unwrap_or_default()
             })
             .unwrap();
-        assert_eq!(background.rows(), Value::Null);
-        assert_eq!(Background::new().rows(), json!([]));
+        assert_eq!(background.newest(), [None]);
+        assert_eq!(background.fresh(), []);
     }
 
     /// Rounds that each wait to be let through, giving their number, and what lets
     /// one through.
-    fn gated(background: &mut Background) -> Arc<tokio::sync::Semaphore> {
+    fn gated(background: &mut Background<Value>) -> Arc<tokio::sync::Semaphore> {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         let (waited, rounds) = (gate.clone(), Arc::new(AtomicUsize::new(0)));
         background
@@ -755,7 +797,7 @@ mod tests {
         assert_eq!(background.fresh(), []);
 
         gate.add_permits(1);
-        wait_until(|| background.latest()[0] == json!(1));
+        wait_until(|| background.newest()[0] == Some(json!(1)));
         let fresh = background.fresh();
         let after = maxnines_protocol::time::now();
         assert_eq!(fresh.len(), 1);
@@ -763,10 +805,10 @@ mod tests {
         assert!(before <= fresh[0].1 && fresh[0].1 <= after);
         // Nothing has finished since, though the newest result is still kept.
         assert_eq!(background.fresh(), []);
-        assert_eq!(background.latest()[0], json!(1));
+        assert_eq!(background.newest()[0], Some(json!(1)));
 
         gate.add_permits(1);
-        wait_until(|| background.latest()[0] == json!(2));
+        wait_until(|| background.newest()[0] == Some(json!(2)));
         let next = background.fresh();
         assert_eq!(next.len(), 1);
         assert_eq!(next[0].0, json!(2));
@@ -802,12 +844,15 @@ mod tests {
                 "it was never said again"
             );
             thread::sleep(SHORT);
-            let never = |_: &Value, _: Missed, _: DateTime<Utc>| panic!("it wasn't missed");
+            let never = |_: Option<&Value>, _: Missed, _: DateTime<Utc>| panic!("it wasn't missed");
             again = background.read_or(entries, never);
         }
         assert!(again.iter().all(|entry| entry.reading == text("nor this")));
         assert!(again[0].time >= read[1].time);
-        assert_eq!(background.latest(), [json!("can't run"), json!("nor this")]);
+        assert_eq!(
+            background.newest(),
+            [Some(json!("can't run")), Some(json!("nor this"))]
+        );
     }
 
     fn text(said: &str) -> Reading {
@@ -818,7 +863,7 @@ mod tests {
     /// publishing the second panics. With `broke`, they're those of one item among
     /// others, which says that of a round that panicked.
     fn breaking_as_published(
-        background: &mut Background,
+        background: &mut Background<Value>,
         broke: Option<Value>,
     ) -> Arc<tokio::sync::Semaphore> {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -843,7 +888,7 @@ mod tests {
         gate
     }
 
-    fn unpublished(background: &Background) -> bool {
+    fn unpublished(background: &Background<Value>) -> bool {
         background.lock()[0].unpublished.is_some()
     }
 
@@ -856,9 +901,9 @@ mod tests {
             entries.read("round.number", &[], result);
             entries.done()
         };
-        let missed = |published: &Value, why: Missed, time: DateTime<Utc>| {
+        let missed = |published: Option<&Value>, why: Missed, time: DateTime<Utc>| {
             // What the round before left, as nothing was published for this one.
-            assert_eq!(published, &json!(1));
+            assert_eq!(published, Some(&json!(1)));
             assert_eq!(why, Missed::Panicked);
             maxnines_collectors::entries::failed(&[], &["round.number"], time, "broke")
         };
@@ -867,14 +912,14 @@ mod tests {
         };
 
         gate.add_permits(1);
-        wait_until(|| background.latest()[0] == json!(1));
+        wait_until(|| background.newest()[0] == Some(json!(1)));
         let first = background.read_or(entries, missed);
         assert_eq!(said(&first), [Reading::Value(EntryValue::Number(1.into()))]);
 
         gate.add_permits(1);
         wait_until(|| unpublished(&background));
         // What's known is still what the round before found.
-        assert_eq!(background.latest()[0], json!(1));
+        assert_eq!(background.newest()[0], Some(json!(1)));
         let broke = background.read_or(entries, missed);
         assert_eq!(said(&broke), [Reading::Error("broke".to_string())]);
         assert!(first[0].time <= broke[0].time);
@@ -883,7 +928,7 @@ mod tests {
 
         // The next round is published as usual.
         gate.add_permits(1);
-        wait_until(|| background.latest()[0] == json!(3));
+        wait_until(|| background.newest()[0] == Some(json!(3)));
         let next = background.read_or(entries, missed);
         assert_eq!(said(&next), [Reading::Value(EntryValue::Number(3.into()))]);
     }
@@ -895,7 +940,7 @@ mod tests {
         let mut background = Background::new();
         let gate = breaking_as_published(&mut background, None);
         gate.add_permits(1);
-        wait_until(|| background.latest()[0] == json!(1));
+        wait_until(|| background.newest()[0] == Some(json!(1)));
         let finished = maxnines_protocol::time::now();
         gate.add_permits(1);
         wait_until(|| unpublished(&background));
@@ -909,7 +954,7 @@ mod tests {
         assert!(!unpublished(&background));
 
         gate.add_permits(1);
-        wait_until(|| background.latest()[0] == json!(3));
+        wait_until(|| background.newest()[0] == Some(json!(3)));
         let fresh = background.fresh();
         assert_eq!(fresh.len(), 1);
         assert_eq!(fresh[0].0, json!(3));
@@ -926,8 +971,8 @@ mod tests {
             entries.read("round.number", &[], result);
             entries.done()
         };
-        let missed = |published: &Value, why: Missed, time: DateTime<Utc>| {
-            assert_eq!(published, &json!(1));
+        let missed = |published: Option<&Value>, why: Missed, time: DateTime<Utc>| {
+            assert_eq!(published, Some(&json!(1)));
             assert_eq!(why, Missed::Panicked);
             maxnines_collectors::entries::failed(&[], &["round.number"], time, "broke")
         };
@@ -967,8 +1012,7 @@ mod tests {
         wait_until(|| unpublished(&background));
         // What's known, and so today's message, is still what the round before
         // found.
-        assert_eq!(background.latest(), [json!(1), Value::Null]);
-        assert_eq!(background.rows(), json!([1]));
+        assert_eq!(background.newest(), [Some(json!(1)), None]);
         let read = background.read(entries);
         assert_eq!(
             said(&read),
@@ -979,14 +1023,14 @@ mod tests {
         );
         assert!(read[0].time <= read[1].time);
         assert_eq!(background.read(entries), []);
-        assert_eq!(background.latest()[0], json!(1));
+        assert_eq!(background.newest()[0], Some(json!(1)));
 
         // A round that breaks after its result was handed over is said alone, and
         // the others' rounds are their own.
         let mut background = Background::new();
         let gate = breaking_as_published(&mut background, Some(json!("broke")));
         gate.add_permits(1);
-        wait_until(|| background.latest()[0] == json!(1));
+        wait_until(|| background.newest()[0] == Some(json!(1)));
         assert_eq!(background.read(entries).len(), 1);
         gate.add_permits(1);
         wait_until(|| unpublished(&background));
@@ -998,7 +1042,7 @@ mod tests {
 
         // The next round is published as usual, in place of both.
         gate.add_permits(1);
-        wait_until(|| background.latest()[0] == json!(3));
+        wait_until(|| background.newest()[0] == Some(json!(3)));
         let read = background.read(entries);
         assert_eq!(said(&read), [Reading::Value(EntryValue::Number(3.into()))]);
         drop(other);
@@ -1018,10 +1062,10 @@ mod tests {
                 },
             )
             .unwrap();
-        wait_until(|| !background.latest()[0].is_null());
+        wait_until(|| background.newest()[0].is_some());
         let entries = |_: &Value, _: DateTime<Utc>| panic!("it wasn't a reading");
-        let missed = |published: &Value, why: Missed, time: DateTime<Utc>| {
-            assert_eq!(published, &json!("what was known before"));
+        let missed = |published: Option<&Value>, why: Missed, time: DateTime<Utc>| {
+            assert_eq!(published, Some(&json!("what was known before")));
             assert_eq!(why, Missed::OutOfTime);
             maxnines_collectors::entries::failed(&[], &["round.number"], time, "too slow")
         };
@@ -1044,7 +1088,7 @@ mod tests {
 
         let started = maxnines_protocol::time::now();
         gate.add_permits(1);
-        wait_until(|| background.latest()[0] == json!(1));
+        wait_until(|| background.newest()[0] == Some(json!(1)));
         let finished = maxnines_protocol::time::now();
         let read = background.read(entries);
         assert_eq!(read.len(), 1);
@@ -1069,7 +1113,7 @@ mod tests {
                 |found| json!(found.ok()),
             )
             .unwrap();
-        wait_until(|| !background.latest()[0].is_null());
+        wait_until(|| background.newest()[0].is_some());
 
         drop(background);
         assert_eq!(
@@ -1154,7 +1198,7 @@ mod tests {
                 json!(found == Err(Missed::OutOfTime))
             })
             .unwrap();
-        wait_until(|| background.latest()[0] == true);
+        wait_until(|| background.newest()[0] == Some(json!(true)));
     }
 
     #[test]
@@ -1166,9 +1210,9 @@ mod tests {
         let fast = counting(&mut background, SHORT);
 
         wait_until(|| fast.load(Ordering::Relaxed) >= 3);
-        assert_eq!(background.latest()[0], Value::Null);
-        assert!(background.latest()[1].as_u64().unwrap() >= 1);
-        assert_eq!(background.rows().as_array().unwrap().len(), 1);
+        assert_eq!(background.newest()[0], None);
+        let fast = background.newest()[1].clone();
+        assert!(fast.as_ref().and_then(Value::as_u64).unwrap() >= 1);
     }
 
     #[test]
@@ -1227,7 +1271,7 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
 
         assert_eq!(rounds.load(Ordering::Relaxed), 0);
-        assert_eq!(background.latest()[0], Value::Null);
+        assert_eq!(background.newest()[0], None);
     }
 
     #[test]
