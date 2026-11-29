@@ -271,63 +271,64 @@ async fn get_host_says_which_drives_pass_and_which_services_failed() {
     let host = identity();
     let mut client = server.connect_approved(&host, "nas-1").await;
     let id = host.id();
-    let readings = BTreeMap::from([
-        (
-            "smart".to_string(),
-            json!([
-                { "name": "WDC WD40EFRX WD-1", "device": "/dev/sda", "model": "WDC WD40EFRX",
-                  "healthy": 0, "temperature_celsius": 38.0, "asleep": 0, "note": "" },
-            ]),
-        ),
-        (
-            "raid".to_string(),
-            json!([
-                { "name": "/dev/md0", "kind": "md", "level": "raid1", "state": "degraded",
-                  "not_working": "1 missing", "note": "", "devices": 2, "working_devices": 1,
-                  "degraded": 1, "failed": 0, "rebuilding": 0 },
-            ]),
-        ),
-        (
-            "updates".to_string(),
-            json!({ "manager": "apt", "asked": 1, "pending": 4, "security": 1, "reboot_required": 0,
-                    "lists_age_secs": 600, "problem": "", "note": "" }),
-        ),
-        (
-            "services".to_string(),
-            json!([{ "name": "nginx.service", "running": 0, "state": "failed" }]),
-        ),
-        (
-            "system".to_string(),
-            json!({ "processes": 90, "failed_services": 1,
-                    "failed_service_names": "nginx.service" }),
-        ),
-    ]);
-    let sample = Sample {
-        time: crate::times::now(),
-        metrics: readings,
-    };
-    send(&mut client, &AgentMessage::collected(sample)).await;
+    use super::entries::{flag, number, of_host, of_item, text};
+    let time = super::entries::lately(1);
+    let mut said = of_item(
+        "WDC WD40EFRX WD-1",
+        time,
+        vec![
+            ("smart.device", text("/dev/sda")),
+            ("smart.model", text("WDC WD40EFRX")),
+            ("smart.healthy", flag(false)),
+            ("smart.temperature", number("38.0")),
+            ("smart.asleep", flag(false)),
+        ],
+    );
+    said.extend(of_item(
+        "/dev/md0",
+        time,
+        vec![
+            ("raid.kind", text("md")),
+            ("raid.level", text("raid1")),
+            ("raid.state", text("degraded")),
+            ("raid.not_working", text("1 missing")),
+            ("raid.devices", number("2")),
+            ("raid.working_devices", number("1")),
+            ("raid.degraded", flag(true)),
+            ("raid.failed", flag(false)),
+            ("raid.rebuilding", flag(false)),
+        ],
+    ));
+    said.extend(of_host(
+        time,
+        vec![
+            ("updates.manager", text("apt")),
+            ("updates.pending", number("4")),
+            ("updates.security", number("1")),
+            ("updates.reboot_required", flag(false)),
+            ("updates.lists_age", number("600")),
+            ("system.processes", number("90")),
+            ("system.failed_services", number("1")),
+            ("system.failed_service_names", text("nginx.service")),
+        ],
+    ));
+    said.extend(of_item(
+        "nginx.service",
+        time,
+        vec![
+            ("service.running", flag(false)),
+            ("service.state", text("failed")),
+        ],
+    ));
+    super::entries::say(&mut client, said).await;
     let key = key_with(&server, Role::Viewer).await;
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let host = loop {
-        let result = call_tool(&server, &key, "get_host", json!({ "host_id": id })).await;
-        assert_ne!(result["isError"], true, "{result}");
-        let host = result["structuredContent"].clone();
-        if host["services"]["failed"].is_object()
-            && host["drives"]["total"] == 1
-            && host["raid"]["total"] == 1
-        {
-            break host;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the sample never arrived: {host}"
-        );
-        tokio::time::timeout(Duration::from_millis(10), client.next())
-            .await
-            .ok();
-    };
+    let result = call_tool(&server, &key, "get_host", json!({ "host_id": id })).await;
+    assert_ne!(result["isError"], true, "{result}");
+    let host = result["structuredContent"].clone();
+    assert!(host["services"]["failed"].is_object(), "{host}");
+    assert_eq!(host["drives"]["total"], 1, "{host}");
+    assert_eq!(host["raid"]["total"], 1, "{host}");
     assert_eq!(host["drives"]["drives"][0]["healthy"], false, "{host}");
     assert_eq!(host["drives"]["drives"][0]["device"], "/dev/sda", "{host}");
     assert_eq!(host["drives"]["problem"], Value::Null, "{host}");
