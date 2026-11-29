@@ -5,6 +5,7 @@
 
 mod entries;
 mod entry_reads;
+mod entry_upkeep;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
@@ -210,6 +211,80 @@ const MIGRATIONS: &[(&str, &[&str])] = &[(
          )
          ENGINE = ReplacingMergeTree(time)
          ORDER BY (metric, host_id, series)",
+        // What each series of numbers came to, 5 minutes and an hour at a time, as
+        // the lowest, highest and total value and how many there were. A running
+        // total is rolled up as its rate, a second, which is what a chart of it shows.
+        // A span rolled up again is written again with a higher version, as the
+        // rollups above are.
+        "CREATE TABLE IF NOT EXISTS entry_rollups_five_minute (
+             metric  LowCardinality(String),
+             host_id String,
+             series  Array(String),
+             time    DateTime64(3, 'UTC') CODEC(Delta, ZSTD(1)),
+             low     Float64,
+             high    Float64,
+             summed  Float64,
+             samples UInt64,
+             version UInt64
+         )
+         ENGINE = ReplacingMergeTree(version)
+         PARTITION BY toStartOfMonth(time)
+         ORDER BY (metric, host_id, series, time)",
+        "CREATE TABLE IF NOT EXISTS entry_rollups_hour (
+             metric  LowCardinality(String),
+             host_id String,
+             series  Array(String),
+             time    DateTime64(3, 'UTC') CODEC(Delta, ZSTD(1)),
+             low     Float64,
+             high    Float64,
+             summed  Float64,
+             samples UInt64,
+             version UInt64
+         )
+         ENGINE = ReplacingMergeTree(version)
+         PARTITION BY toStartOfYear(time)
+         ORDER BY (metric, host_id, series, time)",
+        // A yes or no is never averaged: what's kept of each 5 minutes and hour is
+        // whether it was ever yes and whether it was ever no, so a span was always
+        // one, always the other, or both.
+        "CREATE TABLE IF NOT EXISTS entry_flag_rollups_five_minute (
+             metric     LowCardinality(String),
+             host_id    String,
+             series     Array(String),
+             time       DateTime64(3, 'UTC') CODEC(Delta, ZSTD(1)),
+             ever_true  Bool,
+             ever_false Bool,
+             version    UInt64
+         )
+         ENGINE = ReplacingMergeTree(version)
+         PARTITION BY toStartOfMonth(time)
+         ORDER BY (metric, host_id, series, time)",
+        "CREATE TABLE IF NOT EXISTS entry_flag_rollups_hour (
+             metric     LowCardinality(String),
+             host_id    String,
+             series     Array(String),
+             time       DateTime64(3, 'UTC') CODEC(Delta, ZSTD(1)),
+             ever_true  Bool,
+             ever_false Bool,
+             version    UInt64
+         )
+         ENGINE = ReplacingMergeTree(version)
+         PARTITION BY toStartOfYear(time)
+         ORDER BY (metric, host_id, series, time)",
+        // How far entries are rolled up: every hour before this. Every metric is
+        // rolled up, so they all get as far, and the row with the highest version is
+        // the one there is.
+        "CREATE TABLE IF NOT EXISTS entry_rollup_progress (
+             done_until DateTime64(3, 'UTC'),
+             version    UInt64
+         )
+         ENGINE = ReplacingMergeTree(version)
+         ORDER BY tuple()",
+        // Hours that got entries after they were rolled up, to roll up again, by
+        // when each starts.
+        "CREATE TABLE IF NOT EXISTS entry_rollup_redo (hour DateTime64(3, 'UTC'))
+         ENGINE = ReplacingMergeTree
+         ORDER BY hour",
     ],
 )];
 
@@ -671,6 +746,8 @@ pub struct ClickHouseStore {
     version: u64,
     /// The metrics there are, which are what's rolled up.
     catalog: SharedCatalog,
+    /// How far entries are rolled up, which every metric with any is.
+    entry_upkeep: entry_upkeep::Upkeep,
 }
 
 #[derive(Row, Deserialize)]
@@ -751,6 +828,7 @@ impl ClickHouseStore {
                         .query("SELECT hour FROM rollup_redo FINAL")
                         .fetch_all()
                         .await?;
+                    let entry_upkeep = entry_upkeep::Upkeep::load(&client).await?;
                     anyhow::Ok(Self {
                         client,
                         memory,
@@ -763,6 +841,7 @@ impl ClickHouseStore {
                         next_expiry: DateTime::<Utc>::MIN_UTC,
                         version: 0,
                         catalog: SharedCatalog::default(),
+                        entry_upkeep,
                     })
                 })
             });
@@ -1021,6 +1100,7 @@ impl ClickHouseStore {
                 ));
             }
         }
+        statements.extend(self.expired_entries(now));
         wait(async {
             for statement in &statements {
                 self.client
@@ -1061,6 +1141,11 @@ impl Store for ClickHouseStore {
             }
             self.redo.extend(late);
         }
+        let read_at: Vec<Timestamp> = rows.entries.times().collect();
+        if let Err(error) = self.note_late_entries(read_at) {
+            self.memory.take_back(rows);
+            return Err(error);
+        }
         let result = wait(self.write_rows(&rows));
         if result.is_err() {
             // None of it may have reached the database, so it all has to go again.
@@ -1081,9 +1166,14 @@ impl Store for ClickHouseStore {
     }
 
     /// Hours to roll up again come first, as charts are wrong until they are, then new
-    /// hours, then deleting.
+    /// hours, then deleting. Entries are rolled up on their own, beside collectors'
+    /// output.
     fn tidy(&mut self, now: Timestamp) -> Result<bool> {
-        Ok(self.redo_next()? || self.roll_up_next(now)? || self.expire(now)?)
+        Ok(self.redo_next()?
+            || self.redo_next_entries()?
+            || self.roll_up_next(now)?
+            || self.roll_up_next_entries(now)?
+            || self.expire(now)?)
     }
 
     fn delete_host(&mut self, host_id: &str) -> Result<()> {
@@ -1402,12 +1492,12 @@ impl MetricsReader for ClickHouseReader {
         let range = query.range;
         let host = format!("host_id = {}", quoted(query.host_id));
         let span = (range.from, range.to);
+        let tier = tier_for(range.step, range.from, times::now(), &self.retention);
         // From what was said as entries, or else from collectors' output.
         let read = entry_reads::Read::of(&self.client, query.metric, Some(query.host_id))?;
         let (cells, mean, overall) = match &read {
-            Some(read) => (read.cells(&host, span), read.mean(), read.overall()),
+            Some(read) => (read.cells(&host, span, tier), read.mean(), read.overall()),
             None => {
-                let tier = tier_for(range.step, range.from, times::now(), &self.retention);
                 let done = self.rolled_up_until(query.metric)?;
                 (
                     cells(query.metric, &host, span, tier, done),
@@ -1678,12 +1768,12 @@ impl MetricsReader for ClickHouseReader {
         };
         let chosen = "has(chosen, host_id)";
         let span = (range.from, range.to);
+        let tier = tier_for(step, range.from, times::now(), &self.retention);
         // From what was said as entries, or else from collectors' output.
         let read = entry_reads::Read::of(&self.client, &query.metric, None)?;
         let (cells, mean, only_main_line) = match &read {
-            Some(read) => (read.cells(chosen, span), read.mean(), String::new()),
+            Some(read) => (read.cells(chosen, span, tier), read.mean(), String::new()),
             None => {
-                let tier = tier_for(step, range.from, times::now(), &self.retention);
                 let done = self.rolled_up_until(&query.metric)?;
                 (
                     cells(&query.metric, chosen, span, tier, done),
@@ -1907,7 +1997,7 @@ mod tests {
         ClickHouseStore::open(&url(), database, None, None, Retention::KEEP_EVERYTHING).unwrap()
     }
 
-    fn with_retention(retention: Retention) -> TestStore {
+    pub(super) fn with_retention(retention: Retention) -> TestStore {
         ClickHouseStore::open(&url(), &new_database(), None, None, retention).unwrap()
     }
 

@@ -1162,6 +1162,53 @@ erDiagram
         datetime previous_time "when the number before it was read"
         double previous_number
     }
+    entry_rollups_five_minute {
+        string metric
+        string host_id
+        array series
+        datetime time
+        double low
+        double high
+        double summed
+        int samples
+        int version
+    }
+    entry_rollups_hour {
+        string metric
+        string host_id
+        array series
+        datetime time
+        double low
+        double high
+        double summed
+        int samples
+        int version
+    }
+    entry_flag_rollups_five_minute {
+        string metric
+        string host_id
+        array series
+        datetime time
+        bool ever_true
+        bool ever_false
+        int version
+    }
+    entry_flag_rollups_hour {
+        string metric
+        string host_id
+        array series
+        datetime time
+        bool ever_true
+        bool ever_false
+        int version
+    }
+    entry_rollup_progress {
+        datetime done_until "every hour before this is rolled up"
+        int version
+    }
+    entry_rollup_redo {
+        datetime hour "its start"
+    }
 ```
 
 `series` lists what exists, to limit what a host can create without reading the
@@ -1183,3 +1230,10 @@ so a reading that arrives late never replaces a newer one. It's also the list of
 series there are, which is what limits how many a host can make. It's sorted by
 metric and then host, so what's newest of one metric across every host is read
 without the rest of the table. Errors aren't kept in the metrics store.
+
+Entries are rolled up as DuckDB's are, every metric an hour at a time, so
+`entry_rollup_progress` says how far for them all, in its row with the highest
+version. Numbers keep their lowest, highest, total and count, a running total as
+its rate, and a yes or no keeps whether it was ever yes and ever no, in real `Bool`
+columns. A span rolled up again is written with a higher version, which replaces
+the old rows.

@@ -9,7 +9,7 @@ use clickhouse::serde::chrono::datetime64::millis;
 use clickhouse::{Client, Row};
 use serde::Deserialize;
 
-use super::super::rollups::RATE_LEAD;
+use super::super::rollups::{RATE_LEAD, Tier};
 use super::{LARGEST_VALUE, moment, quoted, time_between, wait};
 use crate::metrics::{Metric, NewestReading, StoredKind};
 use crate::times::Timestamp;
@@ -32,6 +32,16 @@ pub(super) struct Read {
     values: Values,
     /// Whether each run covers only the series under one first value.
     per_item: bool,
+    /// Every hour before this is rolled up, once any is.
+    done: Option<Timestamp>,
+}
+
+/// Whether there are entries to read a metric from, and how far they're rolled up.
+#[derive(Row, Deserialize)]
+struct Found {
+    entries: u64,
+    #[serde(with = "millis::option")]
+    done: Option<Timestamp>,
 }
 
 /// The name of a series whose values are the array `parts`, as
@@ -63,12 +73,12 @@ impl Read {
         });
         // The table is sorted by metric and then host, so this reads next to nothing.
         let sql = format!(
-            "SELECT count() FROM (
-                 SELECT 1 FROM entry_latest WHERE metric = {name} {host} LIMIT 1
-             )"
+            "SELECT count() AS entries,
+                    (SELECT maxOrNull(done_until) FROM entry_rollup_progress) AS done
+             FROM (SELECT 1 FROM entry_latest WHERE metric = {name} {host} LIMIT 1)"
         );
-        let found: u64 = wait(client.query_raw(&sql).fetch_one())?;
-        if found == 0 {
+        let found: Found = wait(client.query_raw(&sql).fetch_one())?;
+        if found.entries == 0 {
             return Ok(None);
         }
         let values = match stored.kind {
@@ -80,7 +90,21 @@ impl Read {
             metric: name,
             values,
             per_item: stored.per_item,
+            done: found.done,
         }))
+    }
+
+    /// The table a tier's rollups of the metric are in, and how far they go, if
+    /// the tier is a rolled-up one and anything is rolled up yet.
+    fn rolled(&self, tier: Tier) -> Option<(&'static str, Timestamp)> {
+        let table = match (tier, self.values) {
+            (Tier::Full, _) => return None,
+            (Tier::FiveMinutes, Values::Flags) => "entry_flag_rollups_five_minute",
+            (Tier::Hour, Values::Flags) => "entry_flag_rollups_hour",
+            (Tier::FiveMinutes, Values::Numbers | Values::Rates) => "entry_rollups_five_minute",
+            (Tier::Hour, Values::Numbers | Values::Rates) => "entry_rollups_hour",
+        };
+        Some((table, self.done?))
     }
 
     /// Each reading of the metric as rows of `host_id`, `t`, `series` and `v`, with
@@ -159,16 +183,48 @@ impl Read {
     }
 
     /// Rows of `host_id`, `t`, `series`, `low`, `high`, `summed` and `samples`
-    /// between two times, each reading a row of its own. `hosts` narrows them down,
-    /// and is always worked out here.
-    pub(super) fn cells(&self, hosts: &str, (from, to): (Timestamp, Timestamp)) -> String {
-        let scope = format!("{hosts} AND {}", time_between(from - self.lead(), to, "<"));
-        format!(
+    /// between two times: rolled up for what is, at `tier`, and each reading after
+    /// that, as a row of its own. A yes or no that's rolled up is low if it was ever
+    /// no and high if it was ever yes, and its total and count aren't used. `hosts`
+    /// narrows the rows down, and is always worked out here.
+    pub(super) fn cells(
+        &self,
+        hosts: &str,
+        (from, to): (Timestamp, Timestamp),
+        tier: Tier,
+    ) -> String {
+        let rolled = self.rolled(tier);
+        let readings_from = rolled.map_or(from, |(_, done)| from.max(done));
+        let scope = format!(
+            "{hosts} AND {}",
+            time_between(readings_from - self.lead(), to, "<")
+        );
+        let mut cells = format!(
             "SELECT host_id, t, series, v AS low, v AS high, v AS summed, toUInt64(1) AS samples
-             FROM ({values}) WHERE t >= {from}",
+             FROM ({values}) WHERE t >= {readings_from}",
             values = self.computed(&scope),
-            from = moment(from),
-        )
+            readings_from = moment(readings_from),
+        );
+        if let Some((table, done)) = rolled {
+            let columns = match self.values {
+                Values::Numbers | Values::Rates => "low, high, summed, samples",
+                Values::Flags => {
+                    "if(ever_false, 0., 1.) AS low, if(ever_true, 1., 0.) AS high,
+                     0. AS summed, toUInt64(0) AS samples"
+                }
+            };
+            cells.push_str(&format!(
+                " UNION ALL
+                 SELECT host_id, t, {NAME} AS series, low, high, summed, samples FROM (
+                     SELECT host_id, time AS t, series AS parts, {columns}
+                     FROM {table} FINAL
+                     WHERE metric = {metric} AND {hosts} AND {within}
+                 )",
+                metric = self.metric,
+                within = time_between(from, to.min(done), "<"),
+            ));
+        }
+        cells
     }
 
     /// The newest value of each series, across every host, from the table of latest

@@ -93,6 +93,14 @@ struct CurrentText {
     value: String,
 }
 
+impl Rows {
+    /// When each number and yes or no in a batch was read.
+    pub(super) fn times(&self) -> impl Iterator<Item = Timestamp> + '_ {
+        let numbers = self.numbers.iter().map(|row| row.time);
+        numbers.chain(self.flags.iter().map(|row| row.time))
+    }
+}
+
 /// What a batch's entries add, gathered first so it can be written in one go.
 #[derive(Default)]
 pub(super) struct Rows {
@@ -442,14 +450,16 @@ impl ClickHouseStore {
 
 #[cfg(all(test, feature = "clickhouse-tests"))]
 mod tests {
-    use super::super::tests::{new_database, opened};
+    use super::super::tests::{new_database, opened, with_retention};
     use super::super::wait;
     use super::{ClickHouseStore, Latest, MAX_SERIES_PER_HOST, Row};
+    use crate::store::rollups::Retention;
 
     type TestStore = ClickHouseStore;
 
     include!("../entry_contract_tests.rs");
     include!("../entry_read_contract_tests.rs");
+    include!("../entry_rollup_contract_tests.rs");
 
     fn in_memory() -> TestStore {
         opened(&new_database())
