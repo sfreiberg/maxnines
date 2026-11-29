@@ -505,6 +505,7 @@ fn waiting(templates: &mut HostTemplates) -> &mut CountersAt {
         work: TemplateWork {
             template: "iis".to_string(),
             database: None,
+            awaiting: Vec::new(),
             discover: Vec::new(),
             queries: Vec::new(),
             counters: vec![work.clone()],
@@ -558,6 +559,7 @@ fn elsewhere_nothing_is_read_for_templates_on_the_host() {
     let work = TemplateWork {
         template: "iis".to_string(),
         database: None,
+        awaiting: Vec::new(),
         discover: Vec::new(),
         queries: Vec::new(),
         counters: vec![block(
@@ -583,6 +585,7 @@ fn this_host_reads_counters_counter_sets_and_the_registry() {
     let work = TemplateWork {
         template: "win".to_string(),
         database: None,
+        awaiting: Vec::new(),
         discover: vec![DiscoverWork {
             key: "os".to_string(),
             interval: Duration::from_secs(3600),

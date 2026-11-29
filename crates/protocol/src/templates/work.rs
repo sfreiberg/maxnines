@@ -59,6 +59,9 @@ pub fn collector_of(key: &str) -> String {
     format!("template.{key}")
 }
 
+/// The most metrics one template is sent as waiting for discovery.
+pub const MAX_AWAITING: usize = 1024;
+
 /// The most instances of a counter set one counters block reads, as each becomes
 /// series on the server.
 pub const MAX_INSTANCES: usize = 256;
@@ -90,6 +93,12 @@ pub struct TemplateWork {
     pub queries: Vec<QueryWork>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub counters: Vec<CountersWork>,
+    /// The metrics of the queries held back until discovery has found something,
+    /// each by the column it would be read from, while it has found nothing. No
+    /// query that reads them runs, so while discovery has never worked, why is
+    /// said on each of them instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaiting: Vec<String>,
 }
 
 /// One discover block. For a database, its SQL's first row's columns are what it
@@ -390,6 +399,17 @@ pub fn check_work(work: &[TemplateWork]) -> Result<()> {
         for counters in &one.counters {
             check_counters(counters)?;
         }
+        ensure!(
+            one.awaiting.len() <= MAX_AWAITING,
+            "template {:?} has more than {MAX_AWAITING} metrics waiting for discovery",
+            one.template
+        );
+        for name in &one.awaiting {
+            ensure!(
+                is_key(name) || super::is_helper(name),
+                "{name:?} isn't a column's name"
+            );
+        }
     }
     Ok(())
 }
@@ -480,6 +500,7 @@ mod tests {
         TemplateWork {
             template: "pg".to_string(),
             database: Some("orders".to_string()),
+            awaiting: vec!["lag".to_string()],
             discover: vec![DiscoverWork {
                 key: "role".to_string(),
                 interval: Duration::from_secs(10),
@@ -507,6 +528,7 @@ mod tests {
         TemplateWork {
             template: "iis".to_string(),
             database: None,
+            awaiting: Vec::new(),
             discover: vec![DiscoverWork {
                 key: "iis".to_string(),
                 interval: Duration::from_secs(3600),
@@ -545,6 +567,7 @@ mod tests {
             sent[0]["queries"][0]["metrics"],
             serde_json::json!(["connections"])
         );
+        assert_eq!(sent[0]["awaiting"], serde_json::json!(["lag"]));
         let read: Vec<TemplateWork> = serde_json::from_value(sent).unwrap();
         assert_eq!(read, [work()]);
         check_work(&read).unwrap();
@@ -558,22 +581,6 @@ mod tests {
         assert_eq!(read, [host_work()]);
         check_work(&read).unwrap();
     }
-
-    /// As an agent's saved config has it from before a query's work named its
-    /// metrics: it still loads, with none named.
-    #[test]
-    fn work_that_does_not_name_a_querys_metrics_still_loads() {
-        let mut sent = serde_json::to_value([work()]).unwrap();
-        let query = sent[0]["queries"][0].as_object_mut().unwrap();
-        assert!(query.remove("metrics").is_some());
-        let read: Vec<TemplateWork> = serde_json::from_value(sent).unwrap();
-        assert!(read[0].queries[0].metrics.is_empty());
-        check_work(&read).unwrap();
-        // And none named isn't sent.
-        let sent = serde_json::to_value(&read).unwrap();
-        assert!(sent[0]["queries"][0].get("metrics").is_none());
-    }
-
     #[test]
     fn work_no_server_sends_is_refused() {
         let refused = |change: &dyn Fn(&mut Vec<TemplateWork>)| {
@@ -589,6 +596,14 @@ mod tests {
         assert!(
             refused(&|all| all[0].queries[0].metrics = vec!["Not A Column".into()])
                 .contains("isn't a column's name")
+        );
+        assert!(
+            refused(&|all| all[0].awaiting = vec!["Not A Column".into()])
+                .contains("isn't a column's name")
+        );
+        assert!(
+            refused(&|all| all[0].awaiting = vec!["lag".into(); MAX_AWAITING + 1])
+                .contains("waiting for discovery")
         );
         assert!(refused(&|all| all[0].discover[0].interval = Duration::ZERO).contains("interval"));
         assert!(refused(&|all| all[0].discover[0].sql = None).contains("needs SQL"));

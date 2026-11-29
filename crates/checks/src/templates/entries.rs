@@ -188,6 +188,18 @@ pub fn unreachable(
         .collect()
 }
 
+/// What's held back until discovery finds something, while it has found nothing:
+/// why, on each metric that waits, under the database alone, as no query that
+/// reads them runs to say it.
+pub fn awaiting(
+    work: &TemplateWork,
+    database: &str,
+    error: &str,
+    time: DateTime<Utc>,
+) -> Vec<Entry> {
+    failed(&work.template, database, &work.awaiting, error, time)
+}
+
 fn seen_by<'a>(seen: &'a BTreeMap<String, Vec<String>>, query: &str) -> &'a [String] {
     seen.get(query).map(Vec::as_slice).unwrap_or_default()
 }
@@ -229,7 +241,7 @@ pub fn account(database: &str, read: Result<&Privileges, &str>, time: DateTime<U
 }
 
 /// Every metric reading a template for a database can say something of, as far as
-/// is known: whether it's up, and each query's columns.
+/// is known: whether it's up, each query's columns, and what waits for discovery.
 pub fn metrics(work: &TemplateWork, seen: &BTreeMap<String, Vec<String>>) -> Vec<String> {
     let queries = work
         .queries
@@ -238,6 +250,7 @@ pub fn metrics(work: &TemplateWork, seen: &BTreeMap<String, Vec<String>>) -> Vec
     let mut metrics: Vec<String> = [UP.to_string()]
         .into_iter()
         .chain(queries)
+        .chain(work.awaiting.iter().cloned())
         .filter_map(|column| metric(&work.template, &column))
         .collect();
     metrics.sort_unstable();
@@ -554,6 +567,7 @@ mod tests {
         TemplateWork {
             template: "pg".to_string(),
             database: Some("main".to_string()),
+            awaiting: Vec::new(),
             discover: Vec::new(),
             queries: vec![lag, sessions],
             counters: Vec::new(),
@@ -606,6 +620,23 @@ mod tests {
         .filter(|name| is_metric_name(name))
         .collect();
         assert_eq!(metrics(&work(), &seen), wanted);
+    }
+
+    #[test]
+    fn what_waits_for_discovery_is_why_on_each_for_the_database_and_among_its_metrics() {
+        let mut work = work();
+        work.awaiting = names(&["lag", "_helper"]);
+        let why = json!({ "error": "permission denied" });
+        assert_eq!(
+            said(&awaiting(&work, "main", "permission denied", time())),
+            all(&[("pg.lag[main]", why.clone()), ("pg._helper[main]", why)])
+        );
+        let metrics = metrics(&work, &BTreeMap::new());
+        assert!(metrics.contains(&"pg.lag".to_string()), "{metrics:?}");
+        assert!(metrics.contains(&"pg._helper".to_string()), "{metrics:?}");
+        // Nothing waits, so nothing's said.
+        work.awaiting.clear();
+        assert_eq!(awaiting(&work, "main", "permission denied", time()), []);
     }
 
     /// An entry speaks for every series its own starts, so one with no series

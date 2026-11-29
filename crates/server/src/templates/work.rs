@@ -18,8 +18,8 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
 use maxnines_protocol::templates::work::{
-    CounterWork, CountersWork, DiscoverWork, Discovered, Instances, JoinWork, MAX_COLUMNS,
-    MAX_WORK, QueryWork, RegistryWork, TemplateErrors, TemplateWork,
+    CounterWork, CountersWork, DiscoverWork, Discovered, Instances, JoinWork, MAX_AWAITING,
+    MAX_COLUMNS, MAX_WORK, QueryWork, RegistryWork, TemplateErrors, TemplateWork,
 };
 use maxnines_protocol::templates::{
     Asked, Counters, DEFAULT_DISCOVERY_INTERVAL, Metric, Query, Target, Template, Version, fill,
@@ -257,13 +257,47 @@ pub fn database_work(
     database: &str,
     found: Option<&Map<String, Value>>,
 ) -> TemplateWork {
+    let queries = query_work(template, found);
     TemplateWork {
         template: template.key.clone(),
         database: Some(database.to_string()),
         discover: discover_work(template),
-        queries: query_work(template, found),
+        awaiting: awaiting(template, found, &queries),
+        queries,
         counters: Vec::new(),
     }
+}
+
+/// The metrics of a template's queries that are held back until discovery has
+/// found something, where it has found nothing yet: what each would read, whatever
+/// the version, but for what a query that's `sent` reads already, as that says
+/// something of it. Once anything is found there are none, as a query that isn't
+/// sent then isn't for that database.
+fn awaiting(
+    template: &Template,
+    found: Option<&Map<String, Value>>,
+    sent: &[QueryWork],
+) -> Vec<String> {
+    if found.is_some() {
+        return Vec::new();
+    }
+    let mut waiting: Vec<String> = Vec::new();
+    let held = template
+        .queries
+        .iter()
+        .filter(|query| query.enabled && !sent.iter().any(|sent| sent.key == query.key));
+    for query in held {
+        // Every version's columns, as which it'll be isn't known yet.
+        let columns = super::query_columns_of(template, query);
+        for name in metrics_read(query, columns, &[]) {
+            let read = sent.iter().any(|sent| sent.metrics.contains(&name));
+            if !read && !waiting.contains(&name) {
+                waiting.push(name);
+            }
+        }
+    }
+    waiting.truncate(MAX_AWAITING);
+    waiting
 }
 
 /// What's read on a Windows host for a template that runs once there, where
@@ -296,6 +330,9 @@ pub fn host_work(template: &Template, found: Option<&Map<String, Value>>) -> Tem
         discover,
         queries: Vec::new(),
         counters: counters_work(template, found),
+        // Looking at the host always finds something, if only that nothing it
+        // looks for is there, so nothing waits on a discovery that never worked.
+        awaiting: Vec::new(),
     }
 }
 
@@ -601,6 +638,13 @@ mod tests {
         assert_eq!(work[0].discover[0].interval, DEFAULT_DISCOVERY_INTERVAL);
         assert_eq!(work[0].discover[1].interval, Duration::from_secs(10));
         assert!(keys(&work[0]).is_empty(), "the template has a min_version");
+        // What every query held back would read waits for discovery, whatever
+        // version it turns out to be: each column any version's statement gives.
+        assert_eq!(
+            work[0].awaiting,
+            ["one", "two", "lag", "wal_written", "wal_bytes"]
+        );
+        maxnines_protocol::templates::work::check_work(&work).unwrap();
 
         let found = |version: &str, role: &str| {
             let values = json!({ "version": version, "role": role });
@@ -614,6 +658,9 @@ mod tests {
         assert_eq!(work[0].queries[0].interval, Some(Duration::from_secs(60)));
         assert_eq!(work[0].queries[0].totals, ["one"]);
         assert!(work[0].queries[0].omit.is_empty());
+        // Nothing waits once anything is found, as what isn't sent then isn't
+        // for this database.
+        assert!(work[0].awaiting.is_empty());
         // What each reads as metrics is named, so its first run can say something
         // of each: its statement's columns but its labels, and what it says more of.
         assert_eq!(work[0].queries[0].metrics, ["one", "two"]);
@@ -671,6 +718,47 @@ mod tests {
         maxnines_protocol::templates::work::check_work(&[work]).unwrap();
     }
 
+    /// A query that needs nothing found runs from the start, so only what the
+    /// others would read waits, and not what it reads too.
+    #[test]
+    fn only_what_no_query_sent_reads_waits_for_discovery() {
+        let template = maxnines_protocol::templates::parse(
+            r#"template "pg" {
+                 name     = "PG"
+                 database = "postgres"
+                 discover "server" {
+                   sql = "SELECT 'primary' AS role"
+                 }
+                 query "sessions" {
+                   sql = "SELECT 1 AS connections, 2 AS waiting"
+                 }
+                 query "standbys" {
+                   when    = "role == 'primary'"
+                   labels  = ["application"]
+                   sql     = "SELECT 'a' AS application, 1 AS lag, 2 AS waiting"
+                   metrics = { behind = { value = "lag * 2" } }
+                 }
+                 query "off" {
+                   when    = "role == 'primary'"
+                   enabled = false
+                   sql     = "SELECT 1 AS unread"
+                 }
+               }"#,
+        )
+        .unwrap();
+        let work = database_work(&template, "main", None);
+        assert_eq!(keys(&work), ["sessions"]);
+        assert_eq!(work.queries[0].metrics, ["connections", "waiting"]);
+        // Nor what's worked out from what's read, which nothing reads.
+        assert_eq!(work.awaiting, ["lag"]);
+        maxnines_protocol::templates::work::check_work(std::slice::from_ref(&work)).unwrap();
+
+        let found = json!({ "role": "replica" });
+        let work = database_work(&template, "main", found.as_object());
+        assert_eq!(keys(&work), ["sessions"]);
+        assert!(work.awaiting.is_empty());
+    }
+
     #[test]
     fn a_template_not_for_a_database_is_sent_once_to_a_windows_host_if_it_reads_anything() {
         let os = |reads: &str| {
@@ -701,6 +789,7 @@ mod tests {
         assert_eq!(work.len(), 1);
         assert_eq!(work[0].database, None);
         assert!(work[0].queries.is_empty() && work[0].discover.is_empty());
+        assert!(work[0].awaiting.is_empty());
         let cpu = &work[0].counters[0];
         assert_eq!(cpu.object, "Processor");
         assert_eq!(cpu.instances, Instances::One("_Total".to_string()));

@@ -170,6 +170,7 @@ mod tests {
         let work = TemplateWork {
             template: "pg".to_string(),
             database: Some("nowhere".to_string()),
+            awaiting: Vec::new(),
             discover: vec![DiscoverWork {
                 key: "server".to_string(),
                 interval: Duration::from_secs(3600),
@@ -219,6 +220,7 @@ mod tests {
         let work = |database: &str| TemplateWork {
             template: "pg".to_string(),
             database: Some(database.to_string()),
+            awaiting: Vec::new(),
             discover: Vec::new(),
             queries: vec![QueryWork {
                 key: "replication".to_string(),

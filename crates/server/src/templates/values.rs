@@ -333,6 +333,7 @@ mod tests {
         vec![TemplateWork {
             template: "pg".to_string(),
             database: Some("main".to_string()),
+            awaiting: Vec::new(),
             discover: Vec::new(),
             queries: vec![
                 query("throughput", omit),

@@ -20,7 +20,9 @@
 //! query, whether the database answered, and its account, each with the time it
 //! was read, and each handed over once. Every run says its errors, not only the
 //! first to have them, and a database that can't be reached is that error on
-//! everything every query there reads.
+//! everything every query there reads. While discovery has found nothing, the
+//! queries that wait for it don't run, so why it failed, or why the database
+//! couldn't be reached, is the error of what they'd read, each time it's tried.
 //!
 //! New work changes each task only as much as its work changed: one whose work is
 //! the same carries on, and one whose work changed keeps its connection, what it
@@ -85,6 +87,8 @@ enum Part {
     Up,
     /// One query, by its key.
     Query(String),
+    /// What waits for discovery, while it has found nothing.
+    Awaiting,
 }
 
 impl Read {
@@ -392,6 +396,8 @@ impl Reader {
             let error = error_text(error);
             let queries = entries::unreachable(work, database, &none, &error, time);
             all.extend(queries.into_iter().flat_map(|(_, entries)| entries));
+            // Its discovery can't run either, so what waits for it can't be read.
+            all.extend(entries::awaiting(work, database, &error, time));
         }
         all
     }
@@ -422,6 +428,7 @@ impl Part {
         match self {
             Self::Up => true,
             Self::Query(key) => work.queries.iter().any(|query| query.key == *key),
+            Self::Awaiting => !work.awaiting.is_empty(),
         }
     }
 }
@@ -607,6 +614,8 @@ async fn run(
         let mut runs: Vec<(Part, Vec<Entry>)> = Vec::new();
         let mut account_run = None;
         let mut unreached: Option<(String, DateTime<Utc>)> = None;
+        // Why the first discover block to fail this round did, and when.
+        let mut undiscovered: Option<(String, DateTime<Utc>)> = None;
         // Whether anything was asked of the database, so whether it answers was
         // found out rather than remembered.
         let mut asked = false;
@@ -681,6 +690,7 @@ async fn run(
                         block.retry = FIRST_RETRY;
                     }
                     Err(error) => {
+                        undiscovered.get_or_insert_with(|| (said_of(&error), read_now()));
                         let part = part_name("discover", &discover.key);
                         note(work, &database, &part, &error, &mut errors);
                         // Sooner than its interval, as what it finds is waited on.
@@ -757,13 +767,27 @@ async fn run(
                     .map(|(query, entries)| (Part::Query(query), entries)),
             );
         }
+        let found = found_by(discover_at);
+        // Discovery has found nothing yet, so no query that waits for it runs to
+        // say why it isn't read: why the database couldn't be reached, or why
+        // discovery failed, is said of what they'd read, each time it's tried.
+        let why = match &unreached {
+            Some(unreached) if !session.is_up() => Some(unreached),
+            _ => undiscovered.as_ref(),
+        };
+        if found.is_none()
+            && !work.awaiting.is_empty()
+            && let Some((why, time)) = why
+        {
+            let waiting = entries::awaiting(work, &database, why, *time);
+            runs.push((Part::Awaiting, waiting));
+        }
         if asked {
             let up = entries::up(&work.template, &database, session.is_up(), read_now());
             runs.push((Part::Up, up));
         }
         // Said again whenever discovery ran, and when what was found changes as
         // what it's told to discover does.
-        let found = found_by(discover_at);
         let say = found.is_some() && (discovered_now || found != said);
         {
             let mut read = results.lock();
@@ -780,6 +804,11 @@ async fn run(
             read.up.insert(key.clone(), session.is_up());
             if let Some(account) = account {
                 read.accounts.insert(database.clone(), account);
+            }
+            // Discovery found something, so why it hadn't is no longer so.
+            if discovered_now {
+                read.runs
+                    .remove(&(key.0.clone(), key.1.clone(), Part::Awaiting));
             }
             // The newest run of each in place of one not handed over yet, so what's
             // kept is no more than what's read.
@@ -905,6 +934,7 @@ mod tests {
         TemplateWork {
             template: "pg".to_string(),
             database: Some(database.to_string()),
+            awaiting: Vec::new(),
             discover: vec![DiscoverWork {
                 key: "server".to_string(),
                 interval: Duration::from_secs(3600),
@@ -1125,18 +1155,21 @@ mod tests {
         // Its work names what it reads, so it's every one of them, though no run
         // has ever given a row.
         pg.queries[0].metrics = vec!["commits".to_string(), "backends".to_string()];
+        // And what waits for its discovery, which can't run either.
+        pg.awaiting = vec!["lag".to_string()];
         reader.update(&[pg], Duration::from_secs(1), &Handle::current(), |_| {
             Err(anyhow!("no database by that name"))
         });
         let mut metrics: Vec<&str> = entries::ACCOUNT_METRICS.to_vec();
-        metrics.extend(["pg.backends", "pg.commits", "pg.up"]);
+        metrics.extend(["pg.backends", "pg.commits", "pg.lag", "pg.up"]);
         metrics.sort_unstable();
         assert_eq!(reader.metrics(), metrics);
         let why = json!({ "error": "no database by that name" });
         let wanted = [
             ("pg.up[nowhere]".to_string(), json!(false)),
             ("pg.commits[nowhere]".to_string(), why.clone()),
-            ("pg.backends[nowhere]".to_string(), why),
+            ("pg.backends[nowhere]".to_string(), why.clone()),
+            ("pg.lag[nowhere]".to_string(), why),
         ];
         assert_eq!(said(&reader.read(time())), wanted);
         assert!(reader.results().take().contains_key(ERRORS));
@@ -1219,6 +1252,108 @@ mod tests {
         for entry in &all {
             assert!(reader.metrics().contains(&entry.metric), "{entry:?}");
         }
+    }
+
+    /// Nothing can listen on port 0, so discovery never runs here, and the queries
+    /// that wait for it are never sent to say why they aren't read.
+    #[tokio::test]
+    async fn what_waits_for_a_discovery_that_never_worked_says_why_every_try() {
+        let database = Database {
+            check: Check::new("main", CheckKind::Postgres, "127.0.0.1:0"),
+            credentials: Credentials::default(),
+        };
+        let mut waiting = work("main");
+        waiting.queries.clear();
+        waiting.awaiting = vec!["lag".to_string(), "sent".to_string()];
+        let mut reader = reading(
+            std::slice::from_ref(&waiting),
+            Duration::from_secs(3600),
+            &database,
+        );
+        assert!(reader.metrics().contains(&"pg.lag".to_string()));
+
+        // Two tries, each saying it of everything that waits.
+        let tried = |entries: &[Entry]| {
+            ["pg.lag", "pg.sent"]
+                .iter()
+                .all(|metric| readings(entries, metric).len() >= 2)
+        };
+        let all = read_until(&reader, tried).await;
+        let Reading::Error(why) = readings(&all, "pg.lag")[0] else {
+            panic!("{all:?}");
+        };
+        assert!(!why.trim().is_empty());
+        for metric in ["pg.lag", "pg.sent"] {
+            for reading in readings(&all, metric) {
+                assert_eq!(*reading, Reading::Error(why.clone()), "{metric}");
+            }
+        }
+        // Each try's entries have the time it was tried.
+        let times = |metric: &str| -> Vec<DateTime<Utc>> {
+            let of = all.iter().filter(|entry| entry.metric == metric);
+            of.map(|entry| entry.time).collect()
+        };
+        assert_eq!(times("pg.lag"), times("pg.sent"));
+        assert_ne!(times("pg.lag")[0], times("pg.lag")[1]);
+        assert!(all.iter().all(|entry| entry.series == ["main"]), "{all:?}");
+
+        // Told that nothing waits any more, as when discovery worked and its
+        // queries were sent, it stops saying so, even of a try not handed over.
+        waiting.awaiting.clear();
+        reader.update(
+            &[waiting],
+            Duration::from_secs(3600),
+            &Handle::current(),
+            |_| Ok(database.clone()),
+        );
+        let later = read_until(&reader, |entries| !readings(entries, "pg.up").is_empty()).await;
+        assert!(readings(&later, "pg.lag").is_empty(), "{later:?}");
+        assert!(!reader.metrics().contains(&"pg.lag".to_string()));
+    }
+
+    /// A database that answers, where discovery's own statement fails: what waits
+    /// for it says why, each time it's tried, until something is found.
+    #[tokio::test]
+    async fn a_real_database_whose_discovery_fails_says_why_on_what_waits_for_it() {
+        let Some(database) = real(None) else {
+            return;
+        };
+        let mut waiting = work("main");
+        waiting.queries.clear();
+        waiting.discover[0].sql = Some("SELECT nothing FROM nowhere".to_string());
+        waiting.awaiting = vec!["lag".to_string()];
+        let mut reader = reading(
+            std::slice::from_ref(&waiting),
+            Duration::from_millis(200),
+            &database,
+        );
+        let all = read_until(&reader, |entries| readings(entries, "pg.lag").len() >= 2).await;
+        for reading in readings(&all, "pg.lag") {
+            let Reading::Error(why) = reading else {
+                panic!("{all:?}");
+            };
+            assert!(why.contains("nowhere"), "{why}");
+        }
+        // It answers, so it's up, and only its discovery is wrong.
+        assert!(
+            readings(&all, "pg.up")
+                .iter()
+                .all(|up| **up == Reading::Value(EntryValue::Bool(true))),
+            "{all:?}"
+        );
+
+        // Once discovery works, nothing more is said of what waited.
+        waiting.discover = work("main").discover;
+        reader.update(
+            &[waiting],
+            Duration::from_millis(200),
+            &Handle::current(),
+            |_| Ok(database.clone()),
+        );
+        take_until(&reader.results(), |output| output.get(DISCOVERED).is_some()).await;
+        reader.read(time());
+        let later = read_until(&reader, |entries| !readings(entries, "pg.up").is_empty()).await;
+        assert!(readings(&later, "pg.lag").is_empty(), "{later:?}");
     }
 
     #[tokio::test]
