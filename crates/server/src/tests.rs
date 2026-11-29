@@ -4503,8 +4503,11 @@ async fn containers_become_charts_of_each_one() {
         .map(|line| line["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["web", "worker"]);
-    let memory = read("container.memory_limit").await;
+    let memory = read("container.memory_usage").await;
     assert_eq!(memory["series"][0]["points"][0]["avg"], 20.0);
+    let limit = read("container.memory_limit").await;
+    assert_eq!(limit["unit"], "bytes");
+    assert_eq!(limit["series"][0]["points"][0]["avg"], 1000.0);
     let received = read("container.received").await;
     assert_eq!(received["series"][0]["name"], "web");
 
@@ -5156,7 +5159,7 @@ async fn openmetrics_pages_become_values_and_rates() {
     let series = |metric: &str| format!("/api/v1/hosts/{id}/metrics/{metric}?range=1h");
     let deadline = Instant::now() + Duration::from_secs(5);
     let rates = loop {
-        let path = series("openmetrics.rate");
+        let path = series("openmetrics.total");
         let body = json_body(&server.http("GET", &path, Some(&server.api_key)).await);
         if body["series"]
             .as_array()

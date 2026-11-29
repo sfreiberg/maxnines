@@ -31,7 +31,8 @@ Compose recreates keeps its history. An agent reports at most 64 containers.
 | `container.up` | 1 or 0 | Each container | Whether it's up |
 | `container.cpu` | % | Each container | Its CPU use |
 | `container.memory` | Bytes | Each container | Its memory use |
-| `container.memory_limit` | % | Each container | Its memory use against its limit, when it has one |
+| `container.memory_usage` | % | Each container | Its memory use against its limit, when it has one |
+| `container.memory_limit` | Bytes | Each container | The most memory it may use, when it has a limit |
 | `container.received` | Bytes a second | Each container | Received over the network |
 | `container.sent` | Bytes a second | Each container | Sent over the network |
 | `container.read` | Bytes a second | Each container | Read from disk |

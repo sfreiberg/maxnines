@@ -1390,7 +1390,7 @@ pub const METRICS: &[StaticMetric] = &[
         chart: ShowChart::WithData,
     },
     StaticMetric {
-        name: "container.memory_limit",
+        name: "container.memory_usage",
         title: "Container memory of its limit",
         unit: Unit::Percent,
         collector: "containers",
@@ -1400,6 +1400,17 @@ pub const METRICS: &[StaticMetric] = &[
                 part: "$.memory_bytes",
                 whole: "$.memory_limit_bytes",
             },
+        },
+        chart: ShowChart::WithData,
+    },
+    StaticMetric {
+        name: "container.memory_limit",
+        title: "Container memory limit",
+        unit: Unit::Bytes,
+        collector: "containers",
+        source: Source::Items {
+            name: "$.name",
+            reading: Reading::Field("$.memory_limit_bytes"),
         },
         chart: ShowChart::WithData,
     },
@@ -2015,7 +2026,7 @@ pub const METRICS: &[StaticMetric] = &[
         chart: ShowChart::WithData,
     },
     StaticMetric {
-        name: "openmetrics.rate",
+        name: "openmetrics.total",
         title: "OpenMetrics rates",
         unit: Unit::PerSecond,
         collector: "openmetrics",
@@ -2810,21 +2821,6 @@ mod tests {
     /// describes their metrics.
     const SERVER_ONLY: [&str; 3] = ["server", "unifi", crate::clock::COLLECTOR];
 
-    /// The metrics named here that the collectors describe otherwise, and how.
-    const DESCRIBED_OTHERWISE: [&str; 1] = [
-        // Here it's how much of its limit a container's memory is, as a
-        // percentage. Collectors send that as `container.memory_usage`, and under
-        // this name the limit itself, in bytes.
-        "container.memory_limit",
-    ];
-
-    /// The metrics named here that collectors send under another name, and it.
-    const RENAMED: [(&str, &str); 1] = [
-        // Here it's the rate each of a page's running totals changes at.
-        // Collectors send the totals themselves, so it's named for those.
-        ("openmetrics.rate", "openmetrics.total"),
-    ];
-
     /// Whether a metric is shown as how fast a count changes.
     fn is_rate(source: &Source) -> bool {
         let rate = |reading: &Reading| matches!(reading, Reading::Rate(_));
@@ -2880,16 +2876,9 @@ mod tests {
                 continue;
             }
             let name = metric.name;
-            let sent_as = RENAMED
-                .iter()
-                .find(|(here, _)| *here == name)
-                .map_or(name, |(_, sent_as)| sent_as);
             let description = described
-                .get(sent_as)
+                .get(name)
                 .unwrap_or_else(|| panic!("no collector describes {name}"));
-            if DESCRIBED_OTHERWISE.contains(&name) {
-                continue;
-            }
             compared += 1;
             assert_eq!(description.title, metric.title, "{name}");
             let rate = is_rate(&metric.source);
@@ -2906,30 +2895,13 @@ mod tests {
             };
             assert_eq!(!description.labels.is_empty(), several, "{name}");
         }
-        // Each difference is still one: a name that's gone, or that agrees by now,
-        // has no business being listed.
-        for name in DESCRIBED_OTHERWISE {
-            let metric = find(name).unwrap_or_else(|| panic!("{name} isn't named here"));
-            let description = described[name];
-            assert!(
-                description.title != metric.title
-                    || description.unit != sent(metric.unit, is_rate(&metric.source)),
-                "{name}"
-            );
-        }
-        // A name that's sent as it is here by now isn't renamed.
-        for (here, sent_as) in RENAMED {
-            assert!(find(here).is_some(), "{here} isn't named here");
-            assert!(!described.contains_key(here), "{here}");
-            assert!(described.contains_key(sent_as), "{sent_as}");
-        }
         // So a slip in what's left out can't leave nothing compared: it's every
-        // metric an agent sends but the ones listed as described otherwise.
+        // metric an agent sends.
         let sent = METRICS
             .iter()
             .filter(|metric| !SERVER_ONLY.contains(&metric.collector))
             .count();
-        assert_eq!(compared, sent - DESCRIBED_OTHERWISE.len());
+        assert_eq!(compared, sent);
         assert!(compared > 0);
     }
 
