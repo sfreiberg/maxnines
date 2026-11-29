@@ -95,13 +95,18 @@ impl Read {
 
     /// The metric's series as `id`, `host_number`, `series` and `item`: each one's
     /// name, which is its values as [`crate::metrics::series_name`] writes them,
-    /// and the first of its values, if it has any. `only` is SQL that narrows them
-    /// down, and is always worked out here.
-    fn chosen(&self, only: &str) -> String {
+    /// and the first of its values, if it has any. `hosts` is SQL that narrows them
+    /// down by `host_number`, so that only those hosts' series are named, and `only`
+    /// narrows them down by name. Both are always worked out here.
+    fn chosen(&self, hosts: &str, only: &str) -> String {
+        let of_hosts = format!(
+            "SELECT id, host_number FROM entry_series WHERE metric_id = {id} {hosts}",
+            id = self.id,
+        );
         format!(
             r"SELECT se.id, se.host_number, coalesce(named.series, '') AS series,
                      named.item
-              FROM entry_series se
+              FROM ({of_hosts}) se
               LEFT JOIN (
                   SELECT v.series_id,
                          string_agg(
@@ -110,12 +115,10 @@ impl Read {
                          ) AS series,
                          min(v.value) FILTER (WHERE v.position = 0) AS item
                   FROM entry_series_values v
-                  JOIN entry_series of_metric ON of_metric.id = v.series_id
-                  WHERE of_metric.metric_id = {id}
+                  WHERE v.series_id IN (SELECT id FROM ({of_hosts}))
                   GROUP BY v.series_id
               ) named ON named.series_id = se.id
-              WHERE se.metric_id = {id} {only}",
-            id = self.id,
+              WHERE true {only}"
         )
     }
 
@@ -169,7 +172,7 @@ impl Read {
     /// [`TO`]: rolled up for what is, at `tier`, and each reading after that, as a
     /// row of its own. A yes or no that's rolled up is low if it was ever no and
     /// high if it was ever yes, and its total and count aren't used.
-    fn cells(&self, only: &str, tier: Tier) -> String {
+    fn cells(&self, hosts: &str, only: &str, tier: Tier) -> String {
         let rolled = self.rolled(tier);
         let readings_from = match rolled {
             Some((_, done)) => format!("greatest({FROM}, {})", timestamp_literal(done)),
@@ -207,7 +210,7 @@ impl Read {
         format!(
             "chosen AS ({chosen}),
              cells AS ({cells})",
-            chosen = self.chosen(only),
+            chosen = self.chosen(hosts, only),
         )
     }
 
@@ -216,10 +219,8 @@ impl Read {
     /// bucket, what it comes to, its lowest and highest, and how many series there
     /// were to choose from.
     pub(super) fn series_sql(&self, host: i32, step: TimeDelta, tier: Tier) -> String {
-        let only = format!(
-            "AND se.host_number = {host}
-             AND ($4::VARCHAR IS NULL OR coalesce(named.series, '') = $4::VARCHAR)"
-        );
+        let host = format!("AND host_number = {host}");
+        let only = "AND ($4::VARCHAR IS NULL OR coalesce(named.series, '') = $4::VARCHAR)";
         // One that stayed at zero is still shown, after the busier ones, as a chart
         // without it looks like it isn't being read.
         format!(
@@ -235,7 +236,7 @@ impl Read {
              WHERE position <= $3::BIGINT
              GROUP BY series, bucket, total
              ORDER BY series, bucket",
-            cells = self.cells(&only, tier),
+            cells = self.cells(&host, only, tier),
             mean = self.mean(),
             bucket = bucket_of("time", step),
         )
@@ -296,7 +297,8 @@ impl Read {
              ORDER BY line, bucket",
             members = members.join(", "),
             cells = self.cells(
-                "AND se.host_number IN (SELECT host_number FROM members)",
+                "AND host_number IN (SELECT host_number FROM members)",
+                "",
                 tier,
             ),
             mean = self.mean(),
@@ -319,7 +321,7 @@ impl Read {
              GROUP BY h.host_id, c.series
              HAVING max(r.time) > min(r.time)
              ORDER BY h.host_id, c.series",
-            chosen = self.chosen(""),
+            chosen = self.chosen("", ""),
             computed = self.computed(&format!("s.time >= {FROM} AND s.time <= {TO}")),
         )
     }
@@ -358,7 +360,7 @@ impl Read {
              FROM current n JOIN hosts h ON h.number = n.host_number
              WHERE abs(n.v) <= {LARGEST_VALUE}
              ORDER BY h.host_id, n.series",
-            chosen = self.chosen(""),
+            chosen = self.chosen("", ""),
             run = self.run("c"),
         );
         let mut statement = connection.prepare(&sql)?;
