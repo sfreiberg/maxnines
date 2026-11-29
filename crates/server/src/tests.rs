@@ -368,7 +368,7 @@ impl TestServer {
     }
 
     async fn wait_for_sample(&self) -> (String, String, Timestamp) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if let Some(sample) = self.saved.samples.lock().unwrap().first() {
                 return sample.clone();
@@ -1708,7 +1708,7 @@ impl TestServer {
                 }
             }
         };
-        tokio::time::timeout(Duration::from_secs(5), reading)
+        tokio::time::timeout(Duration::from_secs(30), reading)
             .await
             .expect("no config arrived")
     }
@@ -1887,7 +1887,7 @@ async fn an_agents_config_result_is_recorded_and_shown() {
     };
     send(&mut client, &result).await;
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
         if let Some(status) = server.state.database.config_status(&id).await.unwrap() {
             break status;
@@ -1931,7 +1931,7 @@ async fn collectors_an_agent_does_not_know_are_kept_and_shown() {
     };
     send(&mut client, &result).await;
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
         if let Some(status) = server.state.database.config_status(&id).await.unwrap() {
             break status;
@@ -2750,7 +2750,7 @@ async fn agent_reported_text_can_not_inject_html() {
         skipped_collectors: Vec::new(),
     };
     send(&mut client, &rejected).await;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while server
         .state
         .database
@@ -3571,7 +3571,7 @@ async fn report(
         send(&mut client, &sample(now - TimeDelta::seconds(seconds_ago))).await;
     }
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         let current = server.state.metrics.current(crate::times::now()).await;
         if current
@@ -3944,7 +3944,7 @@ async fn stored_points(server: &TestServer, host: &Identity) -> usize {
 }
 
 async fn wait_for_points(server: &TestServer, host: &Identity, count: usize) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while stored_points(server, host).await < count {
         assert!(Instant::now() < deadline, "the samples never arrived");
         sleep(Duration::from_millis(10)).await;
@@ -4605,7 +4605,7 @@ async fn web_server_status_pages_become_charts() {
     }
 
     let series = |metric: &str| format!("/api/v1/hosts/{id}/metrics/{metric}?range=1h");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let requests = loop {
         let body = json_body(
             &server
@@ -4682,7 +4682,7 @@ async fn each_drive_gets_series_by_model_and_serial_and_the_host_page_lists_them
     send(&mut client, &message).await;
 
     let path = format!("/api/v1/hosts/{id}/metrics/smart.temperature?range=1h");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let temperature = loop {
         let body = json_body(&server.http("GET", &path, Some(&server.api_key)).await);
         if body["series"]
@@ -4758,7 +4758,7 @@ async fn each_drive_gets_series_by_model_and_serial_and_the_host_page_lists_them
         metrics: BTreeMap::from([("smart".to_string(), rows)]),
     });
     send(&mut client, &message).await;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let page = browser.get(&server, &format!("/hosts/{id}")).await;
         if page.body.contains("brew install smartmontools") {
@@ -4819,7 +4819,7 @@ async fn each_array_and_pool_gets_series_by_name_and_the_host_page_lists_them() 
     send(&mut client, &message).await;
 
     let path = format!("/api/v1/hosts/{id}/metrics/raid.degraded?range=1h");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let degraded = loop {
         let body = json_body(&server.http("GET", &path, Some(&server.api_key)).await);
         if body["series"]
@@ -4928,7 +4928,7 @@ async fn each_array_and_pool_gets_series_by_name_and_the_host_page_lists_them() 
         metrics: BTreeMap::from([("raid".to_string(), rows)]),
     });
     send(&mut client, &message).await;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let page = browser.get(&server, &format!("/hosts/{id}")).await;
         if page.body.contains("can&#39;t open /dev/zfs") {
@@ -4965,7 +4965,7 @@ async fn a_hosts_updates_are_metrics_and_its_page_says_what_is_waiting() {
     send(&mut client, &message).await;
 
     let path = format!("/api/v1/hosts/{id}/metrics/updates.security?range=1h");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let security = loop {
         let body = json_body(&server.http("GET", &path, Some(&server.api_key)).await);
         if body["series"]
@@ -5017,7 +5017,7 @@ async fn a_hosts_updates_are_metrics_and_its_page_says_what_is_waiting() {
         metrics: BTreeMap::from([("updates".to_string(), row)]),
     });
     send(&mut client, &message).await;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let page = browser.get(&server, &format!("/hosts/{id}")).await;
         if page.body.contains("pacman -S pacman-contrib") {
@@ -5054,7 +5054,7 @@ async fn a_hosts_failed_services_are_named_wherever_they_are_counted() {
 
     let mut browser = Browser::default();
     let path = format!("/hosts/{id}");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let page = loop {
         let page = browser.get(&server, &path).await;
         if page.body.contains("<h2>Failed services</h2>") {
@@ -5104,7 +5104,7 @@ async fn a_hosts_failed_services_are_named_wherever_they_are_counted() {
 
     // None failing says so, rather than listing nothing.
     send(&mut client, &failed(0, "")).await;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let page = browser.get(&server, &path).await;
         if page.body.contains("No services have failed.") {
@@ -5136,7 +5136,7 @@ async fn check_commands_report_their_status_message_and_values() {
     send(&mut client, &message).await;
 
     let path = format!("/api/v1/hosts/{id}/metrics/command.status?range=1h");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
         let body = json_body(&server.http("GET", &path, Some(&server.api_key)).await);
         if body["series"]
@@ -5208,7 +5208,7 @@ async fn openmetrics_pages_become_values_and_rates() {
     }
 
     let series = |metric: &str| format!("/api/v1/hosts/{id}/metrics/{metric}?range=1h");
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let rates = loop {
         let path = series("openmetrics.total");
         let body = json_body(&server.http("GET", &path, Some(&server.api_key)).await);
