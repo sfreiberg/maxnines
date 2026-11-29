@@ -20,11 +20,11 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use maxnines_collectors::descriptions::SMART;
-use maxnines_collectors::entries::{Entries, at, failed, filled, named};
+use maxnines_collectors::entries::{Entries, failed, values};
 use maxnines_protocol::descriptions::{Description, names_of};
-use maxnines_protocol::entries::Entry;
+use maxnines_protocol::entries::{Entry, EntryValue};
 use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 
 use crate::background::{Background, Missed};
 use crate::collector::Collector;
@@ -54,15 +54,15 @@ const UNCORRECTABLE: u64 = 198;
 const CRC_ERRORS: u64 = 199;
 
 pub struct SmartCollector {
-    background: Background,
+    background: Background<Look>,
 }
 
 impl SmartCollector {
     pub fn new() -> Result<Self> {
         let mut background = Background::new();
-        let mut known = Known::default();
+        let mut drives = Drives::default();
         background.repeat_from(FIRST_WITHIN, EVERY, Some(ROUND_LIMIT), read, move |found| {
-            known.publish(found)
+            drives.publish(found)
         })?;
         Ok(Self { background })
     }
@@ -71,10 +71,6 @@ impl SmartCollector {
 impl Collector for SmartCollector {
     fn name(&self) -> &'static str {
         "smart"
-    }
-
-    fn collect(&mut self) -> Result<Value> {
-        Ok(self.background.rows())
     }
 
     fn descriptions(&self) -> &'static [Description] {
@@ -88,84 +84,51 @@ impl Collector for SmartCollector {
     fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
         // A look that didn't finish leaves what was known in place for the host's
         // page, which isn't a reading: every metric says why there's none.
-        Ok(self.background.read_or(
-            |result, time| self.entries(result, time),
-            |_, missed, time| {
-                let why = format!("Drives couldn't be read: {}", missed.why(ROUND_LIMIT));
-                failed(&SMART, &SMART_METRICS, time, &why)
-            },
-        ))
-    }
-
-    /// One look at every drive: a row for each.
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let Some(rows) = output.as_array() else {
-            return Vec::new();
-        };
-        // Why no drive could be asked is the error of every metric.
-        let problem = rows
-            .iter()
-            .find_map(|row| filled(at(row, "problem")).as_str());
-        if let Some(problem) = problem {
-            return failed(&SMART, &SMART_METRICS, time, problem);
-        }
-        let mut entries = Entries::at(time, &SMART);
-        // A drive that can't be read is named by its device, and keeps the series
-        // it was last read as, which is the one that has nothing now. Unless this
-        // look read that series: the same drive under another device, which is
-        // what's said of it, and what couldn't be read is only its old device. Two
-        // devices that can't be read can both have last been read as one drive,
-        // and a series has one entry, so only the first keeps it and the other is
-        // its device too.
-        let last = |drive| filled(at(drive, "series")).as_str();
-        // The series spoken for: each drive that was read, then each one kept.
-        let mut taken: HashSet<&str> = named(rows, "name")
-            .filter(|(_, drive)| last(drive).is_none())
-            .map(|(name, _)| name)
-            .collect();
-        let named = named(rows, "name").map(|(name, drive)| {
-            let series = last(drive).filter(|series| taken.insert(series));
-            (series.unwrap_or(name), drive)
-        });
-        for (name, drive) in named {
-            // Why a drive couldn't be read is its note, which is also the error
-            // of whatever it has nothing for. Its device and whether it's asleep are
-            // still known.
-            let why = filled(at(drive, "note")).as_str();
-            for (metric, field) in SMART_FIELDS {
-                entries.read_or(metric, &[name], at(drive, field), why);
-            }
-        }
-        // A host with no drives has nothing for each metric.
-        entries.fill(&SMART_METRICS);
-        entries.done()
+        Ok(self.background.read_or(look_entries, |_, missed, time| {
+            let why = format!("Drives couldn't be read: {}", missed.why(ROUND_LIMIT));
+            failed(&SMART, &SMART_METRICS, time, &why)
+        }))
     }
 }
 
-/// A drive's metrics, and what each is read from: what the drive counts, then what
-/// it is, where it is, whether it was asleep and what was noticed about it.
-const SMART_FIELDS: [(&str, &str); 20] = [
-    ("smart.healthy", "healthy"),
-    ("smart.temperature", "temperature_celsius"),
-    ("smart.power_on", "power_on_secs"),
-    ("smart.power_cycles", "power_cycles"),
-    ("smart.reallocated", "reallocated"),
-    ("smart.pending", "pending"),
-    ("smart.uncorrectable", "uncorrectable"),
-    ("smart.crc_errors", "crc_errors"),
-    ("smart.used", "used_percent"),
-    ("smart.spare", "spare_percent"),
-    ("smart.spare_threshold", "spare_threshold_percent"),
-    ("smart.media_errors", "media_errors"),
-    ("smart.unsafe_shutdowns", "unsafe_shutdowns"),
-    ("smart.critical_warning", "critical_warning"),
-    ("smart.device", "device"),
-    ("smart.model", "model"),
-    ("smart.serial", "serial"),
-    ("smart.protocol", "protocol"),
-    ("smart.asleep", "asleep"),
-    ("smart.note", "note"),
-];
+/// One look at every drive: a series for each.
+fn look_entries(look: &Look, time: DateTime<Utc>) -> Vec<Entry> {
+    let drives = match look {
+        // Why no drive could be asked is the error of every metric.
+        Look::Problem(problem) => return failed(&SMART, &SMART_METRICS, time, problem),
+        Look::Drives(drives) => drives,
+    };
+    let mut entries = Entries::at(time, &SMART);
+    // A drive that can't be read is named by its device, and keeps the series it
+    // was last read as, which is the one that has nothing now. Unless this look
+    // read that series: the same drive under another device, which is what's said
+    // of it, and what couldn't be read is only its old device. Two devices that
+    // can't be read can both have last been read as one drive, and a series has
+    // one entry, so only the first keeps it and the other is its device too.
+    fn last(drive: &Known) -> Option<&str> {
+        Some(drive.series.as_str()).filter(|series| !series.trim().is_empty())
+    }
+    // The series spoken for: each drive that was read, then each one kept.
+    let mut taken: HashSet<&str> = drives
+        .iter()
+        .filter(|drive| last(drive).is_none())
+        .map(|drive| drive.said.name.as_str())
+        .collect();
+    for drive in drives {
+        let series = last(drive).filter(|series| taken.insert(series));
+        let series = [series.unwrap_or(&drive.said.name)];
+        // Why a drive couldn't be read is its note, which is also the error of
+        // whatever it has nothing for. Its device and whether it's asleep are still
+        // known.
+        let why = Some(drive.note.as_str()).filter(|note| !note.trim().is_empty());
+        for (metric, value) in drive.values() {
+            entries.value_or(metric, &series, value, why);
+        }
+    }
+    // A host with no drives has nothing for each metric.
+    entries.fill(&SMART_METRICS);
+    entries.done()
+}
 
 const SMART_METRICS: [&str; 20] = names_of(&SMART);
 
@@ -180,74 +143,175 @@ enum Round {
 /// What one drive said.
 #[derive(Debug, PartialEq)]
 enum Drive {
-    /// Its row: a series name, and its values.
-    Read { device: String, row: Value },
+    /// What it said of itself.
+    Read { device: String, said: Box<Said> },
     /// It's asleep, so it wasn't asked.
     Asleep { device: String },
     /// It couldn't be read, and why.
     Unreadable { device: String, error: String },
 }
 
-/// Each drive's last row, by device, so one that's asleep keeps it.
-#[derive(Default)]
+/// What a drive says of itself when it's read: what it is, and what it counts.
+/// Whatever it doesn't say is none.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Said {
+    /// What its series are called, which stays the same when the system names its
+    /// devices differently after a restart. See [`series_name`].
+    name: String,
+    device: String,
+    model: String,
+    serial: String,
+    protocol: Option<String>,
+    /// Whether its own assessment passes.
+    healthy: Option<bool>,
+    temperature_celsius: Option<f64>,
+    power_on_secs: Option<f64>,
+    power_cycles: Option<f64>,
+    /// What ATA drives count.
+    reallocated: Option<f64>,
+    pending: Option<f64>,
+    uncorrectable: Option<f64>,
+    crc_errors: Option<f64>,
+    /// What NVMe drives count.
+    used_percent: Option<f64>,
+    spare_percent: Option<f64>,
+    spare_threshold_percent: Option<f64>,
+    media_errors: Option<f64>,
+    unsafe_shutdowns: Option<f64>,
+    critical_warning: Option<f64>,
+}
+
+impl Said {
+    /// What's known of a drive that has only been seen by its device.
+    fn of_device(device: &str) -> Self {
+        Self {
+            name: device.to_string(),
+            device: device.to_string(),
+            ..Self::default()
+        }
+    }
+}
+
+/// A drive as the looks so far leave it.
+#[derive(Debug, Default, Clone, PartialEq)]
 struct Known {
-    rows: BTreeMap<String, Value>,
+    /// What it said when it was last read, which it keeps while it's asleep, or
+    /// only its device.
+    said: Said,
+    asleep: bool,
+    /// Why it couldn't be read, which the host's page shows beside it.
+    note: String,
+    /// The series it was when it was last read, for one that can't be read now,
+    /// which is the one that says why it has nothing. Empty for one never read as
+    /// anything but its device.
+    series: String,
 }
 
 impl Known {
-    /// Every row has a number, `asleep`, and its texts, `note` and `series`, even
-    /// when empty, as the server keeps a row's newest text until it's replaced.
-    fn publish(&mut self, found: Result<Round, Missed>) -> Value {
+    /// What it says of each metric: what the drive counts, then what it is, where
+    /// it is, whether it was asleep and what was noticed about it.
+    fn values(&self) -> [(&'static str, Option<EntryValue>); 20] {
+        let said = &self.said;
+        let number = values::number;
+        [
+            ("smart.healthy", values::flag(said.healthy)),
+            ("smart.temperature", number(said.temperature_celsius)),
+            ("smart.power_on", number(said.power_on_secs)),
+            ("smart.power_cycles", number(said.power_cycles)),
+            ("smart.reallocated", number(said.reallocated)),
+            ("smart.pending", number(said.pending)),
+            ("smart.uncorrectable", number(said.uncorrectable)),
+            ("smart.crc_errors", number(said.crc_errors)),
+            ("smart.used", number(said.used_percent)),
+            ("smart.spare", number(said.spare_percent)),
+            (
+                "smart.spare_threshold",
+                number(said.spare_threshold_percent),
+            ),
+            ("smart.media_errors", number(said.media_errors)),
+            ("smart.unsafe_shutdowns", number(said.unsafe_shutdowns)),
+            ("smart.critical_warning", number(said.critical_warning)),
+            ("smart.device", values::text(Some(&said.device))),
+            ("smart.model", values::text(Some(&said.model))),
+            ("smart.serial", values::text(Some(&said.serial))),
+            ("smart.protocol", values::text(said.protocol.as_deref())),
+            ("smart.asleep", values::flag(Some(self.asleep))),
+            ("smart.note", values::text(Some(&self.note))),
+        ]
+    }
+}
+
+/// What a look published: why no drive could be asked, or each drive as it's
+/// known.
+#[derive(Debug, Clone, PartialEq)]
+enum Look {
+    Problem(String),
+    Drives(Vec<Known>),
+}
+
+/// Each drive as it's known, by device, so one that's asleep keeps what it last
+/// said.
+#[derive(Default)]
+struct Drives {
+    known: BTreeMap<String, Known>,
+}
+
+impl Drives {
+    fn publish(&mut self, found: Result<Round, Missed>) -> Look {
         match found {
             // Out of time, or panicked: what was known still stands.
             Err(_) => {}
             Ok(Round::Problem(problem)) => {
-                self.rows.clear();
-                return json!([{ "name": "smartctl", "problem": problem, "drives": 0 }]);
+                self.known.clear();
+                return Look::Problem(problem);
             }
             Ok(Round::Drives(drives)) => {
-                let mut rows = BTreeMap::new();
+                let mut known = BTreeMap::new();
                 for drive in drives {
-                    let (device, row) = match drive {
-                        Drive::Read { device, mut row } => {
-                            row["asleep"] = json!(0);
-                            row["note"] = json!("");
-                            row["series"] = json!("");
-                            (device, row)
-                        }
+                    let (device, drive) = match drive {
+                        Drive::Read { device, said } => (
+                            device,
+                            Known {
+                                said: *said,
+                                ..Known::default()
+                            },
+                        ),
                         Drive::Asleep { device } => {
-                            let mut row = self.rows.remove(&device).unwrap_or_else(|| {
-                                json!({ "name": device, "device": device, "note": "", "series": "" })
+                            let mut drive = self.known.remove(&device).unwrap_or_else(|| Known {
+                                said: Said::of_device(&device),
+                                ..Known::default()
                             });
-                            row["asleep"] = json!(1);
-                            (device, row)
+                            drive.asleep = true;
+                            (device, drive)
                         }
                         Drive::Unreadable { device, error } => {
                             // The series it was when it was last read, which is
                             // the one that says why it has nothing now. Empty
                             // for one never read as anything but its device.
-                            let last = self.rows.get(&device);
-                            let series = last
-                                .and_then(|last| {
-                                    filled(at(last, "series"))
-                                        .as_str()
-                                        .or_else(|| at(last, "name").as_str())
+                            let series = self
+                                .known
+                                .get(&device)
+                                .map(|last| match last.series.trim().is_empty() {
+                                    true => last.said.name.clone(),
+                                    false => last.series.clone(),
                                 })
                                 .filter(|series| *series != device)
                                 .unwrap_or_default();
-                            let row = json!({
-                                "name": device, "device": device, "asleep": 0,
-                                "note": error, "series": series,
-                            });
-                            (device, row)
+                            let drive = Known {
+                                said: Said::of_device(&device),
+                                asleep: false,
+                                note: error,
+                                series,
+                            };
+                            (device, drive)
                         }
                     };
-                    rows.insert(device, row);
+                    known.insert(device, drive);
                 }
-                self.rows = rows;
+                self.known = known;
             }
         }
-        Value::Array(self.rows.values().cloned().collect())
+        Look::Drives(self.known.values().cloned().collect())
     }
 }
 
@@ -492,51 +556,35 @@ fn parse_drive(device: &str, json: &[u8]) -> Drive {
         };
     }
 
-    let mut row = Map::new();
-    row.insert("name".into(), json!(series_name(&model, &serial, device)));
-    row.insert("device".into(), json!(device));
-    row.insert("model".into(), json!(model));
-    row.insert("serial".into(), json!(serial));
-    if let Some(protocol) = text(&read["device"]["protocol"]) {
-        row.insert("protocol".into(), json!(protocol));
-    }
-    if let Some(passed) = health {
-        row.insert("healthy".into(), json!(u8::from(passed)));
-    }
-    let mut put = |key: &str, value: Option<f64>| {
-        if let Some(value) = value.filter(|value| value.is_finite()) {
-            row.insert(key.into(), json!(value));
-        }
-    };
-    put(
-        "temperature_celsius",
-        read["temperature"]["current"].as_f64(),
-    );
+    let finite = |value: Option<f64>| value.filter(|value| value.is_finite());
     let hours = read["power_on_time"]["hours"].as_f64();
     let minutes = read["power_on_time"]["minutes"].as_f64().unwrap_or(0.0);
-    put(
-        "power_on_secs",
-        hours.map(|hours| hours * 3600.0 + minutes * 60.0),
-    );
-    put("power_cycles", read["power_cycle_count"].as_f64());
-    put("reallocated", attributes.get(&REALLOCATED).copied());
-    put("pending", attributes.get(&PENDING).copied());
-    put("uncorrectable", attributes.get(&UNCORRECTABLE).copied());
-    put("crc_errors", attributes.get(&CRC_ERRORS).copied());
-    if !nvme.is_null() {
-        put("used_percent", nvme["percentage_used"].as_f64());
-        put("spare_percent", nvme["available_spare"].as_f64());
-        put(
-            "spare_threshold_percent",
-            nvme["available_spare_threshold"].as_f64(),
-        );
-        put("media_errors", nvme["media_errors"].as_f64());
-        put("unsafe_shutdowns", nvme["unsafe_shutdowns"].as_f64());
-        put("critical_warning", nvme["critical_warning"].as_f64());
-    }
+    let attribute = |id| finite(attributes.get(&id).copied());
+    // Only NVMe drives say these.
+    let nvme_says = |key: &str| finite(nvme.get(key).and_then(Value::as_f64));
     Drive::Read {
         device: device.to_string(),
-        row: Value::Object(row),
+        said: Box::new(Said {
+            name: series_name(&model, &serial, device),
+            device: device.to_string(),
+            protocol: text(&read["device"]["protocol"]),
+            healthy: health,
+            temperature_celsius: finite(read["temperature"]["current"].as_f64()),
+            power_on_secs: finite(hours.map(|hours| hours * 3600.0 + minutes * 60.0)),
+            power_cycles: finite(read["power_cycle_count"].as_f64()),
+            reallocated: attribute(REALLOCATED),
+            pending: attribute(PENDING),
+            uncorrectable: attribute(UNCORRECTABLE),
+            crc_errors: attribute(CRC_ERRORS),
+            used_percent: nvme_says("percentage_used"),
+            spare_percent: nvme_says("available_spare"),
+            spare_threshold_percent: nvme_says("available_spare_threshold"),
+            media_errors: nvme_says("media_errors"),
+            unsafe_shutdowns: nvme_says("unsafe_shutdowns"),
+            critical_warning: nvme_says("critical_warning"),
+            model,
+            serial,
+        }),
     }
 }
 
@@ -630,42 +678,29 @@ fn parse_windows(json: &[u8]) -> std::result::Result<Vec<Drive>, String> {
                 .unwrap_or_default()
                 .trim()
                 .to_string();
-            let mut row = Map::new();
-            row.insert("name".into(), json!(series_name(&model, &serial, &device)));
-            row.insert("device".into(), json!(device));
-            row.insert("model".into(), json!(model));
-            row.insert("serial".into(), json!(serial));
-            if let Some(bus) = disk.bus_type {
-                row.insert("protocol".into(), json!(bus));
-            }
             // Warning is how Windows says a drive predicts its own failure.
-            match disk.health_status.as_deref() {
-                Some("Healthy") => {
-                    row.insert("healthy".into(), json!(1));
-                }
-                Some("Warning" | "Unhealthy") => {
-                    row.insert("healthy".into(), json!(0));
-                }
-                _ => {}
-            }
-            let mut put = |key: &str, value: Option<f64>| {
-                if let Some(value) = value.filter(|value| value.is_finite()) {
-                    row.insert(key.into(), json!(value));
-                }
+            let healthy = match disk.health_status.as_deref() {
+                Some("Healthy") => Some(true),
+                Some("Warning" | "Unhealthy") => Some(false),
+                _ => None,
             };
-            // Windows says 0 for a temperature it can't read.
-            put(
-                "temperature_celsius",
-                disk.temperature.filter(|celsius| *celsius > 0.0),
-            );
-            put(
-                "power_on_secs",
-                disk.power_on_hours.map(|hours| hours * 3600.0),
-            );
-            put("used_percent", disk.wear);
+            let finite = |value: Option<f64>| value.filter(|value| value.is_finite());
+            let said = Said {
+                name: series_name(&model, &serial, &device),
+                device: device.clone(),
+                model,
+                serial,
+                protocol: disk.bus_type,
+                healthy,
+                // Windows says 0 for a temperature it can't read.
+                temperature_celsius: finite(disk.temperature.filter(|celsius| *celsius > 0.0)),
+                power_on_secs: finite(disk.power_on_hours.map(|hours| hours * 3600.0)),
+                used_percent: finite(disk.wear),
+                ..Said::default()
+            };
             Drive::Read {
                 device,
-                row: Value::Object(row),
+                said: Box::new(said),
             }
         })
         .collect())
@@ -675,14 +710,16 @@ fn parse_windows(json: &[u8]) -> std::result::Result<Vec<Drive>, String> {
 mod tests {
     use maxnines_collectors::entries::testing::{every_metric_has_an_entry, said, time};
     use maxnines_protocol::entries::Reading;
+    use serde_json::json;
 
     use super::*;
     use crate::background::testing::read_once;
 
     /// So none is described and never read, or read under a name nothing describes.
     #[test]
-    fn every_field_of_a_drive_is_a_metric_it_describes() {
-        assert_eq!(SMART_FIELDS.map(|(metric, _)| metric), SMART_METRICS);
+    fn every_value_of_a_drive_is_a_metric_it_describes() {
+        let said = Known::default().values().map(|(metric, _)| metric);
+        assert_eq!(said, SMART_METRICS);
     }
 
     /// A collector that never asks a drive anything.
@@ -692,21 +729,45 @@ mod tests {
         }
     }
 
+    /// The drives a look published.
+    fn drives(look: &Look) -> &[Known] {
+        match look {
+            Look::Drives(drives) => drives,
+            Look::Problem(problem) => panic!("{problem}"),
+        }
+    }
+
     #[test]
     fn smart_entries_have_a_series_for_each_drive() {
         let collector = asking_nothing();
-        let output = json!([
-            { "name": "Samsung SSD 870 EVO 1TB S6PT", "device": "/dev/sda",
-              "model": "Samsung SSD 870 EVO 1TB", "serial": "S6PT", "protocol": "ATA",
-              "healthy": 1, "temperature_celsius": 31.0, "power_on_secs": 3600.0,
-              "power_cycles": 412.0, "reallocated": 0.0, "pending": 0.0,
-              "uncorrectable": 0.0, "crc_errors": 2.0, "asleep": 0, "note": "", "series": "" },
+        let look = Look::Drives(vec![
+            Known {
+                said: Said {
+                    name: "Samsung SSD 870 EVO 1TB S6PT".into(),
+                    device: "/dev/sda".into(),
+                    model: "Samsung SSD 870 EVO 1TB".into(),
+                    serial: "S6PT".into(),
+                    protocol: Some("ATA".into()),
+                    healthy: Some(true),
+                    temperature_celsius: Some(31.0),
+                    power_on_secs: Some(3600.0),
+                    power_cycles: Some(412.0),
+                    reallocated: Some(0.0),
+                    pending: Some(0.0),
+                    uncorrectable: Some(0.0),
+                    crc_errors: Some(2.0),
+                    ..Said::default()
+                },
+                ..Known::default()
+            },
             // Asleep since the agent started, so it has never been asked.
-            { "name": "/dev/sdc", "device": "/dev/sdc", "asleep": 1, "note": "" },
-            // One without a name can't be told from the others.
-            { "device": "/dev/sdx", "healthy": 1 },
+            Known {
+                said: Said::of_device("/dev/sdc"),
+                asleep: true,
+                ..Known::default()
+            },
         ]);
-        let entries = collector.entries(&output, time());
+        let entries = look_entries(&look, time());
         let sda = "Samsung SSD 870 EVO 1TB S6PT";
         let of = |metric: &str, drive: &str| format!("{metric}[{drive}]");
         assert_eq!(
@@ -758,7 +819,7 @@ mod tests {
         every_metric_has_an_entry(&collector, &entries);
 
         // A look that found no drives has nothing for each metric.
-        let none = collector.entries(&json!([]), time());
+        let none = look_entries(&Look::Drives(Vec::new()), time());
         assert_eq!(none.len(), SMART_METRICS.len());
         assert!(
             said(&none)
@@ -766,14 +827,11 @@ mod tests {
                 .all(|(name, value)| !name.contains('[') && value.is_null())
         );
         every_metric_has_an_entry(&collector, &none);
-        // No look yet says nothing at all.
-        assert_eq!(collector.entries(&Value::Null, time()), []);
     }
 
     #[test]
     fn a_drive_that_stops_answering_keeps_the_name_it_was_read_under() {
-        let collector = asking_nothing();
-        let mut known = Known::default();
+        let mut known = Drives::default();
         let nvme = "Samsung SSD 980 PRO 1TB S5GXNF0R654321B";
         known.publish(Ok(Round::Drives(vec![parse_drive(
             "/dev/nvme0",
@@ -788,12 +846,14 @@ mod tests {
             let output = known.publish(Ok(Round::Drives(vec![unreadable()])));
             assert_eq!(
                 output,
-                json!([{
-                    "name": "/dev/nvme0", "series": nvme, "device": "/dev/nvme0",
-                    "asleep": 0, "note": "it stopped answering",
+                Look::Drives(vec![Known {
+                    said: Said::of_device("/dev/nvme0"),
+                    asleep: false,
+                    note: "it stopped answering".into(),
+                    series: nvme.into(),
                 }])
             );
-            let said = said(&collector.entries(&output, time()));
+            let said = said(&look_entries(&output, time()));
             assert_eq!(said.len(), SMART_METRICS.len());
             assert!(said.contains(&(
                 format!("smart.healthy[{nvme}]"),
@@ -808,7 +868,7 @@ mod tests {
     #[test]
     fn a_drive_read_under_a_new_device_is_not_hidden_by_its_old_one() {
         let collector = asking_nothing();
-        let mut known = Known::default();
+        let mut known = Drives::default();
         let nvme = "Samsung SSD 980 PRO 1TB S5GXNF0R654321B";
         known.publish(Ok(Round::Drives(vec![parse_drive(
             "/dev/nvme0",
@@ -826,10 +886,10 @@ mod tests {
         // And for as long as the old device is still listed.
         for _ in 0..2 {
             let output = known.publish(moved());
-            assert_eq!(output[0]["name"], "/dev/nvme0");
-            assert_eq!(output[0]["series"], nvme);
-            assert_eq!(output[1]["name"], nvme);
-            let entries = collector.entries(&output, time());
+            assert_eq!(drives(&output)[0].said.name, "/dev/nvme0");
+            assert_eq!(drives(&output)[0].series, nvme);
+            assert_eq!(drives(&output)[1].said.name, nvme);
+            let entries = look_entries(&output, time());
             every_metric_has_an_entry(&collector, &entries);
             let said = said(&entries);
             assert_eq!(said.len(), SMART_METRICS.len() * 2);
@@ -850,7 +910,7 @@ mod tests {
             device: "/dev/nvme1".into(),
             error: "it stopped answering".into(),
         }])));
-        let said = said(&collector.entries(&output, time()));
+        let said = said(&look_entries(&output, time()));
         assert_eq!(said.len(), SMART_METRICS.len());
         assert!(said.contains(&(
             format!("smart.healthy[{nvme}]"),
@@ -864,7 +924,7 @@ mod tests {
     #[test]
     fn two_devices_last_read_as_one_drive_are_not_one_series() {
         let collector = asking_nothing();
-        let mut known = Known::default();
+        let mut known = Drives::default();
         let nvme = "Samsung SSD 980 PRO 1TB S5GXNF0R654321B";
         let unreadable = |device: &str| Drive::Unreadable {
             device: device.into(),
@@ -882,10 +942,10 @@ mod tests {
             unreadable("/dev/nvme0"),
             unreadable("/dev/nvme1"),
         ])));
-        assert_eq!(output[0]["series"], nvme);
-        assert_eq!(output[1]["series"], nvme);
+        assert_eq!(drives(&output)[0].series, nvme);
+        assert_eq!(drives(&output)[1].series, nvme);
 
-        let entries = collector.entries(&output, time());
+        let entries = look_entries(&output, time());
         every_metric_has_an_entry(&collector, &entries);
         let said = said(&entries);
         assert_eq!(said.len(), SMART_METRICS.len() * 2);
@@ -909,13 +969,13 @@ mod tests {
     /// drives now, and one that stopped answering may be why the look didn't end.
     #[test]
     fn a_look_that_did_not_finish_is_an_error_and_not_what_was_known() {
-        let mut known = Known::default();
+        let mut known = Drives::default();
         known.publish(Ok(Round::Drives(vec![parse_drive(
             "/dev/nvme0",
             NVME.as_bytes(),
         )])));
         let published = known.publish(Err(Missed::OutOfTime));
-        assert_eq!(published.as_array().unwrap().len(), 1);
+        assert_eq!(drives(&published).len(), 1);
         let mut collector = SmartCollector {
             background: Background::missing(published, Missed::OutOfTime),
         };
@@ -938,7 +998,7 @@ mod tests {
 
     #[test]
     fn a_look_at_the_drives_is_handed_over_once() {
-        let mut known = Known::default();
+        let mut known = Drives::default();
         let look = known.publish(Ok(Round::Drives(vec![parse_drive(
             "/dev/nvme0",
             NVME.as_bytes(),
@@ -952,12 +1012,12 @@ mod tests {
     #[test]
     fn why_a_drive_could_not_be_read_is_the_error_of_what_it_has_nothing_for() {
         let collector = asking_nothing();
-        let mut known = Known::default();
+        let mut known = Drives::default();
         let output = known.publish(Ok(Round::Drives(vec![
             parse_drive("/dev/nvme0", NVME.as_bytes()),
             parse_drive("/dev/sdd", UNREADABLE.as_bytes()),
         ])));
-        let entries = collector.entries(&output, time());
+        let entries = look_entries(&output, time());
         every_metric_has_an_entry(&collector, &entries);
         let said = said(&entries);
         assert_eq!(said.len(), 2 * SMART_METRICS.len());
@@ -999,9 +1059,9 @@ mod tests {
     #[test]
     fn why_no_drive_could_be_asked_is_the_error_of_every_metric() {
         let collector = asking_nothing();
-        let mut known = Known::default();
+        let mut known = Drives::default();
         let output = known.publish(Ok(Round::Problem("smartctl isn't installed".into())));
-        let entries = collector.entries(&output, time());
+        let entries = look_entries(&output, time());
         let said = said(&entries);
         assert_eq!(said.len(), SMART_METRICS.len());
         for (name, value) in said {
@@ -1014,7 +1074,6 @@ mod tests {
     #[test]
     fn a_collector_that_has_not_looked_yet_has_no_entries() {
         let mut collector = SmartCollector::new().unwrap();
-        assert_eq!(collector.collect().unwrap(), Value::Null);
         assert_eq!(collector.read(time()).unwrap(), []);
     }
 
@@ -1101,9 +1160,9 @@ mod tests {
       ]
     }"#;
 
-    fn row(drive: Drive) -> Value {
+    fn row(drive: Drive) -> Said {
         match drive {
-            Drive::Read { row, .. } => row,
+            Drive::Read { said, .. } => *said,
             other => panic!("expected a reading, got {other:?}"),
         }
     }
@@ -1137,48 +1196,49 @@ mod tests {
         let row = row(parse_drive("/dev/sda", SATA.as_bytes()));
         assert_eq!(
             row,
-            json!({
-                "name": "Samsung SSD 870 EVO 1TB S6PTNM0T123456A",
-                "device": "/dev/sda",
-                "model": "Samsung SSD 870 EVO 1TB",
-                "serial": "S6PTNM0T123456A",
-                "protocol": "ATA",
-                "healthy": 1,
-                "temperature_celsius": 31.0,
-                "power_on_secs": 8123.0 * 3600.0,
-                "power_cycles": 412.0,
-                "reallocated": 0.0,
-                "pending": 0.0,
-                "uncorrectable": 0.0,
-                "crc_errors": 2.0,
-            })
+            Said {
+                name: "Samsung SSD 870 EVO 1TB S6PTNM0T123456A".into(),
+                device: "/dev/sda".into(),
+                model: "Samsung SSD 870 EVO 1TB".into(),
+                serial: "S6PTNM0T123456A".into(),
+                protocol: Some("ATA".into()),
+                healthy: Some(true),
+                temperature_celsius: Some(31.0),
+                power_on_secs: Some(8123.0 * 3600.0),
+                power_cycles: Some(412.0),
+                reallocated: Some(0.0),
+                pending: Some(0.0),
+                uncorrectable: Some(0.0),
+                crc_errors: Some(2.0),
+                ..Said::default()
+            }
         );
     }
 
     #[test]
     fn a_failing_drive_says_so() {
         let row = row(parse_drive("/dev/sdb", FAILING.as_bytes()));
-        assert_eq!(row["healthy"], 0);
-        assert_eq!(row["reallocated"], 1872.0);
-        assert_eq!(row["pending"], 24.0);
-        assert_eq!(row["uncorrectable"], 3.0);
-        assert_eq!(row["power_on_secs"], 41234.0 * 3600.0 + 30.0 * 60.0);
-        assert!(row.get("crc_errors").is_none());
+        assert_eq!(row.healthy, Some(false));
+        assert_eq!(row.reallocated, Some(1872.0));
+        assert_eq!(row.pending, Some(24.0));
+        assert_eq!(row.uncorrectable, Some(3.0));
+        assert_eq!(row.power_on_secs, Some(41234.0 * 3600.0 + 30.0 * 60.0));
+        assert_eq!(row.crc_errors, None);
     }
 
     #[test]
     fn an_nvme_drive_gives_its_wear_and_spare() {
         let row = row(parse_drive("/dev/nvme0", NVME.as_bytes()));
-        assert_eq!(row["name"], "Samsung SSD 980 PRO 1TB S5GXNF0R654321B");
-        assert_eq!(row["healthy"], 1);
-        assert_eq!(row["used_percent"], 3.0);
-        assert_eq!(row["spare_percent"], 100.0);
-        assert_eq!(row["spare_threshold_percent"], 10.0);
-        assert_eq!(row["media_errors"], 0.0);
-        assert_eq!(row["unsafe_shutdowns"], 57.0);
-        assert_eq!(row["critical_warning"], 0.0);
-        assert_eq!(row["temperature_celsius"], 41.0);
-        assert!(row.get("reallocated").is_none());
+        assert_eq!(row.name, "Samsung SSD 980 PRO 1TB S5GXNF0R654321B");
+        assert_eq!(row.healthy, Some(true));
+        assert_eq!(row.used_percent, Some(3.0));
+        assert_eq!(row.spare_percent, Some(100.0));
+        assert_eq!(row.spare_threshold_percent, Some(10.0));
+        assert_eq!(row.media_errors, Some(0.0));
+        assert_eq!(row.unsafe_shutdowns, Some(57.0));
+        assert_eq!(row.critical_warning, Some(0.0));
+        assert_eq!(row.temperature_celsius, Some(41.0));
+        assert_eq!(row.reallocated, None);
     }
 
     /// What smartctl 7.5 from Homebrew printed for a Mac's own SSD, run as an
@@ -1188,12 +1248,12 @@ mod tests {
     fn a_macs_own_ssd_is_read_without_root() {
         let json = include_bytes!("../fixtures/smart/macos-apple-ssd.json");
         let row = row(parse_drive("disk0", json));
-        assert_eq!(row["name"], "APPLE SSD AP1024Z 0ba0000000000001");
-        assert_eq!(row["healthy"], 1);
-        assert_eq!(row["used_percent"], 6.0);
-        assert_eq!(row["media_errors"], 0.0);
-        assert_eq!(row["unsafe_shutdowns"], 11.0);
-        assert_eq!(row["temperature_celsius"], 36.0);
+        assert_eq!(row.name, "APPLE SSD AP1024Z 0ba0000000000001");
+        assert_eq!(row.healthy, Some(true));
+        assert_eq!(row.used_percent, Some(6.0));
+        assert_eq!(row.media_errors, Some(0.0));
+        assert_eq!(row.unsafe_shutdowns, Some(11.0));
+        assert_eq!(row.temperature_celsius, Some(36.0));
     }
 
     #[test]
@@ -1204,28 +1264,31 @@ mod tests {
                 device: "/dev/sdc".into()
             }
         );
-        let mut known = Known::default();
+        let mut known = Drives::default();
         let awake = row(parse_drive("/dev/sdc", SATA.as_bytes()));
         known.publish(Ok(Round::Drives(vec![Drive::Read {
             device: "/dev/sdc".into(),
-            row: awake.clone(),
+            said: Box::new(awake.clone()),
         }])));
         let published = known.publish(Ok(Round::Drives(vec![Drive::Asleep {
             device: "/dev/sdc".into(),
         }])));
-        let mut asleep = awake;
-        asleep["asleep"] = json!(1);
-        asleep["note"] = json!("");
-        asleep["series"] = json!("");
-        assert_eq!(published, json!([asleep]));
+        let asleep = Known {
+            said: awake,
+            asleep: true,
+            ..Known::default()
+        };
+        assert_eq!(published, Look::Drives(vec![asleep]));
         // Never seen awake, it's listed with nothing to say.
-        let mut fresh = Known::default();
+        let mut fresh = Drives::default();
         assert_eq!(
             fresh.publish(Ok(Round::Drives(vec![Drive::Asleep {
                 device: "/dev/sdc".into()
             }]))),
-            json!([{
-                "name": "/dev/sdc", "device": "/dev/sdc", "asleep": 1, "note": "", "series": "",
+            Look::Drives(vec![Known {
+                said: Said::of_device("/dev/sdc"),
+                asleep: true,
+                ..Known::default()
             }])
         );
     }
@@ -1247,12 +1310,19 @@ mod tests {
 
     #[test]
     fn a_problem_replaces_every_drive_and_running_out_of_time_keeps_them() {
-        let mut known = Known::default();
+        let mut known = Drives::default();
+        let said = Said {
+            name: "a".into(),
+            ..Said::default()
+        };
         let drive = Drive::Read {
             device: "/dev/sda".into(),
-            row: json!({ "name": "a" }),
+            said: Box::new(said.clone()),
         };
-        let read = json!([{ "name": "a", "asleep": 0, "note": "", "series": "" }]);
+        let read = Look::Drives(vec![Known {
+            said,
+            ..Known::default()
+        }]);
         assert_eq!(known.publish(Ok(Round::Drives(vec![drive]))), read);
         assert_eq!(known.publish(Err(Missed::OutOfTime)), read);
         let unreadable = Drive::Unreadable {
@@ -1262,17 +1332,22 @@ mod tests {
         assert_eq!(
             known.publish(Ok(Round::Drives(vec![unreadable]))),
             // Never read as anything but its device, it has no other series.
-            json!([{
-                "name": "/dev/sdd", "device": "/dev/sdd", "asleep": 0,
-                "note": "Unknown USB bridge", "series": "",
+            Look::Drives(vec![Known {
+                said: Said::of_device("/dev/sdd"),
+                asleep: false,
+                note: "Unknown USB bridge".into(),
+                series: String::new(),
             }])
         );
         let problem = Round::Problem("smartctl isn't installed".into());
         assert_eq!(
             known.publish(Ok(problem)),
-            json!([{ "name": "smartctl", "problem": "smartctl isn't installed", "drives": 0 }])
+            Look::Problem("smartctl isn't installed".into())
         );
-        assert_eq!(known.publish(Err(Missed::OutOfTime)), json!([]));
+        assert_eq!(
+            known.publish(Err(Missed::OutOfTime)),
+            Look::Drives(Vec::new())
+        );
     }
 
     #[test]
@@ -1293,27 +1368,28 @@ mod tests {
     #[test]
     fn windows_counters_give_what_they_have() {
         let drives = parse_windows(WINDOWS.as_bytes()).unwrap();
-        let rows: Vec<Value> = drives.into_iter().map(row).collect();
+        let rows: Vec<Said> = drives.into_iter().map(row).collect();
         assert_eq!(
             rows[0],
-            json!({
-                "name": "Samsung SSD 980 PRO 1TB 0025_3851_1234_5678.",
-                "device": r"\\.\PhysicalDrive0",
-                "model": "Samsung SSD 980 PRO 1TB",
-                "serial": "0025_3851_1234_5678.",
-                "protocol": "NVMe",
-                "healthy": 1,
-                "temperature_celsius": 39.0,
-                "power_on_secs": 1234.0 * 3600.0,
-                "used_percent": 2.0,
-            })
+            Said {
+                name: "Samsung SSD 980 PRO 1TB 0025_3851_1234_5678.".into(),
+                device: r"\\.\PhysicalDrive0".into(),
+                model: "Samsung SSD 980 PRO 1TB".into(),
+                serial: "0025_3851_1234_5678.".into(),
+                protocol: Some("NVMe".into()),
+                healthy: Some(true),
+                temperature_celsius: Some(39.0),
+                power_on_secs: Some(1234.0 * 3600.0),
+                used_percent: Some(2.0),
+                ..Said::default()
+            }
         );
         // A drive predicting its own failure isn't healthy, and 0 isn't a temperature.
-        assert_eq!(rows[1]["healthy"], 0);
-        assert!(rows[1].get("temperature_celsius").is_none());
+        assert_eq!(rows[1].healthy, Some(false));
+        assert_eq!(rows[1].temperature_celsius, None);
         // Unknown health says nothing either way.
-        assert!(rows[2].get("healthy").is_none());
-        assert_eq!(rows[2]["name"], "Msft Virtual Disk \\\\.\\PhysicalDrive2");
+        assert_eq!(rows[2].healthy, None);
+        assert_eq!(rows[2].name, "Msft Virtual Disk \\\\.\\PhysicalDrive2");
         assert_eq!(parse_windows(b"").unwrap(), []);
         assert!(parse_windows(b"Get-PhysicalDisk : Access denied").is_err());
     }
