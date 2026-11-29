@@ -83,6 +83,7 @@ fn scheduler(server: &TestServer) -> Scheduler {
         state.registry.clone(),
         state.presence.clone(),
         state.page_reads.clone(),
+        state.metric_errors.clone(),
     )
 }
 
@@ -286,9 +287,11 @@ async fn the_server_reads_a_hosts_pages_and_says_whether_it_is_there() {
         assert!(Instant::now() < deadline, "nothing was saved: {body}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    let name = format!("{} queue_depth", served.address);
+    let name = format!("{}, queue_depth", served.address);
     assert_eq!(values["series"][0]["name"], name.as_str());
     assert_eq!(values["series"][0]["points"][0]["avg"], 7.5);
+    let database = &server.state.database;
+    assert!(database.metric_errors(&id).await.unwrap().is_empty());
 
     // Its only page stops answering, so the host is gone.
     served.answering.store(false, Ordering::Relaxed);
@@ -300,6 +303,37 @@ async fn the_server_reads_a_hosts_pages_and_says_whether_it_is_there() {
     let result = server.state.page_reads.result(page_id).unwrap();
     assert_eq!(result["up"], 0);
     assert_eq!(result["error"], "the page returned status 503");
+    // Why is what's going wrong reading everything the page would have said.
+    let wrong = database.metric_errors(&id).await.unwrap();
+    let said: Vec<(&str, &[String], &str)> = wrong
+        .iter()
+        .map(|error| {
+            (
+                error.metric.as_str(),
+                error.series.as_slice(),
+                error.message.as_str(),
+            )
+        })
+        .collect();
+    let of_page = [served.address.clone()];
+    let why = "the page returned status 503";
+    assert_eq!(
+        said,
+        [
+            ("openmetrics.dropped", &of_page[..], why),
+            ("openmetrics.total", &of_page[..], why),
+            ("openmetrics.value", &of_page[..], why),
+        ]
+    );
+
+    // It answers again, and nothing's going wrong.
+    served.answering.store(true, Ordering::Relaxed);
+    assert_eq!(
+        read_due(&mut scheduler, now + TimeDelta::minutes(2)).await,
+        1
+    );
+    assert!(server.state.presence.get(&id).unwrap().online);
+    assert!(database.metric_errors(&id).await.unwrap().is_empty());
 
     // A page that's turned off isn't read, and with nothing read the host is
     // neither on nor off.
@@ -310,7 +344,7 @@ async fn the_server_reads_a_hosts_pages_and_says_whether_it_is_there() {
     let page_path = format!("/api/v1/metrics-pages/{page_id}");
     assert_eq!(api(&server, "PUT", &page_path, &off).await.0, 204);
     assert_eq!(
-        read_due(&mut scheduler, now + TimeDelta::minutes(2)).await,
+        read_due(&mut scheduler, now + TimeDelta::minutes(3)).await,
         0
     );
     assert!(server.state.presence.get(&id).is_none());

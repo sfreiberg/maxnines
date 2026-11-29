@@ -530,6 +530,7 @@ async fn serve(path: &Path) -> Result<()> {
         state.registry.clone(),
         state.presence.clone(),
         state.page_reads.clone(),
+        state.metric_errors.clone(),
     )
     .spawn();
     server_stats::spawn_recorder(state.clone());

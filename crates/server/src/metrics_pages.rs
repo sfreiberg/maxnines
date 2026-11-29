@@ -1,6 +1,8 @@
 //! OpenMetrics pages the server reads itself, for hosts with no agent. They're
-//! read with the same code agents use, and saved as samples from their host, so
-//! charts and alert rules treat them like anything else.
+//! read with the same code agents use, and what's read is said as entries from
+//! their host, as an agent says its pages', so charts and alert rules treat them
+//! like anything else. A page that doesn't answer is why nothing was read of it,
+//! among what's going wrong on its host, until it answers.
 //!
 //! An agentless host is online while any of its pages answers, or any check
 //! the server runs against it passes.
@@ -13,8 +15,8 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use chrono::TimeDelta;
 use maxnines_checks::Login;
-use maxnines_checks::openmetrics::{Page, Totals, without_new_totals};
-use maxnines_protocol::{Sample, check_metrics_pages, metrics_page_name};
+use maxnines_checks::openmetrics::{Page, Totals, entries};
+use maxnines_protocol::{check_metrics_pages, metrics_page_name};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
@@ -22,10 +24,11 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tracing::{error, warn};
 
+use crate::metric_errors::MetricErrors;
 use crate::models::Database;
 use crate::presence::{Presence, Reached};
 use crate::registration::{HostKind, HostState, Registry};
-use crate::store::{NewSample, WriterCommand};
+use crate::store::{NewSample, Said, WriterCommand};
 use crate::times::{self, Timestamp};
 
 /// How often to look for pages that are due.
@@ -338,20 +341,18 @@ impl PageReads {
         reads.results.retain(|id, _| pages.contains(id));
     }
 
-    /// Takes what was kept of a page and gives the rows to save, with whether the
-    /// page answered. A running total seen for the first time has no change to
-    /// save yet, so it has no row, as in what an agent sends.
+    /// Takes what was kept of a page and gives its rows, each running total as
+    /// the page gave it, with whether the page answered.
     fn settle(&self, page: &MetricsPage, kept: Vec<Value>) -> (Vec<Value>, bool) {
         let mut reads = self.reads();
         let result = kept.first().cloned().unwrap_or_default();
         let answered = result["up"] == 1;
         reads.results.insert(page.id, result);
-        let mut rows = reads
+        let rows = reads
             .totals
             .entry(page.id)
             .or_default()
             .settle_with_totals(kept);
-        without_new_totals(&mut rows);
         (rows, answered)
     }
 }
@@ -363,6 +364,8 @@ pub struct Scheduler {
     presence: Arc<Presence>,
     slots: Arc<Semaphore>,
     reads: Arc<PageReads>,
+    /// What's going wrong reading each host, which what pages say is kept in.
+    errors: Arc<MetricErrors>,
     /// When each page is next due, by ID.
     next_run: HashMap<i64, Timestamp>,
 }
@@ -374,6 +377,7 @@ impl Scheduler {
         registry: Arc<Registry>,
         presence: Arc<Presence>,
         reads: Arc<PageReads>,
+        errors: Arc<MetricErrors>,
     ) -> Self {
         Self {
             database,
@@ -382,6 +386,7 @@ impl Scheduler {
             presence,
             slots: Arc::new(Semaphore::new(MAX_RUNNING)),
             reads,
+            errors,
             next_run: HashMap::new(),
         }
     }
@@ -455,12 +460,30 @@ impl Scheduler {
     ) -> JoinHandle<()> {
         let writer = self.writer.clone();
         let (reads, presence) = (self.reads.clone(), self.presence.clone());
+        let errors = self.errors.clone();
         tokio::spawn(async move {
             let _slot = slot;
             let kept = read(&page.input).await;
             let (rows, answered) = reads.settle(&page, kept);
             presence.reached(&page.host_id, Reached::Page(page.id), answered);
-            save(&writer, page.host_id, hostname, rows).await;
+            let time = times::now();
+            let said = entries(&rows, time);
+            if let Err(error) = errors.keep(&page.host_id, &said).await {
+                warn!(
+                    host_id = page.host_id,
+                    error = format!("{error:#}"),
+                    "saving what's going wrong reading a metrics page failed"
+                );
+            }
+            let command = WriterCommand::Save(NewSample {
+                host_id: page.host_id,
+                hostname,
+                time,
+                said: Said::Entries(said),
+            });
+            if writer.send(command).await.is_err() {
+                warn!("the metrics writer has stopped, so a page's metrics were dropped");
+            }
         })
     }
 }
@@ -477,24 +500,10 @@ async fn read(input: &MetricsPageInput) -> Vec<Value> {
     }
 }
 
-async fn save(
-    writer: &mpsc::Sender<WriterCommand>,
-    host_id: String,
-    hostname: String,
-    rows: Vec<Value>,
-) {
-    let sample = Sample {
-        time: times::now(),
-        metrics: BTreeMap::from([("openmetrics".to_string(), Value::Array(rows))]),
-    };
-    let command = WriterCommand::Save(NewSample::collected(host_id, hostname, sample));
-    if writer.send(command).await.is_err() {
-        warn!("the metrics writer has stopped, so a page's metrics were dropped");
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use maxnines_collectors::entries::testing::{said, time};
+
     use super::*;
 
     fn input() -> MetricsPageInput {
@@ -712,10 +721,10 @@ mod tests {
         assert!(check_names(&many).is_err());
     }
 
-    /// Saved, it would be a row with a total and no change, which nothing an agent
-    /// sends has.
+    /// A running total is said as the page gave it from the first read, as how
+    /// fast it's changing is worked out when it's read.
     #[test]
-    fn a_running_total_has_no_row_to_save_until_it_has_a_change() {
+    fn a_running_total_is_said_as_the_page_gave_it_from_the_first_read() {
         let page = MetricsPage {
             id: 1,
             host_id: "a".to_string(),
@@ -730,22 +739,35 @@ mod tests {
         };
         let reads = PageReads::default();
 
-        let (rows, answered) = reads.settle(&page, kept(100.0));
-        assert!(answered);
+        let of = |name: &str| name.to_string();
+        for jobs in [100.0, 130.0] {
+            let (rows, answered) = reads.settle(&page, kept(jobs));
+            assert!(answered);
+            assert_eq!(
+                said(&entries(&rows, time())),
+                [
+                    (of("openmetrics.up[db]"), json!(true)),
+                    (of("openmetrics.dropped[db]"), json!(0)),
+                    (of("openmetrics.total[db, jobs_total]"), json!(jobs)),
+                    (of("openmetrics.value[db, queue]"), json!(1.0)),
+                ]
+            );
+        }
+
+        // A page that doesn't answer is why none of it was read.
+        let down = vec![json!({ "name": "db", "up": 0, "error": "timed out" })];
+        let (rows, answered) = reads.settle(&page, down);
+        assert!(!answered);
+        let why = json!({ "error": "timed out" });
         assert_eq!(
-            rows,
+            said(&entries(&rows, time())),
             [
-                json!({ "name": "db", "up": 1, "dropped": 0 }),
-                json!({ "name": "db queue", "value": 1.0 }),
+                (of("openmetrics.up[db]"), json!(false)),
+                (of("openmetrics.dropped[db]"), why.clone()),
+                (of("openmetrics.value[db]"), why.clone()),
+                (of("openmetrics.total[db]"), why),
             ]
         );
-        // The total was still kept, so the next read has its change.
-        let (rows, _) = reads.settle(&page, kept(130.0));
-        assert_eq!(
-            rows[1],
-            json!({ "name": "db jobs_total", "change": 30.0, "change_total": 130.0 })
-        );
-        assert_eq!(rows.len(), 3);
     }
 
     #[test]
