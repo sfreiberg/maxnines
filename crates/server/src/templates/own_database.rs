@@ -3,8 +3,9 @@
 //! rows in the database, so no imported or own template, and no one's copy of a
 //! query, ever runs over the server's own connection. Each statement runs as any
 //! template's does, in a read-only transaction on a session that's read-only. Its
-//! series are on the server's own host, under [`INSTANCE`], and its templates'
-//! alerts, with any changes people made to them, apply as to any host.
+//! series are on the server's own host, under [`INSTANCE`], said as entries as an
+//! agent's are, and its templates' alerts, with any changes people made to them,
+//! apply as to any host.
 //!
 //! The account is the server's own, which has to be able to write, so what it may
 //! do beyond reading isn't reported, as it always could. To read MaxNines' database
@@ -14,14 +15,15 @@
 //! has no built-in template for its database's kind.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use maxnines_checks::Credentials;
 use maxnines_checks::databases as stats;
-use maxnines_checks::templates::reader::{Reader, Results};
-use maxnines_protocol::templates::work::{ACCOUNTS, TemplateWork};
+use maxnines_checks::templates::entries::ACCOUNT_METRICS;
+use maxnines_checks::templates::reader::Reader;
+use maxnines_protocol::templates::work::TemplateWork;
 use maxnines_protocol::templates::{Target, Template};
 use maxnines_protocol::{Check, CheckKind};
 use serde_json::{Map, Value};
@@ -31,11 +33,12 @@ use tokio::time::MissedTickBehavior;
 use tracing::warn;
 
 use super::agentless::{Saving, save_read};
-use super::values::{LastSent, QueryValues, worked_out};
-use super::work::database_work;
+use super::work::{database_work, no_longer_awaited};
+use crate::metric_errors::MetricErrors;
 use crate::models::Database;
 use crate::remote_checks::{LOCAL_HOST_ID, LOCAL_HOSTNAME};
 use crate::store::WriterCommand;
+use crate::times;
 
 /// What the server's own database is called on its host's charts.
 pub const INSTANCE: &str = "maxnines";
@@ -104,7 +107,12 @@ fn kind_of(scheme: &str) -> Option<(CheckKind, u16)> {
 
 /// Starts reading the server's own database, at `url`, if this server has any
 /// built-in templates for its kind, which nothing else ever changes.
-pub fn start(url: &str, database: Database, writer: mpsc::Sender<WriterCommand>) {
+pub fn start(
+    url: &str,
+    database: Database,
+    writer: mpsc::Sender<WriterCommand>,
+    errors: Arc<MetricErrors>,
+) {
     let Some((kind, _)) = url::Url::parse(url)
         .ok()
         .and_then(|parsed| kind_of(parsed.scheme()))
@@ -126,7 +134,7 @@ pub fn start(url: &str, database: Database, writer: mpsc::Sender<WriterCommand>)
         return;
     }
     match database_of(url) {
-        Ok(Some(own)) => spawn(templates, own, database, writer),
+        Ok(Some(own)) => spawn(templates, own, database, writer, errors),
         Ok(None) => {}
         Err(error) => warn!(
             error = format!("{error:#}"),
@@ -162,11 +170,12 @@ fn spawn(
     own: stats::Database,
     database: Database,
     writer: mpsc::Sender<WriterCommand>,
+    errors: Arc<MetricErrors>,
 ) {
     if templates.is_empty() {
         return;
     }
-    let mut reading = OwnReader::new(templates, own, database, writer);
+    let mut reading = OwnReader::new(templates, own, database, writer, errors);
     tokio::spawn(async move {
         let mut every = tokio::time::interval(EVERY);
         every.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -185,15 +194,15 @@ fn spawn(
 /// What reading the server's own database keeps between rounds.
 pub struct OwnReader {
     templates: Vec<Template>,
-    /// The metrics they work out with CEL, as they ship.
-    values: Vec<QueryValues>,
     own: stats::Database,
     database: Database,
     writer: mpsc::Sender<WriterCommand>,
+    /// What's going wrong reading each host, which what couldn't be read here
+    /// is kept in, under the server's own.
+    errors: Arc<MetricErrors>,
     reader: Reader,
-    results: Results,
+    /// What it reads now.
     sent: Mutex<Vec<TemplateWork>>,
-    last_sent: Mutex<LastSent>,
 }
 
 impl OwnReader {
@@ -202,35 +211,37 @@ impl OwnReader {
         own: stats::Database,
         database: Database,
         writer: mpsc::Sender<WriterCommand>,
+        errors: Arc<MetricErrors>,
     ) -> Self {
-        let reader = Reader::new();
         Self {
-            values: templates.iter().flat_map(worked_out).collect(),
             templates,
             own,
             database,
             writer,
-            results: reader.results(),
-            reader,
+            errors,
+            reader: Reader::new(),
             sent: Mutex::default(),
-            last_sent: Mutex::default(),
         }
     }
 
-    /// Saves what was read since last time, then says what to read next, each
+    /// Says what was read since last time, then says what to read next, each
     /// query every `every` unless it says.
     pub async fn read_once(&mut self, every: Duration) -> Result<()> {
-        let mut entries = self.results.take();
+        let time = times::now();
+        let mut entries = self.reader.read(time);
         // Its account is the server's, which always can do more than read.
-        entries.remove(ACCOUNTS);
+        entries.retain(|entry| !ACCOUNT_METRICS.contains(&entry.metric.as_str()));
+        let found = self.reader.found();
         let to = Saving {
             database: &self.database,
             writer: &self.writer,
+            errors: &self.errors,
             host_id: LOCAL_HOST_ID.to_string(),
             hostname: LOCAL_HOSTNAME.to_string(),
         };
-        save_read(entries, &self.sent, &self.last_sent, &self.values, to).await;
+        save_read(entries, found, &self.sent, time, to).await;
 
+        let made_at = times::now();
         let running = self.database.running_templates();
         let found: BTreeMap<String, Map<String, Value>> = self
             .database
@@ -241,6 +252,18 @@ impl OwnReader {
             .filter_map(|((id, _), values)| Some((running.get(id)?.template().key.clone(), values)))
             .collect();
         let work = work(&self.templates, &found);
+        // Why a metric waited for discovery is over once it no longer does, which
+        // no query that runs may ever say.
+        let over = {
+            let sent = self.sent.lock().unwrap_or_else(PoisonError::into_inner);
+            no_longer_awaited(&sent, &work, made_at)
+        };
+        if let Err(error) = self.errors.keep(LOCAL_HOST_ID, &over).await {
+            warn!(
+                error = format!("{error:#}"),
+                "saving that metrics no longer wait for discovery failed"
+            );
+        }
         let own = &self.own;
         self.reader
             .update(&work, every, &Handle::current(), |_| Ok(own.clone()));

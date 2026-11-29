@@ -4,11 +4,14 @@
 //! are for it, as long as the template is for the host too.
 //!
 //! It's worked out the same way as an agent's work, with the same limits, read
-//! with the same reader agents use, and what's read is saved as a sample from the
-//! check's host each time the check runs, after what discovery found is taken out
-//! and kept, and each template's `value` metrics are worked out, as for an agent's.
+//! with the same reader agents use, and what's read is said as entries from the
+//! check's host each time the check runs, as an agent says it: what couldn't be
+//! read is kept with what's going wrong on the host, and what discovery found is
+//! handed over apart and kept with the host. A template's `value` metrics are
+//! worked out when they're read, so nothing here works them out.
 //! What's read changes when templates, the checks or what discovery found change,
-//! and at least once a minute, for a change of the host's facts.
+//! and at least once a minute, for a change of the host's facts. When it changes,
+//! why a metric waited for discovery is over for each that no longer does.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,25 +19,22 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use maxnines_checks::databases::{self as stats, is_database};
-use maxnines_checks::templates::reader::{Reader, Results};
-use maxnines_protocol::Sample;
-use maxnines_protocol::templates::work::{
-    DISCOVERED, Discovered, ERRORS, TemplateErrors, TemplateWork,
-};
-use serde_json::{Map, Value};
+use maxnines_checks::templates::reader::Reader;
+use maxnines_protocol::entries::Entry;
+use maxnines_protocol::templates::work::{Discovered, TemplateWork};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tracing::warn;
 
 use super::hosts::{DatabaseKinds, RunningTemplates};
-use super::values::{LastSent, QueryValues, strip_queries, work_out};
-use super::work::{Discoveries, forget_unread, keep_read, keep_read_errors, work_for};
+use super::work::{Discoveries, forget_unread, keep_read, no_longer_awaited, work_for};
 use crate::facts::{FlatFacts, unflatten};
+use crate::metric_errors::MetricErrors;
 use crate::models::Database;
 use crate::remote_checks::RemoteCheck;
 use crate::rule_engine::Host;
-use crate::store::{NewSample, WriterCommand};
-use crate::times;
+use crate::store::{NewSample, Said, WriterCommand};
+use crate::times::{self, Timestamp};
 
 /// How long what's read is kept without being worked out again, so a change of a
 /// host's facts, which nothing else says, is seen.
@@ -46,11 +46,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// What one database check has read for templates.
 struct CheckReads {
-    reader: Reader,
+    /// Shared with the check's run, which asks it what it has read once the
+    /// check is done.
+    reader: Arc<Mutex<Reader>>,
     /// What it reads now.
     sent: Arc<Mutex<Vec<TemplateWork>>>,
-    /// When each series of a template's rows was last saved, for rates.
-    last_sent: Arc<Mutex<LastSent>>,
 }
 
 /// A check that reads a database's stats, as what it reads is worked out from.
@@ -86,10 +86,12 @@ pub struct AgentlessTemplates {
 impl AgentlessTemplates {
     /// Reads what templates have read through `checks`, those on `agentless`
     /// hosts, by ID, that read a database's stats, and stops what isn't read any
-    /// more.
+    /// more. When what a check reads changes, why a metric waited for discovery is
+    /// over, in `errors`, for each that no longer waits.
     pub async fn keep(
         &mut self,
         database: &Database,
+        errors: &MetricErrors,
         checks: &[RemoteCheck],
         agentless: &BTreeMap<String, String>,
     ) -> Result<()> {
@@ -133,7 +135,11 @@ impl AgentlessTemplates {
                 .as_ref()
                 .map(|worked| worked.checks.iter().map(|c| c.host_id.clone()).collect())
                 .unwrap_or_default();
+            let made_at = times::now();
             let work = work_out_all(database, &templates, &discoveries, &read, before).await?;
+            if let Some(before) = &self.worked {
+                end_awaited(errors, before, &work, made_at).await;
+            }
             self.worked = Some(Worked {
                 templates,
                 discoveries: here,
@@ -147,29 +153,34 @@ impl AgentlessTemplates {
         };
 
         let ids: BTreeSet<i64> = reading.iter().map(|check| check.id).collect();
-        self.checks.retain(|id, _| ids.contains(id));
         let runtime = Handle::current();
+        // A check that's still running shares its reader, which would otherwise
+        // go on reading until that run is done, and hand over what it read after
+        // the check stopped reading anything. So it's told to read nothing.
+        for (_, stopped) in self.checks.iter().filter(|(id, _)| !ids.contains(id)) {
+            let nowhere = |_: &str| Err(anyhow!("nothing is read"));
+            lock(&stopped.reader).update(&[], Duration::ZERO, &runtime, nowhere);
+            lock(&stopped.sent).clear();
+        }
+        self.checks.retain(|id, _| ids.contains(id));
         for check in reading {
             let work = worked.work.get(&check.id).cloned().unwrap_or_default();
             let reads = self.checks.entry(check.id).or_insert_with(|| CheckReads {
-                reader: Reader::new(),
+                reader: Arc::new(Mutex::new(Reader::new())),
                 sent: Arc::default(),
-                last_sent: Arc::default(),
             });
             // A login that can't be had now is down until it can.
-            reads
-                .reader
-                .update(&work, check.input.interval, &runtime, |_| {
-                    let credentials = check
-                        .input
-                        .sign_in
-                        .credentials()
-                        .map_err(|why| anyhow!(why))?;
-                    Ok(stats::Database {
-                        check: check.input.check.clone(),
-                        credentials: credentials.unwrap_or_default(),
-                    })
-                });
+            lock(&reads.reader).update(&work, check.input.interval, &runtime, |_| {
+                let credentials = check
+                    .input
+                    .sign_in
+                    .credentials()
+                    .map_err(|why| anyhow!(why))?;
+                Ok(stats::Database {
+                    check: check.input.check.clone(),
+                    credentials: credentials.unwrap_or_default(),
+                })
+            });
             *lock(&reads.sent) = work;
         }
         Ok(())
@@ -179,10 +190,39 @@ impl AgentlessTemplates {
     pub fn reads(&self, check_id: i64) -> Option<ReadSoFar> {
         let reads = self.checks.get(&check_id)?;
         Some(ReadSoFar {
-            results: reads.reader.results(),
+            reader: reads.reader.clone(),
             sent: reads.sent.clone(),
-            last_sent: reads.last_sent.clone(),
         })
+    }
+}
+
+/// Says why metrics waited for discovery is over, as of `made_at`, for each that
+/// what a check read `before` had waiting and `work`, what each reads now, by
+/// check ID, doesn't: one its template no longer reads, and every one of a
+/// template or check that isn't read any more.
+async fn end_awaited(
+    errors: &MetricErrors,
+    before: &Worked,
+    work: &HashMap<i64, Vec<TemplateWork>>,
+    made_at: Timestamp,
+) {
+    let mut over: BTreeMap<&str, Vec<Entry>> = BTreeMap::new();
+    for check in &before.checks {
+        let was = before.work.get(&check.id).map_or(&[][..], Vec::as_slice);
+        let is = work.get(&check.id).map_or(&[][..], Vec::as_slice);
+        let ended = no_longer_awaited(was, is, made_at);
+        if !ended.is_empty() {
+            over.entry(&check.host_id).or_default().extend(ended);
+        }
+    }
+    for (host_id, entries) in over {
+        if let Err(error) = errors.keep(host_id, &entries).await {
+            warn!(
+                host_id,
+                error = format!("{error:#}"),
+                "saving that metrics no longer wait for discovery failed"
+            );
+        }
     }
 }
 
@@ -238,109 +278,77 @@ async fn work_out_all(
 
 /// What one check has read for templates since it last ran.
 pub struct ReadSoFar {
-    results: Results,
+    reader: Arc<Mutex<Reader>>,
     sent: Arc<Mutex<Vec<TemplateWork>>>,
-    last_sent: Arc<Mutex<LastSent>>,
 }
 
 impl ReadSoFar {
-    /// Saves what's been read as a sample from the check's host, keeping what
-    /// discovery found apart, as an agent's sample would be.
+    /// Says what's been read as entries from the check's host, and keeps what
+    /// discovery found, as an agent hands them over.
     pub async fn save(self, to: Saving<'_>) {
-        let templates = to.database.running_templates();
-        let entries = self.results.take();
-        save_read(
-            entries,
-            &self.sent,
-            &self.last_sent,
-            templates.worked_out(),
-            to,
-        )
-        .await;
+        let time = times::now();
+        let (entries, found) = {
+            let reader = lock(&self.reader);
+            (reader.read(time), reader.found())
+        };
+        save_read(entries, found, &self.sent, time, to).await;
     }
 }
 
-/// Where what's read is saved: as samples from a host, by its ID and name.
+/// Where what's read is kept: as a host's, by its ID and name.
 pub struct Saving<'a> {
     pub database: &'a Database,
     pub writer: &'a mpsc::Sender<WriterCommand>,
+    pub errors: &'a MetricErrors,
     pub host_id: String,
     pub hostname: String,
 }
 
-/// Saves what's been read, as a sample's `entries`, from a host: what discovery
-/// found and what's going wrong for what's still read, by `sent`, are kept with the
-/// host, and the rest is
-/// saved as its metrics, with the `value` metrics of `values` worked out.
+/// Takes what's been read for a host's templates, handed over at `time`: what
+/// discovery `found`, for what's still read, by `sent`, is kept with the host,
+/// what couldn't be read is kept with what's going wrong on it, and what was
+/// read goes to the writer.
 pub async fn save_read(
-    entries: Map<String, Value>,
+    entries: Vec<Entry>,
+    mut found: Vec<Discovered>,
     sent: &Mutex<Vec<TemplateWork>>,
-    last_sent: &Mutex<LastSent>,
-    values: &[QueryValues],
+    time: Timestamp,
     to: Saving<'_>,
 ) {
-    if entries.is_empty() {
-        return;
-    }
     let Saving {
         database,
         writer,
+        errors,
         host_id,
         hostname,
     } = to;
-    let mut sample = Sample {
-        time: times::now(),
-        metrics: entries.into_iter().collect(),
-    };
-    if let Some(found) = sample.metrics.remove(DISCOVERED) {
-        match serde_json::from_value::<Vec<Discovered>>(found) {
-            Ok(mut found) => {
-                // Only for what's still read, as what's read may have changed.
-                keep_read(&mut found, &lock(sent));
-                if let Err(error) = database
-                    .save_discovered(&host_id, &found, sample.time)
-                    .await
-                {
-                    warn!(
-                        host_id,
-                        error = format!("{error:#}"),
-                        "saving what discovery found failed"
-                    );
-                }
-            }
-            Err(error) => warn!(host_id, %error, "skipping what discovery found"),
-        }
-    }
-    if let Some(said) = sample.metrics.remove(ERRORS) {
-        match serde_json::from_value::<Vec<TemplateErrors>>(said) {
-            Ok(mut said) => {
-                keep_read_errors(&mut said, &lock(sent));
-                if let Err(error) = database
-                    .save_template_errors(&host_id, &said, sample.time)
-                    .await
-                {
-                    warn!(
-                        host_id,
-                        error = format!("{error:#}"),
-                        "saving what's going wrong reading templates failed"
-                    );
-                }
-            }
-            Err(error) => warn!(host_id, %error, "skipping what's going wrong reading templates"),
-        }
-    }
-    if !values.is_empty() {
-        // A host with no agent has no facts of its own to work anything out from.
-        work_out(
-            &mut sample,
-            values,
-            &lock(sent),
-            &Value::Null,
-            &mut lock(last_sent),
+    // Only for what's still read, as what's read may have changed.
+    keep_read(&mut found, &lock(sent));
+    if !found.is_empty()
+        && let Err(error) = database.save_discovered(&host_id, &found, time).await
+    {
+        warn!(
+            host_id,
+            error = format!("{error:#}"),
+            "saving what discovery found failed"
         );
     }
-    strip_queries(&mut sample);
-    let command = WriterCommand::Save(NewSample::collected(host_id, hostname, sample));
+    if entries.is_empty() {
+        return;
+    }
+    if let Err(error) = errors.keep(&host_id, &entries).await {
+        warn!(
+            host_id,
+            error = format!("{error:#}"),
+            "saving what's going wrong reading templates failed"
+        );
+    }
+    let command = WriterCommand::Save(NewSample {
+        host_id,
+        hostname,
+        time,
+        said: Said::Entries(entries),
+    });
     if writer.send(command).await.is_err() {
         warn!("the metrics writer has stopped, so what templates read was dropped");
     }

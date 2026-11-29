@@ -1745,12 +1745,13 @@ async fn a_database_check_reads_what_templates_have_it_read() {
         );
     }
 
-    // What goes wrong is kept as an agent's is.
+    // What goes wrong is kept as an agent's is: on the metric the query would
+    // have read, under the database.
     let broken = loop {
-        let errors = database.template_errors(Some(&id), None).await.unwrap();
+        let errors = database.metric_errors(&id).await.unwrap();
         if let Some(error) = errors
             .into_iter()
-            .find(|error| error.part == "query broken")
+            .find(|error| error.metric == "pgt.missing")
         {
             break error;
         }
@@ -1759,23 +1760,101 @@ async fn a_database_check_reads_what_templates_have_it_read() {
         now += TimeDelta::seconds(11);
         run_due(&mut scheduler, now).await;
     };
-    assert_eq!(broken.database.as_deref(), Some("orders"));
+    assert_eq!(broken.series, ["orders"]);
     assert!(broken.message.contains("no_such_table"), "{broken:?}");
+    // And shown where the template runs, by the query that reads the metric.
+    let runs_path = format!("/api/v1/hosts/{id}/templates");
+    let (_, runs) = api(&server, "GET", &runs_path, &Value::Null).await;
+    assert_eq!(runs[0]["errors"][0]["part"], "query broken", "{runs}");
 
     // A check that doesn't read stats has nothing read, and what discovery found
-    // and what went wrong through it are forgotten.
+    // through it is forgotten. Nothing reads the broken query to say it's over,
+    // so it's no longer shown.
     let path = format!("/api/v1/remote-checks/{}", added["id"]);
     let (status, body) = api(&server, "PUT", &path, &check(false)).await;
     assert_eq!(status, 204, "{body}");
     run_due(&mut scheduler, now + TimeDelta::seconds(11)).await;
     assert!(database.discoveries(&id).await.unwrap().is_empty());
-    assert!(
-        database
-            .template_errors(Some(&id), None)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let (_, runs) = api(&server, "GET", &runs_path, &Value::Null).await;
+    assert_eq!(runs, json!([]));
+}
+
+/// A database that can't be reached has never been discovered, so the metrics
+/// that wait for discovery say why. Once the check no longer reads stats, nothing
+/// reads them to say that's over, so the server does. No database is needed, as
+/// what answers where the check looks isn't one.
+#[tokio::test]
+async fn why_metrics_waited_for_discovery_is_over_once_a_check_stops_reading_stats() {
+    let server = start().await;
+    let database = &server.state.database;
+    let template = crate::templates::load(
+        r#"template "pgt" {
+             name     = "PG test"
+             database = "postgres"
+             discover "server" {
+               sql = "SELECT current_setting('server_version') AS version"
+             }
+             query "activity" {
+               since = "10"
+               sql   = "SELECT count(*) AS sessions FROM pg_stat_activity"
+             }
+             query "always" {
+               sql = "SELECT 1 AS answered"
+             }
+           }"#,
+        &json!({}),
+        &crate::catalog::Catalog::built_in(),
+    )
+    .unwrap();
+    database
+        .import_template(&template, crate::times::now())
+        .await
+        .unwrap();
+    let id = add_host(&server, "orders-db").await;
+    let served = serve(None).await;
+    let check = |read_stats: bool| {
+        json!({
+            "host_id": id,
+            "check": {
+                "name": "orders", "kind": "postgres", "target": served.address,
+                "timeout_secs": 5,
+            },
+            "interval_secs": 10,
+            "username": "monitor",
+            "read_stats": read_stats,
+        })
+    };
+    let (status, added) = api(&server, "POST", "/api/v1/remote-checks", &check(true)).await;
+    assert_eq!(status, 201, "{added}");
+    let mut scheduler = check_scheduler(&server);
+
+    let wrong = || async {
+        let errors = database.metric_errors(&id).await.unwrap();
+        let metrics: Vec<String> = errors.into_iter().map(|error| error.metric).collect();
+        metrics
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut now = crate::times::now();
+    // What waits for discovery says why, and the query that needs none couldn't
+    // run either, each said as its own part of the reading finishes.
+    loop {
+        run_due(&mut scheduler, now).await;
+        let said = wrong().await;
+        if said == ["pgt.answered", "pgt.sessions"] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{said:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        now += TimeDelta::seconds(11);
+    }
+
+    let path = format!("/api/v1/remote-checks/{}", added["id"]);
+    let (status, body) = api(&server, "PUT", &path, &check(false)).await;
+    assert_eq!(status, 204, "{body}");
+    run_due(&mut scheduler, now + TimeDelta::seconds(11)).await;
+    // Why the one waited is over. What a query that ran said isn't ended by
+    // anything, as nothing reads it any more, and it's shown nowhere.
+    assert_eq!(wrong().await, ["pgt.answered"]);
 }
 
 /// Reads the throwaway PostgreSQL, named as `host:port username`, as the server's
@@ -1826,6 +1905,7 @@ async fn the_servers_own_database_is_read_with_its_templates_as_built() {
         own,
         database.clone(),
         server.state.writer.clone(),
+        server.state.metric_errors.clone(),
     );
 
     // On the server's host, which isn't one a person looks up by the API.

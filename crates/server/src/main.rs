@@ -535,7 +535,12 @@ async fn serve(path: &Path) -> Result<()> {
     .spawn();
     server_stats::spawn_recorder(state.clone());
     spawn_pending_clearing(state.clone());
-    templates::own_database::start(&database_url, state.database.clone(), state.writer.clone());
+    templates::own_database::start(
+        &database_url,
+        state.database.clone(),
+        state.writer.clone(),
+        state.metric_errors.clone(),
+    );
     // The server is always online to itself, so nothing reads it as missing.
     state
         .presence

@@ -562,7 +562,7 @@ impl Scheduler {
         // What templates read is kept apart, so a failure there holds up no checks.
         if let Err(error) = self
             .templates
-            .keep(&self.database, &checks, &agentless)
+            .keep(&self.database, &self.errors, &checks, &agentless)
             .await
         {
             warn!(
@@ -691,6 +691,7 @@ impl Scheduler {
                 let to = Saving {
                     database: &database,
                     writer: &writer,
+                    errors: &errors,
                     host_id: check.input.host_id.clone(),
                     hostname,
                 };
