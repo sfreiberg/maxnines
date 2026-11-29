@@ -20,6 +20,7 @@ use crate::channels::slack::{ACKNOWLEDGE_ACTION, SILENCE_HOUR_ACTION};
 use crate::metrics::{Metric, NewestReading};
 use crate::notifier::{Notice, Notifier, Senders};
 use crate::slack_actions::SlackActions;
+use crate::tests::entries::{entry, error, flag, lately, number, of_host, of_item, say, text};
 use crate::times::Timestamp;
 use hyper_util::client::legacy::connect::HttpConnector;
 use slack_morphism::SlackClient;
@@ -2329,41 +2330,23 @@ async fn a_stopped_process_alerts_from_what_an_agent_really_sends() {
         .await
         .unwrap();
 
-    let sample = |time: Timestamp, count: u64| {
-        AgentMessage::collected(Sample {
-            time,
-            metrics: BTreeMap::from([(
-                "processes".to_string(),
-                json!([
-                    { "name": "nginx", "count": count, "cpu_percent": 0.0, "memory_bytes": 0 },
-                    { "name": "sshd", "count": 0, "cpu_percent": 0.0, "memory_bytes": 0 },
-                ]),
-            )]),
-        })
-    };
-    let wait_for = |count: f64, after: Timestamp| {
-        let metrics = server.state.metrics.clone();
-        async move {
-            let metric = crate::metrics::find("process.count").unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                let rows = metrics.newest(&metric, crate::times::now()).await.unwrap();
-                if rows
-                    .iter()
-                    .any(|r| r.series == "nginx" && r.value == count && r.time >= after)
-                {
-                    return;
-                }
-                sleep(Duration::from_millis(10)).await;
-            }
-            panic!("the reading never arrived");
-        }
+    let sample = |secs_ago: i64, count: &str| {
+        use crate::tests::entries::{lately, number, of_item};
+        let time = lately(secs_ago);
+        let process = |count: &str| {
+            vec![
+                ("process.count", number(count)),
+                ("process.cpu", number("0.0")),
+                ("process.memory", number("0")),
+            ]
+        };
+        let mut said = of_item("nginx", time, process(count));
+        said.extend(of_item("sshd", time, process("0")));
+        said
     };
 
     let mut evaluator = evaluator(&server, crate::times::now() - MINUTE * 60);
-    let first = crate::times::now() - TimeDelta::seconds(2);
-    send(&mut client, &sample(first, 2)).await;
-    wait_for(2.0, first).await;
+    say(&mut client, sample(2, "2")).await;
     evaluator.evaluate(crate::times::now()).await.unwrap();
     assert!(
         server
@@ -2375,9 +2358,7 @@ async fn a_stopped_process_alerts_from_what_an_agent_really_sends() {
             .is_empty()
     );
 
-    let second = crate::times::now() - TimeDelta::seconds(1);
-    send(&mut client, &sample(second, 0)).await;
-    wait_for(0.0, second).await;
+    say(&mut client, sample(1, "0")).await;
     evaluator.evaluate(crate::times::now()).await.unwrap();
 
     let open = server.state.database.open_alerts().await.unwrap();
@@ -2392,29 +2373,12 @@ async fn process_charts_only_appear_for_agents_that_report_processes() {
 
     let watching = identity();
     let mut client = server.connect_approved(&watching, "web-2").await;
-    let time = crate::times::now() - TimeDelta::seconds(1);
-    let sample = AgentMessage::collected(Sample {
-        time,
-        metrics: BTreeMap::from([(
-            "processes".to_string(),
-            json!([{ "name": "nginx", "count": 2, "cpu_percent": 1.0, "memory_bytes": 1024 }]),
-        )]),
-    });
-    send(&mut client, &sample).await;
-
-    let metric = crate::metrics::find("process.count").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while server
-        .state
-        .metrics
-        .newest(&metric, crate::times::now())
-        .await
-        .unwrap()
-        .is_empty()
-    {
-        assert!(Instant::now() < deadline, "the sample never arrived");
-        sleep(Duration::from_millis(10)).await;
-    }
+    let read = vec![
+        ("process.count", number("2")),
+        ("process.cpu", number("1.0")),
+        ("process.memory", number("1024")),
+    ];
+    say(&mut client, of_item("nginx", lately(1), read)).await;
 
     let mut browser = Browser::default();
     let page = browser
@@ -2436,29 +2400,15 @@ async fn a_metric_for_alerts_only_gets_no_chart_but_can_still_be_read() {
     let server = start_with_metrics().await;
     let host = identity();
     let mut client = server.connect_approved(&host, "web-1").await;
-    let time = crate::times::now() - TimeDelta::seconds(1);
-    let sample = AgentMessage::collected(Sample {
-        time,
-        metrics: BTreeMap::from([(
-            "network".to_string(),
-            json!({ "en0": { "received_bytes": 0, "transmitted_bytes": 0, "link_up": 1 } }),
-        )]),
-    });
-    send(&mut client, &sample).await;
-
+    let read = vec![
+        ("network.received", number("0")),
+        ("network.transmitted", number("0")),
+        ("network.link", flag(true)),
+    ];
+    say(&mut client, of_item("en0", lately(1), read)).await;
     let metric = crate::metrics::find("network.link").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while server
-        .state
-        .metrics
-        .newest(&metric, crate::times::now())
-        .await
-        .unwrap()
-        .is_empty()
-    {
-        assert!(Instant::now() < deadline, "the sample never arrived");
-        sleep(Duration::from_millis(10)).await;
-    }
+    let newest = server.state.metrics.newest(&metric, crate::times::now());
+    assert_eq!(newest.await.unwrap().len(), 1, "it can still be read");
 
     let page = Browser::default()
         .get(&server, &format!("/hosts/{}/metrics", host.id()))
@@ -2471,41 +2421,40 @@ async fn an_hosts_page_shows_how_its_checks_last_went() {
     let server = start_with_metrics().await;
     let host = identity();
     let mut client = server.connect_approved(&host, "web-1").await;
-    let time = crate::times::now() - TimeDelta::seconds(1);
-    let sample = AgentMessage::collected(Sample {
+    let script = "<script>alert(1)</script>";
+    server
+        .tell_to_read(json!({ "checks": { "checks": [
+            { "name": "site", "kind": "http", "target": "https://example.com" },
+            { "name": script, "kind": "tcp", "target": "localhost:5432" },
+        ] } }))
+        .await;
+    let time = lately(1);
+    let mut said = of_item(
+        "site",
         time,
-        metrics: BTreeMap::from([(
-            "checks".to_string(),
-            json!([
-                {
-                    "name": "site", "kind": "http", "up": 1, "response_secs": 0.1205,
-                    "first_byte_secs": 0.08025, "status": 200, "protocol": "HTTP/2.0",
-                    "tls_version": "TLS 1.3", "cert_days_left": 42,
-                },
-                {
-                    "name": "<script>alert(1)</script>", "kind": "tcp", "up": 0,
-                    "error": "<b>couldn't connect</b>",
-                },
-                { "kind": "tcp", "up": "not a name, so this row is skipped" },
-                7,
-            ]),
-        )]),
-    });
-    send(&mut client, &sample).await;
-
-    let metric = crate::metrics::find("check.up").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while server
-        .state
-        .metrics
-        .newest(&metric, crate::times::now())
-        .await
-        .unwrap()
-        .is_empty()
-    {
-        assert!(Instant::now() < deadline, "the sample never arrived");
-        sleep(Duration::from_millis(10)).await;
-    }
+        vec![
+            ("check.kind", text("http")),
+            ("check.up", flag(true)),
+            ("check.error", Reading::Nothing),
+            ("check.response", number("0.1205")),
+            ("check.first_byte", number("0.08025")),
+            ("check.status", number("200")),
+            ("check.protocol", text("HTTP/2.0")),
+            ("check.tls_version", text("TLS 1.3")),
+            ("check.cert_days", number("42")),
+        ],
+    );
+    said.extend(of_item(
+        script,
+        time,
+        vec![
+            ("check.kind", text("tcp")),
+            ("check.up", flag(false)),
+            ("check.error", text("<b>couldn't connect</b>")),
+            ("check.response", Reading::Nothing),
+        ],
+    ));
+    say(&mut client, said).await;
 
     let page = Browser::default()
         .get(&server, &format!("/hosts/{}/metrics", host.id()))
@@ -2524,35 +2473,24 @@ async fn an_hosts_page_shows_its_custom_metrics_without_trusting_them() {
     let server = start_with_metrics().await;
     let host = identity();
     let mut client = server.connect_approved(&host, "web-1").await;
-    let sample = AgentMessage::collected(Sample {
-        time: (crate::times::now() - TimeDelta::seconds(1)),
-        metrics: BTreeMap::from([(
-            "custom".to_string(),
-            json!([
-                { "name": "queue", "ok": 1, "value": 12.5 },
-                { "name": "many", "ok": 1 },
-                { "name": "many.depth", "value": 3 },
-                { "name": "<script>alert(1)</script>", "ok": 0, "error": "<b>timed out</b>" },
-                { "ok": 1, "value": 9 },
-                "nonsense",
-            ]),
-        )]),
-    });
-    send(&mut client, &sample).await;
-
-    let metric = crate::metrics::find("custom.ok").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while server
-        .state
-        .metrics
-        .newest(&metric, crate::times::now())
-        .await
-        .unwrap()
-        .is_empty()
-    {
-        assert!(Instant::now() < deadline, "the sample never arrived");
-        sleep(Duration::from_millis(10)).await;
-    }
+    let script = "<script>alert(1)</script>";
+    server
+        .tell_to_read(json!({ "custom": { "names": ["queue", "many", script] } }))
+        .await;
+    let time = lately(1);
+    say(
+        &mut client,
+        vec![
+            entry("custom.ok", &["queue"], time, flag(true)),
+            entry("custom.value", &["queue"], time, number("12.5")),
+            entry("custom.ok", &["many"], time, flag(true)),
+            entry("custom.value", &["many", "depth"], time, number("3")),
+            entry("custom.ok", &[script], time, flag(false)),
+            entry("custom.value", &[script], time, error("<b>timed out</b>")),
+        ],
+    )
+    .await;
+    server.wait_for_error_count(&host, 1).await;
 
     let page = Browser::default()
         .get(&server, &format!("/hosts/{}/metrics", host.id()))
@@ -2571,45 +2509,49 @@ async fn a_windows_hosts_page_shows_its_performance_counters() {
     let server = start_with_metrics().await;
     let host = identity();
     let mut client = server.connect_approved(&host, "win-1").await;
-    let sample = AgentMessage::collected(Sample {
-        time: (crate::times::now() - TimeDelta::seconds(1)),
-        metrics: BTreeMap::from([(
-            "counters".to_string(),
-            json!([
-                { "name": r"\Memory\Available MBytes", "ok": 1, "value": 2048.0 },
-                { "name": r"\PhysicalDisk(*)\Disk Reads/sec", "ok": 1 },
-                { "name": r"\PhysicalDisk(0 C:)\Disk Reads/sec", "value": 7.5 },
-                { "name": r"\No Such\Thing", "ok": 0, "error": "not found on this machine" },
-            ]),
-        )]),
-    });
-    send(&mut client, &sample).await;
+    let (memory, disks, missing) = (
+        r"\Memory\Available MBytes",
+        r"\PhysicalDisk(*)\Disk Reads/sec",
+        r"\No Such\Thing",
+    );
+    server
+        .tell_to_read(json!({ "counters": { "names": [memory, disks, missing] } }))
+        .await;
+    let time = lately(1);
+    say(
+        &mut client,
+        vec![
+            entry("counter.ok", &[memory], time, flag(true)),
+            entry("counter.value", &[memory], time, number("2048.0")),
+            entry("counter.ok", &[disks], time, flag(true)),
+            entry("counter.value", &[disks, "0 C:"], time, number("7.5")),
+            entry("counter.ok", &[missing], time, flag(false)),
+            entry(
+                "counter.value",
+                &[missing],
+                time,
+                error("not found on this machine"),
+            ),
+        ],
+    )
+    .await;
+    server.wait_for_error_count(&host, 1).await;
 
     let metric = crate::metrics::find("counter.value").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let newest = loop {
-        let newest = server
-            .state
-            .metrics
-            .newest(&metric, crate::times::now())
-            .await
-            .unwrap();
-        if !newest.is_empty() {
-            break newest;
-        }
-        assert!(Instant::now() < deadline, "the sample never arrived");
-        sleep(Duration::from_millis(10)).await;
-    };
+    let newest = server.state.metrics.newest(&metric, crate::times::now());
+    let newest = newest.await.unwrap();
     let mut series: Vec<&str> = newest
         .iter()
         .map(|reading| reading.series.as_str())
         .collect();
     series.sort_unstable();
+    // Each instance of a counter with a wildcard is the counter and then the
+    // instance.
     assert_eq!(
         series,
         [
-            r"\Memory\Available MBytes",
-            r"\PhysicalDisk(0 C:)\Disk Reads/sec"
+            crate::metrics::series_name([memory]),
+            crate::metrics::series_name([disks, "0 C:"]),
         ]
     );
 
@@ -3210,11 +3152,8 @@ async fn an_agent_whose_samples_are_all_refused_alerts_until_they_are_stored_aga
 
     // An agent that sends what the server reads is stored, and that ends it.
     let taken = connected + MINUTE * 6;
-    let sample = AgentMessage::collected(Sample {
-        time: taken,
-        metrics: BTreeMap::from([("cpu".to_string(), json!({ "usage_percent": 5.0 }))]),
-    });
-    send(&mut client, &sample).await;
+    let read = vec![entry("cpu.usage", &[], taken, number("5.0"))];
+    send(&mut client, &crate::tests::entries::entries(taken, read)).await;
     loop {
         if let ServerMessage::Ack { time } = read_server_message(&mut client).await {
             assert_eq!(time, taken);
@@ -9561,20 +9500,13 @@ mod pages {
         let server = start_with_metrics().await;
         let host = identity();
         let mut client = server.connect_approved(&host, "web-1").await;
-        let sample = AgentMessage::collected(Sample {
-            time: crate::times::now() - TimeDelta::seconds(1),
-            metrics: BTreeMap::from([
-                (
-                    "host".to_string(),
-                    json!({ "uptime_secs": 4_603_242, "boot_time_secs": 1 }),
-                ),
-                (
-                    "agent".to_string(),
-                    json!({ "uptime_secs": 7_260, "memory_bytes": 9_000_000, "cpu_percent": 0.1 }),
-                ),
-            ]),
-        });
-        send(&mut client, &sample).await;
+        let read = vec![
+            ("host.uptime", number("4603242")),
+            ("agent.uptime", number("7260")),
+            ("agent.memory", number("9000000")),
+            ("agent.cpu", number("0.1")),
+        ];
+        say(&mut client, of_host(lately(1), read)).await;
         let facts = FlatFacts::from([
             ("os.name".to_string(), json!("Ubuntu")),
             ("os.version".to_string(), json!("24.04")),
@@ -9596,18 +9528,15 @@ mod pages {
         server.state.database.fire_alert(&new, &[]).await.unwrap();
 
         let metric = crate::metrics::find("host.uptime").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while server
-            .state
-            .metrics
-            .newest(&metric, crate::times::now())
-            .await
-            .unwrap()
-            .is_empty()
-        {
-            assert!(Instant::now() < deadline, "the sample never arrived");
-            sleep(Duration::from_millis(10)).await;
-        }
+        assert!(
+            !server
+                .state
+                .metrics
+                .newest(&metric, crate::times::now())
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         let page = Browser::default()
             .get(&server, &format!("/hosts/{}", host.id()))
@@ -9642,25 +9571,22 @@ mod pages {
             .create_alert_rule(&rule)
             .await
             .unwrap();
-        let sample = AgentMessage::collected(Sample {
-            time: crate::times::now() - TimeDelta::seconds(1),
-            metrics: BTreeMap::from([("host".to_string(), json!({ "uptime_secs": 90 }))]),
-        });
-        send(&mut client, &sample).await;
+        say(
+            &mut client,
+            of_host(lately(1), vec![("host.uptime", number("90"))]),
+        )
+        .await;
 
         let metric = crate::metrics::find("host.uptime").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while server
-            .state
-            .metrics
-            .newest(&metric, crate::times::now())
-            .await
-            .unwrap()
-            .is_empty()
-        {
-            assert!(Instant::now() < deadline, "the sample never arrived");
-            sleep(Duration::from_millis(10)).await;
-        }
+        assert!(
+            !server
+                .state
+                .metrics
+                .newest(&metric, crate::times::now())
+                .await
+                .unwrap()
+                .is_empty()
+        );
         evaluator(&server, crate::times::now() - MINUTE * 60)
             .evaluate(crate::times::now())
             .await
@@ -9687,25 +9613,22 @@ mod pages {
             .create_alert_rule(&rule)
             .await
             .unwrap();
-        let sample = AgentMessage::collected(Sample {
-            time: crate::times::now() - TimeDelta::seconds(1),
-            metrics: BTreeMap::from([("agent".to_string(), json!({ "uptime_secs": 90 }))]),
-        });
-        send(&mut client, &sample).await;
+        say(
+            &mut client,
+            of_host(lately(1), vec![("agent.uptime", number("90"))]),
+        )
+        .await;
 
         let metric = crate::metrics::find("agent.uptime").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while server
-            .state
-            .metrics
-            .newest(&metric, crate::times::now())
-            .await
-            .unwrap()
-            .is_empty()
-        {
-            assert!(Instant::now() < deadline, "the sample never arrived");
-            sleep(Duration::from_millis(10)).await;
-        }
+        assert!(
+            !server
+                .state
+                .metrics
+                .newest(&metric, crate::times::now())
+                .await
+                .unwrap()
+                .is_empty()
+        );
         evaluator(&server, crate::times::now() - MINUTE * 60)
             .evaluate(crate::times::now())
             .await
