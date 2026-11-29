@@ -180,21 +180,6 @@ impl Entries {
         }
     }
 
-    /// Each item of a list as a series under what its `name` field says: every
-    /// metric, read from its field of the item. An item with no name isn't a
-    /// series, so it's left out.
-    pub fn items(&mut self, items: &Value, name: &str, fields: &[(&str, &str)]) {
-        let items = items.as_array().map(Vec::as_slice).unwrap_or_default();
-        for item in items {
-            let Some(series) = item.get(name).and_then(Value::as_str) else {
-                continue;
-            };
-            for (metric, field) in fields {
-                self.read(metric, &[series], at(item, field));
-            }
-        }
-    }
-
     /// An entry for a series named by an item's name, or by nothing. An item with
     /// an empty name can't be told from the others, so it has no entry.
     fn put(&mut self, metric: &str, series: &[&str], reading: Reading) {
@@ -306,26 +291,6 @@ pub mod values {
     }
 }
 
-/// Every metric of a table of metrics and the fields they're read from, after the
-/// ones said or worked out apart from it. `METRICS` has to be how many that is.
-pub const fn metrics_of<const METRICS: usize>(
-    first: &[&'static str],
-    fields: &[(&'static str, &'static str)],
-) -> [&'static str; METRICS] {
-    assert!(first.len() + fields.len() == METRICS);
-    let mut metrics = [""; METRICS];
-    let mut at = 0;
-    while at < METRICS {
-        metrics[at] = if at < first.len() {
-            first[at]
-        } else {
-            fields[at - first.len()].0
-        };
-        at += 1;
-    }
-    metrics
-}
-
 /// A template's metric for one of the columns or counters it reads,
 /// `<its key>.<name>`, or nothing for a name that can't be a metric's, which has
 /// no entries.
@@ -340,11 +305,6 @@ pub fn template_metric(template: &str, name: &str) -> Option<String> {
         "what a template reads can't be a metric's name, so it has no entry"
     );
     None
-}
-
-/// Metric names as a collector says them.
-pub fn names(metrics: &[&str]) -> Vec<String> {
-    metrics.iter().map(|metric| metric.to_string()).collect()
 }
 
 /// What's at a path of names joined by dots in a collector's output, or null where
@@ -691,16 +651,12 @@ mod tests {
             "described"
         }
 
-        fn collect(&mut self) -> anyhow::Result<Value> {
-            Ok(Value::Null)
-        }
-
         fn descriptions(&self) -> &'static [Description] {
             &DESCRIBED
         }
 
-        fn entries(&self, _: &Value, _: DateTime<Utc>) -> Vec<Entry> {
-            self.0.clone()
+        fn read(&mut self, _: DateTime<Utc>) -> anyhow::Result<Vec<Entry>> {
+            Ok(self.0.clone())
         }
     }
 
@@ -931,44 +887,6 @@ mod tests {
                 ("a.size[x]".to_string(), Value::Null),
             ]
         );
-    }
-
-    #[test]
-    fn each_named_item_of_a_list_is_a_series_of_every_metric() {
-        const FIELDS: [(&str, &str); 2] = [("a.heat", "celsius"), ("a.limit", "limit.high")];
-        const METRICS: [&str; 3] = metrics_of(&["a.share"], &FIELDS);
-        assert_eq!(METRICS, ["a.share", "a.heat", "a.limit"]);
-        assert_eq!(names(&METRICS), ["a.share", "a.heat", "a.limit"]);
-
-        let items = json!([
-            { "label": "core", "celsius": 40, "limit": { "high": 90 } },
-            { "celsius": 50 },
-            { "label": "", "celsius": 55 },
-            { "label": "core", "celsius": 60 },
-            { "label": "board", "celsius": 30 },
-        ]);
-        let mut entries = Entries::undescribed(time());
-        entries.items(&items, "label", &FIELDS);
-        entries.fill(&METRICS);
-        assert_eq!(
-            said(&entries.done()),
-            [
-                ("a.heat[core]".to_string(), json!(40)),
-                ("a.limit[core]".to_string(), json!(90)),
-                ("a.heat[board]".to_string(), json!(30)),
-                ("a.limit[board]".to_string(), Value::Null),
-                ("a.share".to_string(), Value::Null),
-            ]
-        );
-
-        for none in [json!([]), Value::Null, json!({ "label": "core" })] {
-            let mut entries = Entries::undescribed(time());
-            entries.items(&none, "label", &FIELDS);
-            entries.fill(&METRICS);
-            let said = said(&entries.done());
-            assert_eq!(said.len(), 3, "{none}");
-            assert!(said.iter().all(|(_, value)| value.is_null()), "{none}");
-        }
     }
 
     #[test]

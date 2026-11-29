@@ -698,9 +698,8 @@ mod tests {
             ),
         };
         assert_eq!(collector.background.newest(), [Some(known.clone())]);
-        let broke = read_after_breaking(&mut collector, |_, time| {
-            Software::Nginx.entries(&known, time)
-        });
+        let broke =
+            read_after_breaking(&mut collector, |time| Software::Nginx.entries(&known, time));
         every_metric_has_an_entry(&collector, &broke);
         assert_eq!(
             broke[0].reading,

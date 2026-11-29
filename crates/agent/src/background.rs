@@ -21,7 +21,6 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
 use maxnines_protocol::entries::Entry;
-use serde_json::Value;
 use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at, timeout};
@@ -190,7 +189,7 @@ struct Round<T> {
 /// one's newest result, which is whatever its collector makes of what a round
 /// found. It stops when dropped, which happens whenever the agent's config
 /// changes.
-pub struct Background<T = Value> {
+pub struct Background<T> {
     results: Arc<Mutex<Vec<Kept<T>>>>,
     tasks: Vec<AbortHandle>,
 }
@@ -559,12 +558,12 @@ pub mod testing {
     /// speaks only for the item's own series.
     pub fn read_after_breaking(
         collector: &mut dyn maxnines_collectors::Collector,
-        known: impl FnOnce(&dyn maxnines_collectors::Collector, DateTime<Utc>) -> Vec<Entry>,
+        known: impl FnOnce(DateTime<Utc>) -> Vec<Entry>,
     ) -> Vec<Entry> {
         let asked = DateTime::UNIX_EPOCH;
         let read = collector.read(asked).unwrap();
         assert_eq!(collector.read(asked).unwrap(), []);
-        let before = known(collector, read[0].time);
+        let before = known(read[0].time);
         assert!(!before.is_empty());
         assert!(read.starts_with(&before), "{read:?}");
         let broke = read[before.len()..].to_vec();
@@ -599,7 +598,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use maxnines_protocol::entries::{EntryValue, Reading};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
 

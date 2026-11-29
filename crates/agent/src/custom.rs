@@ -533,7 +533,7 @@ mod tests {
             background: Background::unpublished_after(known.clone(), broke),
         };
         assert_eq!(collector.background.newest(), [Some(known.clone())]);
-        let broke = read_after_breaking(&mut collector, |_, time| measured_entries(&known, time));
+        let broke = read_after_breaking(&mut collector, |time| measured_entries(&known, time));
         every_metric_has_an_entry(&collector, &broke);
         assert_eq!(broke.len(), 2);
         assert_eq!(

@@ -472,7 +472,7 @@ mod tests {
             background: Background::unpublished_after(known.clone(), broke),
         };
         assert_eq!(collector.background.newest(), [Some(known.clone())]);
-        let broke = read_after_breaking(&mut collector, |_, time| {
+        let broke = read_after_breaking(&mut collector, |time| {
             maxnines_checks::openmetrics::entries(&known, time)
         });
         every_metric_has_an_entry(&collector, &broke);

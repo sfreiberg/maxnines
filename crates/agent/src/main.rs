@@ -991,20 +991,11 @@ mod tests {
         Reading::Error(why.to_string())
     }
 
-    /// The agent only reads, which is all these do.
-    fn never_collected() -> Result<Value> {
-        unreachable!("the agent only reads")
-    }
-
     struct Working;
 
     impl Collector for Working {
         fn name(&self) -> &'static str {
             "working"
-        }
-
-        fn collect(&mut self) -> Result<Value> {
-            never_collected()
         }
 
         fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
@@ -1019,10 +1010,6 @@ mod tests {
             "nothing-yet"
         }
 
-        fn collect(&mut self) -> Result<Value> {
-            never_collected()
-        }
-
         fn read(&mut self, _: DateTime<Utc>) -> Result<Vec<Entry>> {
             Ok(Vec::new())
         }
@@ -1033,10 +1020,6 @@ mod tests {
     impl Collector for Panicking {
         fn name(&self) -> &'static str {
             "panicking"
-        }
-
-        fn collect(&mut self) -> Result<Value> {
-            never_collected()
         }
 
         fn metrics(&self) -> Vec<String> {
@@ -1055,10 +1038,6 @@ mod tests {
             "failing"
         }
 
-        fn collect(&mut self) -> Result<Value> {
-            never_collected()
-        }
-
         fn metrics(&self) -> Vec<String> {
             vec!["failing.one".to_string(), "failing.two".to_string()]
         }
@@ -1075,10 +1054,6 @@ mod tests {
     impl Collector for Counting {
         fn name(&self) -> &'static str {
             "counting"
-        }
-
-        fn collect(&mut self) -> Result<Value> {
-            never_collected()
         }
 
         fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
@@ -1117,10 +1092,6 @@ mod tests {
     impl Collector for OnItsOwn {
         fn name(&self) -> &'static str {
             "on-its-own"
-        }
-
-        fn collect(&mut self) -> Result<Value> {
-            never_collected()
         }
 
         fn reads_on_its_own(&self) -> bool {
@@ -1555,10 +1526,6 @@ mod tests {
     impl Collector for Stuck {
         fn name(&self) -> &'static str {
             "stuck"
-        }
-
-        fn collect(&mut self) -> Result<Value> {
-            never_collected()
         }
 
         fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {

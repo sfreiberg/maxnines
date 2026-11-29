@@ -10086,24 +10086,19 @@ mod server_page {
             "cpu"
         }
 
-        fn collect(&mut self) -> anyhow::Result<Value> {
-            match self.0 {
-                Ok(usage) => Ok(json!({ "usage_percent": usage })),
-                Err(why) => anyhow::bail!(why),
-            }
-        }
-
         fn metrics(&self) -> Vec<String> {
             vec!["cpu.usage".to_string(), "cpu.load".to_string()]
         }
 
-        fn entries(
-            &self,
-            output: &Value,
+        fn read(
+            &mut self,
             time: Timestamp,
-        ) -> Vec<maxnines_protocol::entries::Entry> {
-            let usage = output["usage_percent"].to_string();
-            vec![
+        ) -> anyhow::Result<Vec<maxnines_protocol::entries::Entry>> {
+            let usage = match self.0 {
+                Ok(usage) => json!(usage).to_string(),
+                Err(why) => anyhow::bail!(why),
+            };
+            Ok(vec![
                 super::entries::entry("cpu.usage", &[], time, super::entries::number(&usage)),
                 super::entries::entry(
                     "cpu.load",
@@ -10111,7 +10106,7 @@ mod server_page {
                     time,
                     maxnines_protocol::entries::Reading::Nothing,
                 ),
-            ]
+            ])
         }
     }
 

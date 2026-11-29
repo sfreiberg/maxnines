@@ -392,7 +392,7 @@ mod tests {
             ),
         };
         assert_eq!(collector.background.newest(), [Some(known.clone())]);
-        let broke = read_after_breaking(&mut collector, |_, time| result_entries(&known, time));
+        let broke = read_after_breaking(&mut collector, |time| result_entries(&known, time));
         every_entry_is_for_its_metrics(&collector, &broke);
         // The metrics of its kind, as the run before said, each under its name.
         let metrics = |read: &[Entry]| -> Vec<String> {

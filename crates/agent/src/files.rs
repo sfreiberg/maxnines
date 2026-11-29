@@ -350,7 +350,7 @@ mod tests {
             background: Background::unpublished_after(known.clone(), panicked("/srv/nope")),
         };
         assert_eq!(collector.background.newest(), [Some(known.clone())]);
-        let broke = read_after_breaking(&mut collector, |_, time| look_entries(&known, time));
+        let broke = read_after_breaking(&mut collector, |time| look_entries(&known, time));
         every_entry_is_for_its_metrics(&collector, &broke);
         assert_eq!(broke.len(), FILE_METRICS.len());
         for metric in FILE_METRICS {
