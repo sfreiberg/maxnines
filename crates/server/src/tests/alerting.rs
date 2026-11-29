@@ -39,10 +39,11 @@ struct Script {
     /// Readings for one metric in particular, where every other has `readings`.
     by_metric: Arc<Mutex<BTreeMap<String, Vec<NewestReading>>>>,
     trends: Arc<Mutex<Vec<crate::metrics::Trend>>>,
-    /// What each collector last sent, by its name.
-    outputs: Arc<Mutex<BTreeMap<String, serde_json::Value>>>,
-    /// When each host's newest current sample was taken.
-    last_samples: Arc<Mutex<Vec<crate::metrics::LastSample>>>,
+    /// What each series of a metric was last read as, of every metric not read
+    /// as a number, such as what state a service is in.
+    current: Arc<Mutex<Vec<crate::store::Current>>>,
+    /// When each host last said anything, or nothing to go by its readings.
+    last_reports: Arc<Mutex<Option<Vec<crate::metrics::LastSample>>>>,
     broken: Arc<Mutex<bool>>,
 }
 
@@ -57,40 +58,87 @@ impl Script {
         by_metric.insert(metric.to_string(), readings);
     }
 
-    fn set_output(&self, collector: &str, output: serde_json::Value) {
-        let mut outputs = self.outputs.lock().unwrap();
-        outputs.insert(collector.to_string(), output);
+    /// What's current of metrics that aren't numbers, in place of what was.
+    fn set_current(&self, current: Vec<crate::store::Current>) {
+        *self.current.lock().unwrap() = current;
     }
 
     fn set_broken(&self, broken: bool) {
         *self.broken.lock().unwrap() = broken;
     }
 
-    /// Says `host_id` sent a sample taken at `time`, or nothing still current.
+    /// Says `host_id` last said anything at `time`, or has said nothing, whatever
+    /// its readings say.
     fn set_last_sample(&self, host_id: &str, time: Option<Timestamp>) {
         let samples = time.map(|time| crate::metrics::LastSample {
             host_id: host_id.to_string(),
             time,
         });
-        *self.last_samples.lock().unwrap() = samples.into_iter().collect();
+        *self.last_reports.lock().unwrap() = Some(samples.into_iter().collect());
     }
 }
 
 impl MetricsReader for Script {
-    fn last_reports(&self, _until: Timestamp) -> anyhow::Result<Vec<crate::metrics::LastSample>> {
-        Ok(Vec::new())
+    /// What [`Script::set_last_sample`] said, or else when each host's newest
+    /// reading was read, as a store has it.
+    fn last_reports(&self, until: Timestamp) -> anyhow::Result<Vec<crate::metrics::LastSample>> {
+        if *self.broken.lock().unwrap() {
+            anyhow::bail!("deliberate test failure");
+        }
+        if let Some(last) = self.last_reports.lock().unwrap().clone() {
+            return Ok(last);
+        }
+        let mut newest: BTreeMap<String, Timestamp> = BTreeMap::new();
+        let readings = self.readings.lock().unwrap().clone();
+        let by_metric = self.by_metric.lock().unwrap().clone();
+        let read = readings
+            .into_iter()
+            .chain(by_metric.into_values().flatten());
+        for reading in read.filter(|reading| reading.time <= until) {
+            let time = newest.entry(reading.host_id).or_insert(reading.time);
+            *time = (*time).max(reading.time);
+        }
+        Ok(newest
+            .into_iter()
+            .map(|(host_id, time)| crate::metrics::LastSample { host_id, time })
+            .collect())
     }
 
     fn said_as_entries(&self, _metric: &crate::metrics::Metric) -> anyhow::Result<bool> {
-        Ok(false)
+        Ok(true)
     }
 
     fn current(
         &self,
-        _host_id: &str,
-        _metrics: &[&crate::metrics::Metric],
+        host_id: &str,
+        metrics: &[&crate::metrics::Metric],
     ) -> anyhow::Result<Vec<crate::store::Current>> {
-        Ok(Vec::new())
+        let current = self.current.lock().unwrap().clone();
+        let of_these = |current: &crate::store::Current| {
+            metrics.iter().any(|metric| metric.name == current.metric)
+        };
+        // The readings are what's current of every other metric.
+        let readings = self.readings.lock().unwrap().clone();
+        let by_metric = self.by_metric.lock().unwrap().clone();
+        let mut numbers = Vec::new();
+        let others = metrics
+            .iter()
+            .filter(|metric| !current.iter().any(|said| said.metric == metric.name));
+        for metric in others {
+            let read = by_metric.get(&metric.name).unwrap_or(&readings);
+            for reading in read.iter().filter(|reading| reading.host_id == host_id) {
+                numbers.push(crate::store::Current {
+                    metric: metric.name.clone(),
+                    series: crate::metrics::series_values(&reading.series),
+                    time: reading.time,
+                    value: crate::store::CurrentValue::Number(reading.value),
+                });
+            }
+        }
+        Ok(numbers
+            .into_iter()
+            .chain(current.into_iter().filter(of_these))
+            .collect())
     }
 
     fn stored_metrics(&self, _host_id: &str) -> anyhow::Result<Vec<crate::store::StoredMetric>> {
@@ -111,25 +159,23 @@ impl MetricsReader for Script {
         })
     }
 
+    /// Nothing is said as collectors' output.
     fn last_samples(
         &self,
         _since: Timestamp,
         _until: Timestamp,
     ) -> anyhow::Result<Vec<crate::metrics::LastSample>> {
-        if *self.broken.lock().unwrap() {
-            anyhow::bail!("deliberate test failure");
-        }
-        Ok(self.last_samples.lock().unwrap().clone())
+        Ok(Vec::new())
     }
 
     fn latest_output(
         &self,
         _host_id: &str,
-        collector: &str,
+        _collector: &str,
         _since: Timestamp,
         _until: Timestamp,
     ) -> anyhow::Result<Option<serde_json::Value>> {
-        Ok(self.outputs.lock().unwrap().get(collector).cloned())
+        Ok(None)
     }
 
     fn newest(
@@ -1479,11 +1525,14 @@ async fn a_stopped_service_alerts_in_its_service_managers_words() {
     let channel = webhook_channel("http://127.0.0.1:9/hook");
     test.database().create_channel(&channel).await.unwrap();
 
-    let services = |state: &str| {
-        json!([
-            { "name": "nginx.service", "running": 0, "state": state },
-            { "name": "sshd.service", "running": 1, "state": "active" },
-        ])
+    let services = |time: Timestamp, state: &str| {
+        let said = |series: &str, state: &str| crate::store::Current {
+            metric: "service.state".to_string(),
+            series: vec![series.to_string()],
+            time,
+            value: crate::store::CurrentValue::Text(state.to_string()),
+        };
+        vec![said("nginx.service", state), said("sshd.service", "active")]
     };
     let report = async |test: &mut Harness, minute: i32, state: &str| {
         let offset = MINUTE * minute;
@@ -1492,7 +1541,7 @@ async fn a_stopped_service_alerts_in_its_service_managers_words() {
             test.reading("sshd.service", test.now + offset, 1.0),
         ];
         test.script.set(readings);
-        test.script.set_output("services", services(state));
+        test.script.set_current(services(test.now + offset, state));
         test.evaluate(offset).await;
         test.open().await
     };
@@ -2253,13 +2302,11 @@ async fn a_problem_held_back_just_after_a_restart_alerts_once_the_wait_is_over()
     let mut test = Harness::start().await;
     let rule = AlertRuleInput {
         hold: TimeDelta::zero(),
-        ..AlertRuleInput::with_conditions("Gone or busy", None, Some("!online || cpu.usage > 90"))
+        ..AlertRuleInput::with_conditions("Gone", None, Some("!online"))
     };
     test.database().create_alert_rule(&rule).await.unwrap();
     test.go_offline().await;
     let gone = test.server.state.presence.get(&test.id()).unwrap().since;
-    // Its last reading, from before it went, which doesn't change while it's gone.
-    test.script.set(vec![test.reading("", gone, 10.0)]);
 
     let restart = gone + TimeDelta::minutes(1);
     let mut restarted = evaluator(&test.server, restart);
@@ -2795,12 +2842,15 @@ async fn an_offline_host_is_not_reporting_only_if_it_had_stopped_before_it_went(
     assert_eq!(names(test.open().await), ["Busy while reporting"]);
 
     // Gone, it fires the rule about either, and the one about the host being quiet
-    // leaves it to the offline rule. The CPU rule carries on, and clears.
+    // leaves it to the offline rule. A host that isn't there has nothing current
+    // for the CPU rule to go by, so that stays as it was.
     test.go_offline().await;
     let gone = test.connected_at();
-    test.script.set(vec![test.reading("", gone + MINUTE, 10.0)]);
     test.evaluate_at(gone + MINUTE, None).await;
-    assert_eq!(names(test.open().await), ["Gone or quiet"]);
+    assert_eq!(
+        names(test.open().await),
+        ["Busy while reporting", "Gone or quiet"]
+    );
 }
 
 /// After a restart, a host that's still sending isn't taken for a quiet one because
