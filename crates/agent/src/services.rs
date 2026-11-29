@@ -8,12 +8,11 @@ use std::time::Duration;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use maxnines_collectors::descriptions::SERVICE;
-use maxnines_collectors::entries::{Entries, at, named};
+use maxnines_collectors::entries::Entries;
 use maxnines_protocol::descriptions::{Description, names_of};
 use maxnines_protocol::entries::Entry;
-use serde_json::{Value, json};
 
-use crate::background::{Background, FAILED_UNEXPECTEDLY, rows_of};
+use crate::background::{Background, FAILED_UNEXPECTEDLY};
 use crate::collector::Collector;
 
 /// A service manager can stall, but it answers quickly when it's healthy.
@@ -26,15 +25,26 @@ const UNKNOWN: &str = "unknown";
 const NOT_ASKED: &str = "couldn't ask the service manager";
 
 pub struct ServiceCollector {
-    background: Background,
+    background: Background<Answer>,
+}
+
+/// What was said of one service, by its name.
+#[derive(Debug, Clone, PartialEq)]
+struct Answer {
+    name: String,
+    status: Status,
 }
 
 impl ServiceCollector {
     pub fn new(names: Vec<String>, interval: Duration) -> Result<Self> {
         let mut background = Background::new();
         for name in names {
-            let late = report(&name, Status::unknown("timed out"));
-            let broke = report(&name, Status::unknown(FAILED_UNEXPECTEDLY));
+            let answer = |status| Answer {
+                name: name.clone(),
+                status,
+            };
+            let late = answer(Status::unknown("timed out"));
+            let broke = answer(Status::unknown(FAILED_UNEXPECTEDLY));
             let watched = Arc::new(Watched::new(name));
             let reported = watched.clone();
             let panicked = broke.clone();
@@ -48,7 +58,10 @@ impl ServiceCollector {
                 move |found| {
                     found.map_or_else(
                         |missed| missed.pick(&late, &broke),
-                        |status| report(&reported.name, status),
+                        |status| Answer {
+                            name: reported.name.clone(),
+                            status,
+                        },
                     )
                 },
                 panicked,
@@ -63,10 +76,6 @@ impl Collector for ServiceCollector {
         "services"
     }
 
-    fn collect(&mut self) -> Result<Value> {
-        Ok(self.background.rows())
-    }
-
     fn descriptions(&self) -> &'static [Description] {
         &SERVICE
     }
@@ -76,36 +85,32 @@ impl Collector for ServiceCollector {
     }
 
     fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(self
-            .background
-            .read(|result, time| self.entries(result, time)))
+        Ok(self.background.read(answer_entries))
     }
+}
 
-    /// What was said of one service, or of each in a list, under its own name
-    /// only, as each is asked about apart from the others.
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time, &SERVICE);
-        for (name, service) in named(rows_of(output), "name") {
-            let (running, state) = (at(service, "running"), at(service, "state"));
-            // One that couldn't be asked about has why as its state, which is the
-            // error of both.
-            let why = state
-                .as_str()
-                .filter(|why| running.is_null() && !why.trim().is_empty());
-            match why {
-                Some(why) => {
-                    for metric in SERVICE_METRICS {
-                        entries.error(metric, &[name], why);
-                    }
-                }
-                None => {
-                    entries.read("service.running", &[name], running);
-                    entries.read("service.state", &[name], state);
-                }
+/// What was said of one service, under its own name only, as each is asked about
+/// apart from the others.
+fn answer_entries(answer: &Answer, time: DateTime<Utc>) -> Vec<Entry> {
+    let mut entries = Entries::at(time, &SERVICE);
+    let (name, status) = ([answer.name.as_str()], &answer.status);
+    // One that couldn't be asked about has why as its state, which is the error
+    // of both. It says nothing about whether it's running, so an alert on it
+    // holds its state.
+    let why = Some(status.state.as_str())
+        .filter(|why| status.running.is_none() && !why.trim().is_empty());
+    match why {
+        Some(why) => {
+            for metric in SERVICE_METRICS {
+                entries.error(metric, &name, why);
             }
         }
-        entries.done()
+        None => {
+            entries.flag("service.running", &name, status.running);
+            entries.text("service.state", &name, Some(&status.state));
+        }
     }
+    entries.done()
 }
 
 const SERVICE_METRICS: [&str; 2] = names_of(&SERVICE);
@@ -129,7 +134,7 @@ impl Watched {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Status {
     /// Unknown when the service manager couldn't be asked, or didn't say.
     running: Option<bool>,
@@ -158,16 +163,6 @@ impl Status {
             state: why.to_string(),
         }
     }
-}
-
-/// A service that couldn't be asked about says nothing about whether it's running,
-/// so it has no `running` value, and an alert on it holds its state.
-fn report(name: &str, status: Status) -> Value {
-    let mut report = json!({ "name": name, "state": status.state });
-    if let Some(running) = status.running {
-        report["running"] = json!(u8::from(running));
-    }
-    report
 }
 
 /// Reads `systemctl show`. A unit systemd has never heard of still gets an
@@ -340,6 +335,7 @@ mod tests {
     use maxnines_collectors::entries::testing::{
         every_entry_is_for_its_metrics, every_metric_has_an_entry, said, time,
     };
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::background::testing::{
@@ -351,17 +347,31 @@ mod tests {
         ServiceCollector::new(Vec::new(), Duration::from_secs(3600)).unwrap()
     }
 
+    fn report(name: &str, status: Status) -> Answer {
+        Answer {
+            name: name.to_string(),
+            status,
+        }
+    }
+
+    /// What each of these answers says.
+    fn entries_of(answers: &[Answer]) -> Vec<Entry> {
+        answers
+            .iter()
+            .flat_map(|answer| answer_entries(answer, time()))
+            .collect()
+    }
+
     #[test]
     fn service_entries_have_a_series_for_each_service() {
         let collector = watching_nothing();
-        let output = json!([
-            { "name": "nginx", "running": 1, "state": "active" },
-            { "name": "cron", "running": 0, "state": "failed" },
-            { "name": "sshd", "state": "timed out" },
+        let entries = entries_of(&[
+            report("nginx", Status::running("active")),
+            report("cron", Status::stopped("failed")),
+            report("sshd", Status::unknown("timed out")),
             // Nothing said of it at all.
-            { "name": "ntpd" },
+            report("ntpd", Status::unknown("")),
         ]);
-        let entries = collector.entries(&output, time());
         assert_eq!(
             said(&entries),
             [
@@ -385,12 +395,6 @@ mod tests {
         every_metric_has_an_entry(&collector, &entries);
 
         each_is_for_a_series(&entries);
-
-        // With no services, or none asked about yet, nothing is said, as nothing
-        // one service says is about the others.
-        for output in [json!([]), Value::Null] {
-            assert_eq!(collector.entries(&output, time()), []);
-        }
     }
 
     #[test]
@@ -418,10 +422,8 @@ mod tests {
         let mut collector = ServiceCollector {
             background: Background::unpublished_after(known.clone(), broke),
         };
-        assert_eq!(collector.collect().unwrap(), json!([known]));
-        let broke = read_after_breaking(&mut collector, |collector, time| {
-            collector.entries(&known, time)
-        });
+        assert_eq!(collector.background.newest(), [Some(known.clone())]);
+        let broke = read_after_breaking(&mut collector, |_, time| answer_entries(&known, time));
         every_entry_is_for_its_metrics(&collector, &broke);
         assert_eq!(broke.len(), SERVICE_METRICS.len());
         for metric in SERVICE_METRICS {
@@ -435,13 +437,12 @@ mod tests {
 
     #[test]
     fn what_a_report_says_becomes_entries() {
-        let collector = watching_nothing();
-        let output = json!([
+        let entries = entries_of(&[
             report("nginx", Status::running("active")),
             report("sshd", Status::unknown(NOT_ASKED)),
         ]);
         assert_eq!(
-            said(&collector.entries(&output, time())),
+            said(&entries),
             [
                 ("service.running[nginx]".to_string(), json!(true)),
                 ("service.state[nginx]".to_string(), json!("active")),
@@ -458,9 +459,8 @@ mod tests {
     }
 
     #[test]
-    fn watching_no_services_collects_and_says_nothing() {
+    fn watching_no_services_says_nothing() {
         let mut collector = watching_nothing();
-        assert_eq!(collector.collect().unwrap(), json!([]));
         assert_eq!(collector.read(time()).unwrap(), []);
     }
 
@@ -557,19 +557,31 @@ mod tests {
     }
 
     #[test]
-    fn a_report_gives_a_number_to_alert_on() {
+    fn an_answer_gives_a_yes_or_no_to_alert_on() {
+        let running = said(&entries_of(&[report("nginx", Status::running("active"))]));
         assert_eq!(
-            report("nginx", Status::running("active")),
-            json!({ "name": "nginx", "running": 1, "state": "active" })
+            running[0],
+            ("service.running[nginx]".to_string(), json!(true))
         );
-        assert_eq!(report("nginx", Status::stopped("failed"))["running"], 0);
+        let stopped = said(&entries_of(&[report("nginx", Status::stopped("failed"))]));
+        assert_eq!(
+            stopped[0],
+            ("service.running[nginx]".to_string(), json!(false))
+        );
     }
 
     #[test]
     fn a_service_that_could_not_be_asked_about_is_not_called_stopped() {
+        let said = said(&entries_of(&[report(
+            "nginx",
+            Status::unknown("timed out"),
+        )]));
         assert_eq!(
-            report("nginx", Status::unknown("timed out")),
-            json!({ "name": "nginx", "state": "timed out" })
+            said[0],
+            (
+                "service.running[nginx]".to_string(),
+                json!({ "error": "timed out" })
+            )
         );
     }
 
