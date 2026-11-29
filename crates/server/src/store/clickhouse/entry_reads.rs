@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use super::super::entries::Kind;
 use super::super::rollups::{RATE_LEAD, Tier};
-use super::super::{Current, CurrentValue, StoredMetric};
+use super::super::{Current, CurrentValue, PointsQuery, StoredMetric, StoredPoint};
 use super::{LARGEST_VALUE, MAX_QUERY_BYTES, moment, quoted, time_between, wait};
 use crate::metrics::{Metric, NewestReading, StoredKind};
 use crate::times::Timestamp;
@@ -293,6 +293,78 @@ struct CurrentRow {
 struct StoredRow {
     name: String,
     kinds: Vec<String>,
+}
+
+#[derive(Row, Deserialize)]
+struct PointRow {
+    host_id: String,
+    metric: String,
+    series: String,
+    #[serde(with = "millis")]
+    time: Timestamp,
+    value: f64,
+}
+
+/// Names written as a list for a query.
+fn listed(names: &[&str]) -> String {
+    let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
+    names.join(", ")
+}
+
+/// SQL that narrows rows down by `host_id` to those of the hosts asked for, which
+/// is every host when none are named.
+fn of_hosts(hosts: Option<&[&str]>) -> String {
+    match hosts {
+        None => "1".to_string(),
+        // A list of no hosts isn't SQL, so it's written as what matches none.
+        Some([]) => "0".to_string(),
+        Some(hosts) => format!("host_id IN ({})", listed(hosts)),
+    }
+}
+
+/// Each reading of metrics between two times, as it was stored, with a yes or no
+/// as 1 or 0, in order of host, series, time and then metric. An entry sent again
+/// is only dropped when ClickHouse merges, so each is read once until then.
+pub(super) fn points(client: &Client, query: &PointsQuery) -> Result<Vec<StoredPoint>> {
+    if query.metrics.is_empty() {
+        return Ok(Vec::new());
+    }
+    let readings = |table: &str, value: &str| {
+        format!(
+            "SELECT host_id, metric, time AS t, series AS parts, {value} AS v
+             FROM {table}
+             WHERE metric IN ({metrics}) AND {hosts} AND {within}
+             LIMIT 1 BY host_id, metric, series, time",
+            metrics = listed(query.metrics),
+            hosts = of_hosts(query.hosts),
+            within = time_between(query.from, query.to, "<"),
+        )
+    };
+    let sql = format!(
+        "SELECT host_id, metric, {NAME} AS series, t AS time, v AS value FROM (
+             SELECT * FROM ({numbers}) UNION ALL SELECT * FROM ({flags})
+         )
+         ORDER BY host_id, series, time, metric",
+        numbers = readings("entry_numbers", "value"),
+        flags = readings("entry_flags", "toFloat64(value)"),
+    );
+    // Naming every host can be longer than ClickHouse's default.
+    let rows: Vec<PointRow> = wait(
+        client
+            .query_raw(&sql)
+            .with_setting("max_query_size", MAX_QUERY_BYTES)
+            .fetch_all(),
+    )?;
+    Ok(rows
+        .into_iter()
+        .map(|row| StoredPoint {
+            host_id: row.host_id,
+            metric: row.metric,
+            series: row.series,
+            time: row.time,
+            value: row.value,
+        })
+        .collect())
 }
 
 /// What each series of these metrics was last read as on one host, by the metrics'
