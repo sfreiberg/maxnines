@@ -141,6 +141,23 @@ impl Said {
         items.into_iter().collect()
     }
 
+    /// Each number read for a series of a metric that's one part longer than an
+    /// item's own, by that part, in order: each of a command's several values.
+    pub fn under(&self, metric: &str, item: &str) -> Vec<(&str, f64)> {
+        let mut under = Vec::new();
+        for reading in &self.readings {
+            if let ([first, part], CurrentValue::Number(number)) =
+                (reading.series.as_slice(), &reading.value)
+                && reading.metric == metric
+                && first == item
+                && number.is_finite()
+            {
+                under.push((part.as_str(), *number));
+            }
+        }
+        under
+    }
+
     /// The same, with what something is going wrong for and has no reading.
     pub fn items_and_failing(&self) -> Vec<&str> {
         let failing = self.errors.iter().filter_map(|error| error.series.first());

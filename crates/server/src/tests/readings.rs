@@ -540,3 +540,213 @@ async fn a_hosts_services_are_read_by_their_metrics_names() {
         Value::Null
     );
 }
+
+#[tokio::test]
+async fn how_long_a_host_and_its_agent_have_been_up_is_read_by_metric_name() {
+    let (server, _reader) = start_storing().await;
+    let host = identity();
+    let mut client = server.connect_approved(&host, "web-1").await;
+    let page = async || {
+        let path = format!("/hosts/{}", host.id());
+        Browser::default().get(&server, &path).await.body
+    };
+
+    // A host that hasn't said has none of them.
+    say(
+        &mut client,
+        vec![entry("cpu.usage", &[], lately(5), number("12.5"))],
+    )
+    .await;
+    let body = page().await;
+    assert!(!body.contains("<dt>Uptime</dt>"));
+    assert!(!body.contains("<dt>Agent uptime</dt>"));
+    assert!(!body.contains("<dt>Agent memory</dt>"));
+
+    say(
+        &mut client,
+        of_host(
+            lately(5),
+            vec![
+                ("host.uptime", number("3600")),
+                ("agent.uptime", number("90061")),
+                ("agent.memory", number("52428800")),
+                ("agent.cpu", number("0.5")),
+            ],
+        ),
+    )
+    .await;
+    let body = page().await;
+    assert!(body.contains("<dt>Uptime</dt><dd>1 hour, 0 minutes</dd>"));
+    assert!(body.contains("<dt>Agent uptime</dt><dd>1 day, 1 hour</dd>"));
+    let memory = crate::metric_charts::format_value(crate::metrics::Unit::Bytes, 52428800.0);
+    assert!(body.contains(&format!("<dt>Agent memory</dt><dd>{memory}</dd>")));
+
+    // An agent that couldn't read its own use has none to show, and how long its
+    // host has been up still stands.
+    let failed = vec![
+        ("agent.uptime", error("no such process")),
+        ("agent.memory", error("no such process")),
+    ];
+    say(&mut client, of_host(lately(2), failed)).await;
+    server.wait_for_error_count(&host, 2).await;
+    let body = page().await;
+    assert!(body.contains("<dt>Uptime</dt><dd>1 hour, 0 minutes</dd>"));
+    assert!(!body.contains("<dt>Agent uptime</dt>"));
+    assert!(!body.contains("<dt>Agent memory</dt>"));
+}
+
+/// Each row of a page's tables, as the text of its cells.
+fn table_rows(body: &str) -> Vec<String> {
+    let text_of = |row: &str| {
+        let mut text = String::new();
+        let mut in_tag = false;
+        for c in row.chars() {
+            match c {
+                '<' => in_tag = true,
+                '>' => {
+                    in_tag = false;
+                    text.push(' ');
+                }
+                c if !in_tag => text.push(c),
+                _ => {}
+            }
+        }
+        let text = text.replace("&#x2F;", "/");
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let rows = body.split("<tr>").skip(1);
+    rows.filter_map(|row| row.split("</tr>").next())
+        .map(text_of)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_hosts_latest_results_are_read_by_metric_name() {
+    let (server, _reader) = start_storing().await;
+    let host = identity();
+    let mut client = server.connect_approved(&host, "web-1").await;
+    let (memory, disks) = (
+        r"\Memory\Available MBytes",
+        r"\PhysicalDisk(*)\Disk Reads/sec",
+    );
+    server
+        .tell_to_read(json!({
+            "checks": { "checks": [
+                { "name": "site", "kind": "http", "target": "https://example.com" },
+                { "name": "db", "kind": "tcp", "target": "localhost:5432" },
+            ] },
+            "commands": { "names": ["backup", "raid"] },
+            "custom": { "names": ["queue", "app", "broken"] },
+            "counters": { "names": [memory, disks] },
+        }))
+        .await;
+    // The latest results come before the charts, each of which has a table too.
+    let rows = async || {
+        let path = format!("/hosts/{}/metrics", host.id());
+        let rows = table_rows(&Browser::default().get(&server, &path).await.body);
+        let results = rows.into_iter();
+        results
+            .take_while(|row| !row.starts_with("Series "))
+            .collect::<Vec<_>>()
+    };
+
+    // A host that has said none of them has no rows for them.
+    say(
+        &mut client,
+        vec![entry("cpu.usage", &[], lately(5), number("12.5"))],
+    )
+    .await;
+    assert_eq!(rows().await, Vec::<String>::new());
+
+    let time = lately(5);
+    let refused = "connection refused";
+    let no_such = "No such file or directory";
+    let mut said = of_item(
+        "site",
+        time,
+        vec![
+            ("check.kind", text("http")),
+            ("check.up", flag(true)),
+            ("check.error", Reading::Nothing),
+            ("check.response", number("0.25")),
+            ("check.first_byte", number("0.2")),
+            ("check.status", number("200")),
+            ("check.protocol", text("HTTP/2")),
+            ("check.tls_version", text("TLSv1.3")),
+            ("check.cert_days", number("32")),
+        ],
+    );
+    said.extend(of_item(
+        "db",
+        time,
+        vec![
+            ("check.kind", text("tcp")),
+            ("check.up", flag(false)),
+            ("check.error", text(refused)),
+            ("check.response", Reading::Nothing),
+        ],
+    ));
+    // A check the host isn't told to run any more isn't how things are.
+    said.extend(of_item(
+        "old",
+        time,
+        vec![("check.kind", text("tcp")), ("check.up", flag(true))],
+    ));
+    said.extend(of_item(
+        "backup",
+        time,
+        vec![
+            ("command.status", number("1")),
+            ("command.ok", flag(false)),
+            ("command.message", text("WARNING - backup is 30 hours old")),
+        ],
+    ));
+    said.extend(of_item(
+        "raid",
+        time,
+        vec![
+            ("command.status", number("0")),
+            ("command.ok", flag(true)),
+            ("command.message", Reading::Nothing),
+        ],
+    ));
+    // A custom metric with one value, one with several, and one that failed, and
+    // then a counter with one value and one with a value for each instance.
+    said.extend(vec![
+        entry("custom.ok", &["queue"], time, flag(true)),
+        entry("custom.value", &["queue"], time, number("42")),
+        entry("custom.ok", &["app"], time, flag(true)),
+        entry("custom.value", &["app", "jobs"], time, number("7")),
+        entry("custom.value", &["app", "users"], time, number("3")),
+        entry("custom.ok", &["broken"], time, flag(false)),
+        entry("custom.value", &["broken"], time, error(no_such)),
+        entry("counter.ok", &[memory], time, flag(true)),
+        entry("counter.value", &[memory], time, number("2048")),
+        entry("counter.ok", &[disks], time, flag(true)),
+        entry("counter.value", &[disks, "0 C:"], time, number("3")),
+    ]);
+    say(&mut client, said).await;
+    server.wait_for_error_count(&host, 1).await;
+
+    assert_eq!(
+        rows().await,
+        [
+            "Check Kind Status Total First byte Response TLS Certificate days",
+            &format!("db tcp Down {refused}"),
+            "site http Up 250 ms 200 ms 200 HTTP/2 TLSv1.3 32",
+            "Command Status What it said",
+            "backup Warning WARNING - backup is 30 hours old",
+            "raid OK",
+            "Metric Status Value",
+            "app Working",
+            "app.jobs Working 7",
+            "app.users Working 3",
+            &format!("broken Failing {no_such}"),
+            "queue Working 42",
+            "Counter Status Value",
+            r"\Memory\Available MBytes Working 2048",
+            r"\PhysicalDisk(*)\Disk Reads/sec Working",
+            r"\PhysicalDisk(0 C:)\Disk Reads/sec Working 3",
+        ]
+    );
+}

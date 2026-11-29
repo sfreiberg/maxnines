@@ -18,7 +18,7 @@ use crate::metric_charts::{self, Chart, Frame, MAX_SERIES};
 use std::sync::Arc;
 
 use crate::metrics::{Metric, SeriesResult, ShowChart, TimeRange, Unit};
-use crate::readings::{FailedServices, Reader, WatchedService};
+use crate::readings::{FailedServices, Reader, Said, WatchedService};
 use crate::times::{self, Timestamp};
 
 /// The ranges pages offer: what's in the URL, what's on the link, and its length.
@@ -116,15 +116,19 @@ struct CommandRow {
     message: Option<String>,
 }
 
-fn command_row(item: &Value) -> Option<CommandRow> {
-    // Values are items of their own, without a status.
-    let status = item["status"].as_u64()?;
-    let (status, tone) = match status {
+/// What a plugin's exit status is called, and the tone of its badge.
+fn status_words(status: u64) -> (&'static str, &'static str) {
+    match status {
         0 => ("OK", "good"),
         1 => ("Warning", "warn"),
         2 => ("Critical", "bad"),
         _ => ("Unknown", "neutral"),
-    };
+    }
+}
+
+fn command_row(item: &Value) -> Option<CommandRow> {
+    // Values are items of their own, without a status.
+    let (status, tone) = status_words(item["status"].as_u64()?);
     Some(CommandRow {
         name: item["name"].as_str()?.to_string(),
         status,
@@ -165,6 +169,149 @@ pub fn check_row(check: &Value) -> Option<CheckRow> {
         protocol: text("protocol"),
         tls_version: text("tls_version"),
         cert_days_left: check["cert_days_left"].as_i64(),
+    })
+}
+
+/// What a check's row is read from.
+const CHECK_METRICS: [&str; 9] = [
+    "check.kind",
+    "check.up",
+    "check.error",
+    "check.response",
+    "check.first_byte",
+    "check.status",
+    "check.protocol",
+    "check.tls_version",
+    "check.cert_days",
+];
+
+/// A check's row, from what was last read of its metrics.
+fn check_said(said: &Said, name: &str) -> CheckRow {
+    let series = [name];
+    let text = |metric| said.text(metric, &series);
+    let time = |metric| {
+        let value = said.number(metric, &series)?;
+        Some(metric_charts::format_value(Unit::Seconds, value))
+    };
+    let days = said.number("check.cert_days", &series);
+    CheckRow {
+        name: name.to_string(),
+        kind: text("check.kind").unwrap_or_default(),
+        up: said.flag("check.up", &series) == Some(true),
+        error: text("check.error"),
+        response: time("check.response"),
+        first_byte: time("check.first_byte"),
+        status: said.count("check.status", &series),
+        protocol: text("check.protocol"),
+        tls_version: text("check.tls_version"),
+        cert_days_left: days.map(|days| days as i64),
+    }
+}
+
+/// The latest result of each check a host's agent runs, in order of name, or in
+/// its collector's order.
+async fn check_rows(reader: &Reader<'_>) -> anyhow::Result<Vec<CheckRow>> {
+    if let Some(said) = reader.said(&CHECK_METRICS).await? {
+        let checks = said.items().into_iter();
+        return Ok(checks.map(|name| check_said(&said, name)).collect());
+    }
+    // Until every host says entries, one that hasn't is read from its
+    // collectors' output.
+    Ok(match reader.output("checks").await? {
+        Some(Value::Array(checks)) => checks.iter().filter_map(check_row).collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// What reads values by name and says whether each name worked: custom metrics,
+/// and performance counters, which say what they read the same way.
+struct Readings {
+    collector: &'static str,
+    /// The metrics that say whether a name worked, and its value or values.
+    ok: &'static str,
+    value: &'static str,
+    /// What one of a name's several values is called.
+    under: fn(&str, &str) -> String,
+}
+
+const CUSTOM: Readings = Readings {
+    collector: "custom",
+    ok: "custom.ok",
+    value: "custom.value",
+    under: |command, value| format!("{command}.{value}"),
+};
+
+const COUNTERS: Readings = Readings {
+    collector: "counters",
+    ok: "counter.ok",
+    value: "counter.value",
+    // An instance of a wildcard path is called what its own path would be.
+    under: |path, instance| path.replacen("(*)", &format!("({instance})"), 1),
+};
+
+impl Readings {
+    /// A row for each name, with its value if it has one, and then one for each
+    /// of its values if it has several. Why a name didn't work is what's going
+    /// wrong reading its values.
+    fn said(&self, said: &Said) -> Vec<CustomRow> {
+        let mut rows = Vec::new();
+        let shown = |value| metric_charts::format_value(Unit::Number, value);
+        for name in said.items_and_failing() {
+            rows.push(CustomRow {
+                name: name.to_string(),
+                working: said.flag(self.ok, &[name]) != Some(false),
+                error: said.error_of(self.value, &[name]),
+                value: said.number(self.value, &[name]).map(shown),
+            });
+            for (part, value) in said.under(self.value, name) {
+                rows.push(CustomRow {
+                    name: (self.under)(name, part),
+                    working: true,
+                    error: None,
+                    value: Some(shown(value)),
+                });
+            }
+        }
+        rows
+    }
+
+    async fn rows(&self, reader: &Reader<'_>) -> anyhow::Result<Vec<CustomRow>> {
+        if let Some(said) = reader.said(&[self.ok, self.value]).await? {
+            return Ok(self.said(&said));
+        }
+        // Until every host says entries, one that hasn't is read from its
+        // collectors' output.
+        Ok(match reader.output(self.collector).await? {
+            Some(Value::Array(items)) => items.iter().filter_map(custom_row).collect(),
+            _ => Vec::new(),
+        })
+    }
+}
+
+/// A check command's row, from what was last read of its metrics, if it said how
+/// it exited.
+fn command_said(said: &Said, name: &str) -> Option<CommandRow> {
+    let (status, tone) = status_words(said.count("command.status", &[name])?);
+    Some(CommandRow {
+        name: name.to_string(),
+        status,
+        tone,
+        message: said.text("command.message", &[name]),
+    })
+}
+
+/// The latest result of each check command a host runs.
+async fn command_rows(reader: &Reader<'_>) -> anyhow::Result<Vec<CommandRow>> {
+    if let Some(said) = reader.said(&["command.status", "command.message"]).await? {
+        let commands = said.items().into_iter();
+        let rows = commands.filter_map(|name| command_said(&said, name));
+        return Ok(rows.collect());
+    }
+    // Until every host says entries, one that hasn't is read from its
+    // collectors' output.
+    Ok(match reader.output("commands").await? {
+        Some(Value::Array(items)) => items.iter().filter_map(command_row).collect(),
+        _ => Vec::new(),
     })
 }
 
@@ -400,57 +547,36 @@ pub(super) async fn host_page(
 
     let ranges = range_links(selected);
 
+    let reader = Reader::new(&state, &host.id, times::now());
     // The server saves its checks one at a time, so no one sample has them all.
-    let latest = if host.is_agentless() {
+    let checks = if host.is_agentless() {
         state.database.list_remote_checks().await.map(|checks| {
             let mut results = state.check_results.all();
-            checks
+            let here = checks
                 .into_iter()
-                .filter(|check| check.input.host_id == host.id)
-                .filter_map(|check| results.remove(&check.id))
+                .filter(|check| check.input.host_id == host.id);
+            here.filter_map(|check| check_row(&results.remove(&check.id)?))
                 .collect()
         })
     } else {
-        let output = state
-            .metrics
-            .latest_output(&host.id, "checks", times::now())
-            .await;
-        output.map(|output| match output {
-            Some(Value::Array(checks)) => checks,
-            _ => Vec::new(),
-        })
+        check_rows(&reader).await
     };
-    let checks: Vec<CheckRow> = match latest {
-        Ok(checks) => checks.iter().filter_map(check_row).collect(),
+    let checks: Vec<CheckRow> = match checks {
+        Ok(checks) => checks,
         Err(error) => return server_error(&error),
     };
-
-    // Counters say what they read the same way custom metrics do.
-    let mut readings = Vec::new();
-    for collector in ["custom", "counters"] {
-        match state
-            .metrics
-            .latest_output(&host.id, collector, times::now())
-            .await
-        {
-            Ok(Some(Value::Array(items))) => {
-                readings.push(items.iter().filter_map(custom_row).collect::<Vec<_>>());
-            }
-            Ok(_) => readings.push(Vec::new()),
-            Err(error) => return server_error(&error),
-        }
-    }
-    let counters = readings.pop().unwrap_or_default();
-    let custom_metrics = readings.pop().unwrap_or_default();
-    let latest = state
-        .metrics
-        .latest_output(&host.id, "commands", times::now());
-    let commands: Vec<CommandRow> = match latest.await {
-        Ok(Some(Value::Array(items))) => items.iter().filter_map(command_row).collect(),
-        Ok(_) => Vec::new(),
+    let custom_metrics = match CUSTOM.rows(&reader).await {
+        Ok(rows) => rows,
         Err(error) => return server_error(&error),
     };
-    let reader = Reader::new(&state, &host.id, times::now());
+    let counters = match COUNTERS.rows(&reader).await {
+        Ok(rows) => rows,
+        Err(error) => return server_error(&error),
+    };
+    let commands = match command_rows(&reader).await {
+        Ok(rows) => rows,
+        Err(error) => return server_error(&error),
+    };
     let services = match WatchedService::load(&reader).await {
         Ok(services) => services,
         Err(error) => return server_error(&error),

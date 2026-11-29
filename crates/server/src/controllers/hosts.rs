@@ -25,7 +25,9 @@ use crate::metric_charts::format_value;
 use crate::metrics::Unit;
 use crate::models::ConfigStatus;
 use crate::presence::Reach;
-use crate::readings::{Array, Arrays, Drive, Drives, FailedServices, Reader, TimeSync, Updates};
+use crate::readings::{
+    Array, Arrays, Drive, Drives, FailedServices, Reader, Said, TimeSync, Updates,
+};
 use crate::registration::{HostRecord, HostState, Upgrade, short_id};
 use crate::rule_engine::Host;
 use crate::silences::{ActiveSilences, Cover, Silence, SilenceInput};
@@ -171,6 +173,37 @@ fn readable(name: &str, value: &Value) -> Option<String> {
 /// How long a collector says something has been running, as its `uptime_secs`.
 fn uptime_of(output: &Value) -> Option<TimeDelta> {
     TimeDelta::try_seconds(output["uptime_secs"].as_i64()?)
+}
+
+/// How long something has been running, read as a number of seconds.
+fn uptime_said(said: &Said, metric: &str) -> Option<TimeDelta> {
+    TimeDelta::try_seconds(said.number(metric, &[])? as i64)
+}
+
+/// How much memory a host's agent is using, and how long the agent has been
+/// running, as it last said.
+async fn own_usage(reader: &Reader<'_>) -> anyhow::Result<(Option<f64>, Option<TimeDelta>)> {
+    if let Some(said) = reader.said(&["agent.memory", "agent.uptime"]).await? {
+        let memory = said.number("agent.memory", &[]);
+        return Ok((memory, uptime_said(&said, "agent.uptime")));
+    }
+    // Until every host says entries, one that hasn't is read from its
+    // collectors' output.
+    let own = reader.output("agent").await?;
+    let memory = own
+        .as_ref()
+        .and_then(|agent| agent["memory_bytes"].as_f64());
+    Ok((memory, own.as_ref().and_then(uptime_of)))
+}
+
+/// How long a host has been up, as it last said.
+async fn uptime(reader: &Reader<'_>) -> anyhow::Result<Option<TimeDelta>> {
+    if let Some(said) = reader.said(&["host.uptime"]).await? {
+        return Ok(uptime_said(&said, "host.uptime"));
+    }
+    // Until every host says entries, one that hasn't is read from its
+    // collectors' output.
+    Ok(reader.output("host").await?.as_ref().and_then(uptime_of))
 }
 
 pub fn format_uptime(uptime: TimeDelta) -> String {
@@ -575,29 +608,25 @@ async fn show(State(state): State<AppState>, Path(id): Path<String>, token: Csrf
     // Each is its own read of the metrics store, so they're asked at once.
     let reader = Reader::new(&state, &id, now);
     let readings = tokio::try_join!(
-        state.metrics.latest_output(&id, "agent", now),
+        own_usage(&reader),
         Drives::load(&reader),
         Arrays::load(&reader),
         Updates::load(&reader),
         TimeSync::load(&reader),
         FailedServices::load(&reader),
-        state.metrics.latest_output(&id, "host", now),
+        uptime(&reader),
     );
-    let (own, drives, arrays, updates, time_sync, failed_services, host_output) = match readings {
+    let (own, drives, arrays, updates, time_sync, failed_services, uptime) = match readings {
         Ok(readings) => readings,
         Err(error) => return server_error(&error),
     };
-    let own_memory = own
-        .as_ref()
-        .and_then(|agent| agent["memory_bytes"].as_f64());
-    let own_uptime = own.as_ref().and_then(uptime_of);
+    let (own_memory, own_uptime) = own;
     let drives_problem = drives.problem.clone();
     let drives: Vec<DriveRow> = drives.drives.iter().map(DriveRow::of).collect();
     let arrays_problems = arrays.problems.clone();
     let arrays: Vec<ArrayRow> = arrays.arrays.iter().map(ArrayRow::of).collect();
     let updates = updates.map(UpdatesCard::of);
     let time_sync = time_sync.map(TimeSyncCard::of);
-    let uptime = host_output.as_ref().and_then(uptime_of);
     let locator = match Locator::load(&state.database).await {
         Ok(locator) => locator,
         Err(error) => return server_error(&error),
