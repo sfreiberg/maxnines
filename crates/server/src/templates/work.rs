@@ -533,6 +533,9 @@ fn counters_work(template: &Template, found: Option<&Map<String, Value>>) -> Vec
                     object: join.object.clone(),
                     pattern: join.pattern.clone(),
                 }),
+                // As the template writes them, which is the order its metrics'
+                // series are named in here. The groups above are sorted by name.
+                labels: counters.labels(),
                 interval: seconds(counters.interval.as_ref()),
                 metrics,
             })
@@ -809,6 +812,45 @@ mod tests {
         // Only Windows has counters, and a template with nothing to read isn't sent.
         assert!(work_of(&os(counters), &Host::new(&linux, "a"), &Discoveries::new()).is_empty());
         assert!(work_of(&os(""), &Host::new(&windows, "a"), &Discoveries::new()).is_empty());
+    }
+
+    /// Its groups are written out of order, which the work sorts by name, so the
+    /// agent couldn't work the order out from them.
+    #[test]
+    fn a_counters_blocks_labels_are_sent_in_the_order_its_metrics_have_them() {
+        let template = maxnines_protocol::templates::parse(
+            r#"template "iis" {
+                 name    = "IIS"
+                 service = "W3SVC"
+                 counters "workers" {
+                   object  = "Process V2"
+                   pattern = "^(?<site>[a-z]+):(?<pid>\\d+)$"
+                   groups  = { zone = "Zone", app = "App ID" }
+                   join {
+                     object  = "W3SVC_W3WP"
+                     pattern = "^(?<pid>\\d+)_(?<pool>.+)$"
+                   }
+                   metrics = { memory = "Working Set - Private" }
+                 }
+               }"#,
+        )
+        .unwrap();
+        let work = host_work(&template, None);
+        let workers = &work.counters[0];
+        let sorted: Vec<&String> = workers.groups.keys().collect();
+        assert_eq!(sorted, ["app", "zone"]);
+        // What it reads from counters as written, then its pattern's groups but
+        // the one only for joining, then what only the joined pattern has.
+        assert_eq!(workers.labels, ["zone", "app", "site", "pool"]);
+        maxnines_protocol::templates::work::check_work(std::slice::from_ref(&work)).unwrap();
+
+        // Which is the order the metric's series are named in here.
+        let metrics = crate::templates::metrics_of(&template);
+        let (memory, _) = metrics
+            .iter()
+            .find(|(metric, _)| metric.name == "iis.memory")
+            .unwrap();
+        assert_eq!(memory.labels(), workers.labels);
     }
 
     const IIS: &str = r#"

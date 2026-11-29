@@ -27,7 +27,6 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use maxnines_protocol::entries::Entry;
-use maxnines_protocol::templates::named_groups;
 use maxnines_protocol::templates::work::{
     CounterWork, CountersWork, Discovered, Instances, MAX_INSTANCES, QUERY_FIELD, TemplateErrors,
     TemplateWork, error_text, part_name,
@@ -214,38 +213,14 @@ fn series(work: &CountersWork, readings: &Readings) -> Option<Series> {
     Some(series)
 }
 
-/// The labels a counters block's series have, in the order the server names them:
-/// the label, or the groups read from counters, then the pattern's, less those only
-/// for joining, then the groups only the joined counter set's pattern has.
-pub fn labels(work: &CountersWork) -> Vec<String> {
-    let mut own: Vec<String> = match &work.instances {
-        Instances::Labelled(label) => return vec![label.clone()],
-        _ => work.groups.keys().cloned().collect(),
-    };
-    if let Instances::Pattern(pattern) = &work.instances {
-        own.extend(named_groups(pattern).unwrap_or_default());
-    }
-    let Some(join) = &work.join else {
-        return own;
-    };
-    let theirs = named_groups(&join.pattern).unwrap_or_default();
-    let mut labels: Vec<String> = own
-        .iter()
-        .filter(|name| !theirs.contains(name))
-        .cloned()
-        .collect();
-    labels.extend(theirs.iter().filter(|name| !own.contains(name)).cloned());
-    labels
-}
-
 /// What's said of a counter the host hasn't got.
 fn no_counter(work: &CountersWork, counter: &str) -> String {
     format!("Windows has no counter {}", path(work, counter))
 }
 
 /// One read of a template's counters block, at `time`, as entries: each metric's
-/// value for each series, by its labels' values in the order [`labels`] has them,
-/// a running total as the total read. `read` is what its counters gave, or why
+/// value for each series, by its labels' values in the order its work names them,
+/// which is the server's, a running total as the total read. `read` is what its counters gave, or why
 /// they couldn't be read at all, and `lacking` the counters the host hasn't got.
 /// What couldn't be read is why, on each metric it would have been, and a metric
 /// no instance had anything for is nothing.
@@ -281,14 +256,14 @@ pub fn entries(
     let Some(series) = series(work, readings) else {
         return failed(entries, "its pattern isn't a regular expression");
     };
-    let labels = labels(work);
     for (name, metric) in &metrics {
         if lacks(&metric.counter) {
             entries.error(name, &[], &no_counter(work, &metric.counter));
             continue;
         }
         for (found, values) in &series {
-            let series: Vec<&str> = labels
+            let series: Vec<&str> = work
+                .labels
                 .iter()
                 .map(|label| found.get(label).map_or("", String::as_str))
                 .collect();

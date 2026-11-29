@@ -17,7 +17,13 @@ fn metric(key: &str, counter: &str) -> CounterWork {
     }
 }
 
+/// A counters block labelled by its instances' names, if it's labelled so, and by
+/// nothing otherwise, until a test says what the server sent.
 fn block(instances: Instances, metrics: Vec<CounterWork>) -> CountersWork {
+    let labels = match &instances {
+        Instances::Labelled(label) => vec![label.clone()],
+        _ => Vec::new(),
+    };
     CountersWork {
         key: "pools".to_string(),
         object: "W3SVC_W3WP".to_string(),
@@ -25,9 +31,14 @@ fn block(instances: Instances, metrics: Vec<CounterWork>) -> CountersWork {
         exclude: Vec::new(),
         groups: BTreeMap::new(),
         join: None,
+        labels,
         interval: None,
         metrics,
     }
+}
+
+fn labels(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_string()).collect()
 }
 
 fn readings(counters: &[(&str, &[(&str, f64)])]) -> Readings {
@@ -350,21 +361,27 @@ fn a_reads_entries_are_each_series_metrics_with_a_running_total_as_the_total() {
 
 #[test]
 fn a_series_is_its_labels_values_in_the_order_the_server_names_them() {
-    // A pattern's groups in the order it has them, after any read from counters.
+    // Whatever order that is: the server's, which is the template's, and not one
+    // worked out here from the pattern and the groups read from counters.
     let mut work = block(
         Instances::Pattern(r"^(?<site>[a-z]+)_(?<app>[a-z]+)$".to_string()),
         vec![metric("requests", "Requests")],
     );
     work.groups = BTreeMap::from([("pid".to_string(), "ID Process".to_string())]);
-    assert_eq!(labels(&work), ["pid", "site", "app"]);
     let read = readings(&[
         ("Requests", &[("shop_cart", 2.0), ("odd", 1.0)]),
         ("ID Process", &[("shop_cart", 41.0), ("odd", 7.0)]),
     ]);
-    assert_eq!(
-        said(&entries("iis", &work, Ok(&read), &[], time())),
-        all(&[("iis.requests[41, shop, cart]", json!(2.0))])
-    );
+    for (order, series) in [
+        (["pid", "site", "app"], "iis.requests[41, shop, cart]"),
+        (["app", "pid", "site"], "iis.requests[cart, 41, shop]"),
+    ] {
+        work.labels = labels(&order);
+        assert_eq!(
+            said(&entries("iis", &work, Ok(&read), &[], time())),
+            all(&[(series, json!(2.0))])
+        );
+    }
 
     // A group in both patterns is only for joining, and the other's groups label.
     let mut joined = block(
@@ -375,7 +392,7 @@ fn a_series_is_its_labels_values_in_the_order_the_server_names_them() {
         object: "W3SVC_W3WP".to_string(),
         pattern: r"^(?<pid>\d+)_(?<pool>.+)$".to_string(),
     });
-    assert_eq!(labels(&joined), ["pool"]);
+    joined.labels = labels(&["pool"]);
     let mut read = readings(&[(
         "Working Set - Private",
         &[("w3wp:41", 100.0), ("w3wp:52", 50.0), ("w3wp:99", 7.0)],
@@ -391,7 +408,7 @@ fn a_series_is_its_labels_values_in_the_order_the_server_names_them() {
         Instances::One("_Total".to_string()),
         vec![metric("connections", "Current Connections")],
     );
-    assert!(labels(&one).is_empty());
+    assert!(one.labels.is_empty());
     let read = readings(&[("Current Connections", &[(ONLY, 9.0)])]);
     assert_eq!(
         said(&entries("iis", &one, Ok(&read), &[], time())),
@@ -403,10 +420,11 @@ fn a_series_is_its_labels_values_in_the_order_the_server_names_them() {
 /// its own, with nothing there, rather than left out.
 #[test]
 fn an_instance_with_nothing_for_a_label_is_a_series_of_its_own() {
-    let work = block(
+    let mut work = block(
         Instances::Pattern(r"^(?<site>[a-z]+)(?:_(?<app>[a-z]+))?$".to_string()),
         vec![metric("requests", "Requests")],
     );
+    work.labels = labels(&["site", "app"]);
     let read = readings(&[("Requests", &[("shop_cart", 2.0), ("blog", 1.0)])]);
     let entries = entries("iis", &work, Ok(&read), &[], time());
     let series: Vec<&[String]> = entries.iter().map(|entry| &entry.series[..]).collect();
@@ -626,6 +644,7 @@ fn this_host_reads_counters_counter_sets_and_the_registry() {
                 exclude: Vec::new(),
                 groups: BTreeMap::new(),
                 join: None,
+                labels: labels(&["core"]),
                 interval: None,
                 metrics: vec![metric("busy", "% Processor Time")],
             },
@@ -636,6 +655,7 @@ fn this_host_reads_counters_counter_sets_and_the_registry() {
                 exclude: Vec::new(),
                 groups: BTreeMap::new(),
                 join: None,
+                labels: Vec::new(),
                 interval: None,
                 metrics: vec![metric("available", "Available MBytes")],
             },
@@ -651,6 +671,7 @@ fn this_host_reads_counters_counter_sets_and_the_registry() {
                     object: "Processor".to_string(),
                     pattern: r"^(?<pid>(?<core>\d+))$".to_string(),
                 }),
+                labels: labels(&["core"]),
                 interval: None,
                 metrics: vec![metric("threads", "Thread Count")],
             },

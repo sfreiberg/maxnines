@@ -149,6 +149,10 @@ pub struct CountersWork {
     pub groups: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join: Option<JoinWork>,
+    /// The labels its series have, in the order the server names them, which is
+    /// the order each series' values are said in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
     /// How often it's read, if less often than every sample.
     #[serde(
         rename = "interval_secs",
@@ -466,9 +470,14 @@ fn check_counters(counters: &CountersWork) -> Result<()> {
         "{key:?} needs from 1 to {MAX_COLUMNS} metrics"
     );
     ensure!(
-        counters.exclude.len() <= MAX_INSTANCES && counters.groups.len() <= MAX_COLUMNS,
-        "{key:?} leaves out or groups too many"
+        counters.exclude.len() <= MAX_INSTANCES
+            && counters.groups.len() <= MAX_COLUMNS
+            && counters.labels.len() <= MAX_COLUMNS,
+        "{key:?} leaves out, groups or labels too many"
     );
+    for label in &counters.labels {
+        check_key(label)?;
+    }
     for metric in &counters.metrics {
         check_key(&metric.key)?;
         ensure!(name(&metric.counter), "{:?} needs a counter", metric.key);
@@ -548,6 +557,7 @@ mod tests {
                 exclude: Vec::new(),
                 groups: BTreeMap::new(),
                 join: None,
+                labels: vec!["pool".to_string()],
                 interval: None,
                 metrics: vec![CounterWork {
                     key: "active_requests".to_string(),
@@ -576,6 +586,10 @@ mod tests {
         assert_eq!(
             sent[0]["counters"][0]["instances"],
             serde_json::json!({ "pattern": r"^\d+_(?<pool>.+)$" })
+        );
+        assert_eq!(
+            sent[0]["counters"][0]["labels"],
+            serde_json::json!(["pool"])
         );
         let read: Vec<TemplateWork> = serde_json::from_value(sent).unwrap();
         assert_eq!(read, [host_work()]);
@@ -629,6 +643,9 @@ mod tests {
         assert!(
             refused(&|one| one.counters[0].instances = Instances::Labelled("Bad".into()))
                 .contains("isn't a key")
+        );
+        assert!(
+            refused(&|one| one.counters[0].labels = vec!["Bad".into()]).contains("isn't a key")
         );
     }
 }
