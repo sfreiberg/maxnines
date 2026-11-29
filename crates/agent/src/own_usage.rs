@@ -1,10 +1,9 @@
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
 use maxnines_collectors::descriptions::AGENT;
-use maxnines_collectors::entries::{Entries, at};
+use maxnines_collectors::entries::Entries;
 use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
-use serde_json::{Value, json};
 use sysinfo::{CpuRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 use crate::collector::Collector;
@@ -39,6 +38,39 @@ impl OwnUsageCollector {
             ProcessRefreshKind::nothing().with_cpu().with_memory(),
         );
     }
+
+    fn measure(&mut self) -> Result<Usage> {
+        self.look();
+        let process = self
+            .system
+            .process(self.pid)
+            .ok_or_else(|| anyhow!("can't find the agent's own process"))?;
+        // From when the process started rather than when this collector did, so a
+        // restart shows however the agent was started. It's what shows an agent
+        // that keeps crashing, which looks like no more than a reconnect otherwise.
+        let started = i64::try_from(process.start_time())
+            .ok()
+            .and_then(|seconds| DateTime::from_timestamp(seconds, 0));
+        let uptime_secs = started.map_or(0, |started| {
+            (maxnines_protocol::time::now() - started)
+                .num_seconds()
+                .max(0)
+        });
+        Ok(Usage {
+            memory_bytes: Some(own_memory().unwrap_or_else(|| process.memory())),
+            // As a share of the whole host, as other CPU figures are.
+            cpu_percent: Some(f64::from(process.cpu_usage()) / self.cores as f64),
+            uptime_secs: Some(uptime_secs),
+        })
+    }
+}
+
+/// What the agent is using, and how long it has run.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Usage {
+    memory_bytes: Option<u64>,
+    cpu_percent: Option<f64>,
+    uptime_secs: Option<i64>,
 }
 
 /// What macOS charges to the agent, which is what Activity Monitor shows. The
@@ -112,55 +144,39 @@ impl Collector for OwnUsageCollector {
         "agent"
     }
 
-    fn collect(&mut self) -> Result<Value> {
-        self.look();
-        let process = self
-            .system
-            .process(self.pid)
-            .ok_or_else(|| anyhow!("can't find the agent's own process"))?;
-        // From when the process started rather than when this collector did, so a
-        // restart shows however the agent was started. It's what shows an agent
-        // that keeps crashing, which looks like no more than a reconnect otherwise.
-        let started = i64::try_from(process.start_time())
-            .ok()
-            .and_then(|seconds| DateTime::from_timestamp(seconds, 0));
-        let uptime_secs = started.map_or(0, |started| {
-            (maxnines_protocol::time::now() - started)
-                .num_seconds()
-                .max(0)
-        });
-        Ok(json!({
-            "memory_bytes": own_memory().unwrap_or_else(|| process.memory()),
-            // As a share of the whole host, as other CPU figures are.
-            "cpu_percent": f64::from(process.cpu_usage()) / self.cores as f64,
-            "uptime_secs": uptime_secs,
-        }))
-    }
-
     fn descriptions(&self) -> &'static [Description] {
         &AGENT
     }
 
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time, &AGENT);
-        entries.read("agent.memory", &[], at(output, "memory_bytes"));
-        entries.read("agent.cpu", &[], at(output, "cpu_percent"));
-        entries.read("agent.uptime", &[], at(output, "uptime_secs"));
-        entries.done()
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+        Ok(usage_entries(&self.measure()?, time))
     }
+}
+
+fn usage_entries(usage: &Usage, time: DateTime<Utc>) -> Vec<Entry> {
+    let mut entries = Entries::at(time, &AGENT);
+    entries.count("agent.memory", &[], usage.memory_bytes);
+    entries.number("agent.cpu", &[], usage.cpu_percent);
+    entries.count("agent.uptime", &[], usage.uptime_secs);
+    entries.done()
 }
 
 #[cfg(test)]
 mod tests {
     use maxnines_collectors::entries::testing::{every_metric_has_an_entry, said, time};
+    use serde_json::{Value, json};
 
     use super::*;
 
     #[test]
     fn the_agents_entries_are_what_it_uses_and_how_long_it_has_run() {
         let collector = OwnUsageCollector::new().unwrap();
-        let output = json!({ "memory_bytes": 9_000_000, "cpu_percent": 0.5, "uptime_secs": 120 });
-        let entries = collector.entries(&output, time());
+        let usage = Usage {
+            memory_bytes: Some(9_000_000),
+            cpu_percent: Some(0.5),
+            uptime_secs: Some(120),
+        };
+        let entries = usage_entries(&usage, time());
         assert_eq!(
             said(&entries),
             [
@@ -172,7 +188,11 @@ mod tests {
         every_metric_has_an_entry(&collector, &entries);
 
         // Anything it couldn't say has nothing.
-        let bare = collector.entries(&json!({ "uptime_secs": 5 }), time());
+        let bare = Usage {
+            uptime_secs: Some(5),
+            ..Usage::default()
+        };
+        let bare = usage_entries(&bare, time());
         assert_eq!(
             said(&bare),
             [
@@ -188,8 +208,7 @@ mod tests {
     #[test]
     fn what_the_agent_really_uses_becomes_entries_for_its_metrics() {
         let mut collector = OwnUsageCollector::new().unwrap();
-        let output = collector.collect().unwrap();
-        let entries = collector.entries(&output, time());
+        let entries = collector.read(time()).unwrap();
         every_metric_has_an_entry(&collector, &entries);
         assert!(said(&entries).iter().all(|(_, value)| value.is_number()));
     }
@@ -199,14 +218,14 @@ mod tests {
         let mut collector = OwnUsageCollector::new().unwrap();
         std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
 
-        let output = collector.collect().unwrap();
+        let usage = collector.measure().unwrap();
 
-        assert!(output["memory_bytes"].as_u64().unwrap() > 0, "{output}");
-        let cpu = output["cpu_percent"].as_f64().unwrap();
-        assert!((0.0..=100.0).contains(&cpu), "{output}");
+        assert!(usage.memory_bytes.unwrap() > 0, "{usage:?}");
+        let cpu = usage.cpu_percent.unwrap();
+        assert!((0.0..=100.0).contains(&cpu), "{usage:?}");
         // This test process started moments ago, not when the host did.
-        let uptime = output["uptime_secs"].as_u64().unwrap();
-        assert!(uptime < 3600, "{output}");
+        let uptime = usage.uptime_secs.unwrap();
+        assert!((0..3600).contains(&uptime), "{usage:?}");
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
