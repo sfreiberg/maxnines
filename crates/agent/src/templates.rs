@@ -113,7 +113,7 @@ impl Collector for TemplateCollector {
     /// databases' as their tasks read them, and the host's counters as they're
     /// read now, at `time`. Nothing before anything's been read.
     fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        let mut entries = self.reader.read(time);
+        let mut entries = self.reader.read();
         entries.extend(self.host.read(self.interval, time));
         Ok(entries)
     }
@@ -217,10 +217,28 @@ mod tests {
         assert!(collector.metrics().is_empty());
     }
 
-    /// As entries it's why on every metric, said every time rather than once, and
-    /// a sample still has all it had.
+    /// What's read once there's anything, which a task of its own says, as of
+    /// when it said it, here moved to the time tests compare.
+    fn read_soon(collector: &mut TemplateCollector) -> Vec<Entry> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let read = collector.read(time()).unwrap();
+            if !read.is_empty() {
+                let at_test_time = |entry| Entry {
+                    time: time(),
+                    ..entry
+                };
+                return read.into_iter().map(at_test_time).collect();
+            }
+            assert!(std::time::Instant::now() < deadline, "nothing was said");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// As entries it's why on every metric, said at once and then once each
+    /// interval, and a sample still has all it had.
     #[test]
-    fn a_database_the_config_does_not_define_says_so_on_every_metric_every_time() {
+    fn a_database_the_config_does_not_define_says_so_on_every_metric() {
         let work = |database: &str| TemplateWork {
             template: "pg".to_string(),
             database: Some(database.to_string()),
@@ -246,7 +264,7 @@ mod tests {
             counters: Vec::new(),
         };
         let definitions = DatabaseDefinitions::new();
-        let interval = Duration::from_secs(1);
+        let interval = Duration::from_secs(3600);
         let mut collector =
             TemplateCollector::new(&[work("nowhere")], &definitions, interval).unwrap();
         let why = json!({ "error": "the agent's config has no database by that name" });
@@ -254,11 +272,11 @@ mod tests {
             ("pg.up[nowhere]".to_string(), json!(false)),
             ("pg.lag[nowhere]".to_string(), why.clone()),
         ];
-        for _ in 0..2 {
-            let entries = collector.read(time()).unwrap();
-            assert_eq!(said(&entries), wanted);
-            every_entry_is_for_its_metrics(&collector, &entries);
-        }
+        let entries = read_soon(&mut collector);
+        assert_eq!(said(&entries), wanted);
+        every_entry_is_for_its_metrics(&collector, &entries);
+        // Not again until its interval comes round.
+        assert_eq!(collector.read(time()).unwrap(), []);
         // The sample has what it would have had were no entries read.
         let output = collector.collect().unwrap();
         assert_eq!(
@@ -266,7 +284,6 @@ mod tests {
             json!([{ "labels": { "instance": "nowhere" }, "up": 0 }])
         );
         assert_eq!(output[ERRORS].as_array().map(Vec::len), Some(1));
-        assert_eq!(said(&collector.read(time()).unwrap()), wanted);
 
         // What it can say something of is what it reads now.
         assert!(collector.metrics().contains(&"pg.lag".to_string()));
@@ -275,7 +292,7 @@ mod tests {
         collector.update(&[other], &definitions, interval).unwrap();
         assert!(collector.metrics().contains(&"mysql.lag".to_string()));
         assert!(!collector.metrics().contains(&"pg.lag".to_string()));
-        let entries = collector.read(time()).unwrap();
+        let entries = read_soon(&mut collector);
         assert_eq!(
             said(&entries),
             [

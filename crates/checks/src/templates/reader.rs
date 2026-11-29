@@ -47,7 +47,7 @@ use serde_json::{Map, Value, json};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, interval, sleep_until};
 use tracing::warn;
 
 use super::{
@@ -160,6 +160,14 @@ impl Shared {
     }
 }
 
+/// A template and database that can't be read: why, and the task that says so
+/// once each interval, as a database's task says what it read.
+struct Unreadable {
+    error: String,
+    told: watch::Sender<Told>,
+    saying: AbortHandle,
+}
+
 struct Task {
     told: watch::Sender<Told>,
     /// Where it reads, and how it signs in, as it was started with.
@@ -228,9 +236,9 @@ pub struct Reader {
     results: Results,
     /// By template and database.
     tasks: HashMap<(String, String), Task>,
-    /// Why each template and database that can't be read can't, as last said, so
-    /// it's said once until it changes.
-    unreadable: HashMap<(String, String), String>,
+    /// Each template and database that can't be read, as where the database is
+    /// can't be said, by template and database.
+    unreadable: HashMap<(String, String), Unreadable>,
     /// What's read now, by template and database.
     work: BTreeMap<(String, String), TemplateWork>,
     /// Each database's connection, by name, as long as a task reads it.
@@ -272,10 +280,17 @@ impl Reader {
         }
         // What isn't wanted any more, or is somewhere else now, stops, and says
         // nothing more: its task finds whoever told it gone before it says anything.
-        self.unreadable.retain(|key, _| {
-            found
-                .get(&key.1)
-                .is_some_and(|now| now.is_err() && wanted.contains_key(key))
+        // What can't be read for another reason now says that instead.
+        self.unreadable.retain(|key, kept| {
+            let same = wanted.contains_key(key)
+                && found.get(&key.1).is_some_and(|now| {
+                    now.as_ref()
+                        .is_err_and(|error| format!("{error:#}") == kept.error)
+                });
+            if !same {
+                kept.saying.abort();
+            }
+            same
         });
         self.tasks.retain(|key, task| {
             let keep = wanted.contains_key(key)
@@ -340,8 +355,15 @@ impl Reader {
                 }
                 Err(error) => {
                     let error = format!("{error:#}");
+                    let told = (one.clone(), every);
                     let mut read = self.results.lock();
-                    if self.unreadable.get(&key) != Some(&error) {
+                    if let Some(kept) = self.unreadable.get(&key) {
+                        kept.told.send_if_modified(|current| {
+                            let changed = *current != told;
+                            *current = told;
+                            changed
+                        });
+                    } else {
                         warn!(
                             template,
                             database = name,
@@ -350,7 +372,18 @@ impl Reader {
                         );
                         let errors = BTreeMap::from([(CONNECTING.to_string(), error_text(&error))]);
                         read.say_errors(template, name, errors);
-                        self.unreadable.insert(key.clone(), error);
+                        let (told, listening) = watch::channel(told);
+                        let why = error_text(&error);
+                        let results = self.results.clone();
+                        let saying =
+                            runtime.spawn(say_unreadable(listening, name.clone(), why, results));
+                        let saying = saying.abort_handle();
+                        let kept = Unreadable {
+                            error,
+                            told,
+                            saying,
+                        };
+                        self.unreadable.insert(key.clone(), kept);
                     }
                     read.up.insert(key, false);
                 }
@@ -387,11 +420,9 @@ impl Reader {
     }
 
     /// What's been read since this was last asked, as entries, each with the time
-    /// it was read, and none twice: nothing before anything's been read. A
-    /// database that can't be said has no run to be read at, so it says why now,
-    /// at `time`, every time. Taking a sample's rows leaves these, and this leaves
-    /// those.
-    pub fn read(&self, time: DateTime<Utc>) -> Vec<Entry> {
+    /// it was read, and none twice: nothing before anything's been read. Taking a
+    /// sample's rows leaves these, and this leaves those.
+    pub fn read(&self) -> Vec<Entry> {
         let (runs, accounts) = {
             let mut read = self.results.lock();
             (
@@ -415,19 +446,6 @@ impl Reader {
                 .filter(|(database, _)| read(database))
                 .flat_map(|(_, entries)| entries),
         );
-        let none = BTreeMap::new();
-        for (key, work) in &self.work {
-            let Some(error) = self.unreadable.get(key) else {
-                continue;
-            };
-            let (template, database) = key;
-            all.extend(entries::up(template, database, false, time));
-            let error = error_text(error);
-            let queries = entries::unreachable(work, database, &none, &error, time);
-            all.extend(queries.into_iter().flat_map(|(_, entries)| entries));
-            // Its discovery can't run either, so what waits for it can't be read.
-            all.extend(entries::awaiting(work, database, &error, time));
-        }
         all
     }
 
@@ -501,6 +519,59 @@ impl Drop for Reader {
     fn drop(&mut self) {
         for task in self.tasks.values() {
             task.running.abort();
+        }
+        for unreadable in self.unreadable.values() {
+            unreadable.saying.abort();
+        }
+    }
+}
+
+/// Says why a template can't read a database, `error`, once each interval, as
+/// a database's task says what it read: that it isn't up, and why on everything
+/// its queries read and on everything waiting for its discovery, which can't run
+/// either. New work is said at once, then each interval. It stops once whoever
+/// told it is gone.
+async fn say_unreadable(
+    mut told: watch::Receiver<Told>,
+    database: String,
+    error: String,
+    results: Results,
+) {
+    let none = BTreeMap::new();
+    let mut schedule = interval(told.borrow().1);
+    loop {
+        tokio::select! {
+            _ = schedule.tick() => {}
+            changed = told.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                schedule = interval(told.borrow().1);
+                continue;
+            }
+        }
+        let (work, _) = told.borrow_and_update().clone();
+        let time = read_now();
+        let up = entries::up(&work.template, &database, false, time);
+        let mut runs = vec![(Part::Up, up)];
+        let queries = entries::unreachable(&work, &database, &none, &error, time);
+        runs.extend(
+            queries
+                .into_iter()
+                .map(|(query, entries)| (Part::Query(query), entries)),
+        );
+        if !work.awaiting.is_empty() {
+            let waiting = entries::awaiting(&work, &database, &error, time);
+            runs.push((Part::Awaiting, waiting));
+        }
+        let mut read = results.lock();
+        // Asked while holding what's read, as a database's task asks.
+        if told.has_changed().is_err() {
+            return;
+        }
+        for (part, entries) in runs {
+            let key = (work.template.clone(), database.clone(), part);
+            read.runs.insert(key, entries);
         }
     }
 }
@@ -1132,7 +1203,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut all = Vec::new();
         loop {
-            all.extend(reader.read(time()));
+            all.extend(reader.read());
             if done(&all) {
                 return all;
             }
@@ -1157,10 +1228,10 @@ mod tests {
     #[test]
     fn nothing_is_handed_over_before_anything_is_read() {
         let mut reader = Reader::new();
-        assert_eq!(reader.read(time()), []);
+        assert_eq!(reader.read(), []);
         assert!(reader.metrics().is_empty());
         reader.work.insert(key(), work("main"));
-        assert_eq!(reader.read(time()), []);
+        assert_eq!(reader.read(), []);
     }
 
     #[test]
@@ -1188,8 +1259,8 @@ mod tests {
 
         // Entries first: each once, and the sample's rows are still there.
         finish(&reader);
-        assert_eq!(reader.read(time()), both);
-        assert_eq!(reader.read(time()), []);
+        assert_eq!(reader.read(), both);
+        assert_eq!(reader.read(), []);
         let output = Value::Object(reader.results().take());
         assert_eq!(output["template.pg"][0]["backends"], 1.0);
 
@@ -1197,8 +1268,8 @@ mod tests {
         finish(&reader);
         assert!(has(&Value::Object(reader.results().take()), "backends"));
         assert!(!has(&Value::Object(reader.results().take()), "backends"));
-        assert_eq!(reader.read(time()), both);
-        assert_eq!(reader.read(time()), []);
+        assert_eq!(reader.read(), both);
+        assert_eq!(reader.read(), []);
     }
 
     fn found_in(database: &str, version: u64) -> Discovered {
@@ -1250,10 +1321,11 @@ mod tests {
         assert_eq!(reader.found(), [found_in("main", 16)]);
     }
 
-    /// A database the reader can't be told of has no run to read at, so it's said
-    /// each time entries are read, though a sample is told why only once.
-    #[tokio::test]
-    async fn a_database_that_can_not_be_said_says_why_on_every_metric_every_time() {
+    /// A database the reader can't be told of has no task to read it, so one says
+    /// why as a task that read it would: at once, then once each interval. A
+    /// sample is told why only once.
+    #[tokio::test(start_paused = true)]
+    async fn a_database_that_can_not_be_said_says_why_on_every_metric_each_interval() {
         let mut reader = Reader::new();
         let mut pg = work("nowhere");
         pg.queries[0].labels = vec!["name".to_string()];
@@ -1262,7 +1334,8 @@ mod tests {
         pg.queries[0].metrics = vec!["commits".to_string(), "backends".to_string()];
         // And what waits for its discovery, which can't run either.
         pg.awaiting = vec!["lag".to_string()];
-        reader.update(&[pg], Duration::from_secs(1), &Handle::current(), |_| {
+        let every = Duration::from_secs(60);
+        reader.update(&[pg], every, &Handle::current(), |_| {
             Err(anyhow!("no database by that name"))
         });
         let mut metrics: Vec<&str> = entries::ACCOUNT_METRICS.to_vec();
@@ -1276,17 +1349,33 @@ mod tests {
             ("pg.backends[nowhere]".to_string(), why.clone()),
             ("pg.lag[nowhere]".to_string(), why),
         ];
-        assert_eq!(said(&reader.read(time())), wanted);
+        tokio::task::yield_now().await;
+        assert_eq!(said(&at_test_time(reader.read())), wanted);
         assert!(reader.results().take().contains_key(ERRORS));
-        assert_eq!(said(&reader.read(time())), wanted);
+        assert_eq!(reader.read(), []);
+        sleep(every / 2).await;
+        assert_eq!(reader.read(), []);
+        // Its task says it again at the minute, just before this wakes.
+        sleep(every / 2 + Duration::from_millis(1)).await;
+        assert_eq!(said(&at_test_time(reader.read())), wanted);
         assert!(!reader.results().take().contains_key(ERRORS));
 
         // No longer read, so no longer said.
-        reader.update(&[], Duration::from_secs(1), &Handle::current(), |_| {
+        reader.update(&[], every, &Handle::current(), |_| {
             Err(anyhow!("no database by that name"))
         });
-        assert_eq!(reader.read(time()), []);
+        sleep(every * 2).await;
+        assert_eq!(reader.read(), []);
         assert!(reader.metrics().is_empty());
+    }
+
+    /// Entries as of whenever they were read, moved to the time tests compare.
+    fn at_test_time(entries: Vec<Entry>) -> Vec<Entry> {
+        let at_test_time = |entry| Entry {
+            time: time(),
+            ..entry
+        };
+        entries.into_iter().map(at_test_time).collect()
     }
 
     /// Nothing can listen on port 0, so this database never answers.
@@ -1478,7 +1567,7 @@ mod tests {
             &Handle::current(),
             |_| Ok(database.clone()),
         );
-        reader.read(time());
+        reader.read();
         let later = read_until(&reader, |entries| !readings(entries, "pg.up").is_empty()).await;
         assert!(readings(&later, "pg.lag").is_empty(), "{later:?}");
     }
@@ -1570,15 +1659,15 @@ mod tests {
             let said = said(&entries).into_iter();
             said.filter(|(name, _)| name != "pg.up[main]").collect()
         };
-        assert_eq!(of_what_waited(reader.read(time())), nothing);
+        assert_eq!(of_what_waited(reader.read()), nothing);
         // Once, as any run is.
-        assert_eq!(of_what_waited(reader.read(time())), []);
+        assert_eq!(of_what_waited(reader.read()), []);
 
         // Not once the template isn't read for that database at all, as nothing
         // is said of what's no longer read.
         reader.results.lock().runs.insert(run, worked);
         reader.update(&[], every, &Handle::current(), nowhere);
-        assert_eq!(reader.read(time()), []);
+        assert_eq!(reader.read(), []);
     }
 
     /// A try that failed and wasn't handed over before the work changed is only

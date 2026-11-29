@@ -289,7 +289,7 @@ impl ReadSoFar {
         let time = times::now();
         let (entries, found) = {
             let reader = lock(&self.reader);
-            (reader.read(time), reader.found())
+            (reader.read(), reader.found())
         };
         save_read(entries, found, &self.sent, time, to).await;
     }

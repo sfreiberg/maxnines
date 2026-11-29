@@ -71,3 +71,4 @@ fake-unifi = ["dep:rcgen"]
 [dev-dependencies]
 maxnines-collectors = { workspace = true, features = ["testing"] }
 rcgen = "0.14"
+tokio = { version = "1.54.1", features = ["macros", "test-util"] }
