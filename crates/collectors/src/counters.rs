@@ -17,10 +17,9 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use maxnines_protocol::descriptions::{Description, Unit, names_of};
 use maxnines_protocol::entries::Entry;
-use serde_json::{Map, Value, json};
 
 use crate::Collector;
-use crate::entries::{Entries, at, filled, named};
+use crate::entries::Entries;
 
 /// The most instances one wildcard path reports, as `\Process(*)` has one for every
 /// program running and each is a series on the server.
@@ -112,45 +111,47 @@ pub fn kept_instances(
     (kept, dropped)
 }
 
-/// The collector's output: an item for each configured path saying whether it works,
-/// and one for each value, by path. A path with no wildcard has both in one item. A
-/// wildcard path's item says how many instances there were beyond the most reported.
-pub fn output(readings: &[(String, Reading)]) -> Value {
-    fn item<'a>(
-        items: &'a mut BTreeMap<String, Map<String, Value>>,
-        name: &str,
-    ) -> &'a mut Map<String, Value> {
-        items.entry(name.to_string()).or_insert_with(|| {
-            let mut item = Map::new();
-            item.insert("name".into(), json!(name));
-            item
-        })
-    }
+/// What a look at the counters found of one name: a configured path, an instance
+/// of a wildcard path, or both, as a path can be configured on its own and covered
+/// by a wildcard path too.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Item {
+    /// Whether it works, for a configured path.
+    ok: Option<bool>,
+    /// How many instances there were beyond the most reported, for a configured
+    /// wildcard path that was read.
+    dropped: Option<usize>,
+    value: Option<f64>,
+    /// Why a configured path couldn't be read.
+    error: Option<&'static str>,
+}
 
-    let mut items = BTreeMap::new();
+/// What each configured path gave, by name: its own item says whether it works,
+/// and one with no wildcard has its value there too. A wildcard path's instances
+/// are each an item of their own, by their own paths.
+fn items(readings: &[(String, Reading)]) -> Vec<(String, Item)> {
+    let mut items: BTreeMap<String, Item> = BTreeMap::new();
     for (path, reading) in readings {
         match reading {
             Reading::Values { values, dropped } => {
-                let item_of_path = item(&mut items, path);
-                item_of_path.insert("ok".into(), json!(1));
+                let item = items.entry(path.clone()).or_default();
+                item.ok = Some(true);
                 if path.contains("(*)") {
-                    item_of_path.insert("dropped".into(), json!(dropped));
+                    item.dropped = Some(*dropped);
                 }
                 for (name, value) in values.iter().filter(|(_, value)| value.is_finite()) {
-                    item(&mut items, name).insert("value".into(), json!(value));
+                    items.entry(name.clone()).or_default().value = Some(*value);
                 }
             }
-            Reading::Waiting => {
-                item(&mut items, path).insert("ok".into(), json!(1));
-            }
+            Reading::Waiting => items.entry(path.clone()).or_default().ok = Some(true),
             Reading::Failed(error) => {
-                let item = item(&mut items, path);
-                item.insert("ok".into(), json!(0));
-                item.insert("error".into(), json!(error));
+                let item = items.entry(path.clone()).or_default();
+                item.ok = Some(false);
+                item.error = Some(*error);
             }
         }
     }
-    Value::Array(items.into_values().map(Value::Object).collect())
+    items.into_iter().collect()
 }
 
 /// Reads the counters it's given, and only those.
@@ -171,69 +172,69 @@ impl Collector for CounterCollector {
         "counters"
     }
 
-    fn collect(&mut self) -> Result<Value> {
-        Ok(output(&self.counters.read()))
-    }
-
     fn descriptions(&self) -> &'static [Description] {
         &COUNTER_DESCRIPTIONS
     }
 
-    /// A configured path's own item says whether it works. One with no wildcard
-    /// has its value there too, and a wildcard path's instances are each an item
-    /// of their own, which is a series under the path's: the path, then the
-    /// instance.
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time, &COUNTER_DESCRIPTIONS);
-        let items = output.as_array().map(Vec::as_slice).unwrap_or_default();
-        let named = || named(items, "name");
-        // The wildcard paths that were read, which are what the other items can be
-        // instances of. One that failed has an error for everything under it, which
-        // a value read in the same look can't be under.
-        let wildcards: Vec<&str> = named()
-            .filter(|(name, item)| item.get("ok").is_some() && name.contains("(*)"))
-            .filter(|(_, item)| filled(at(item, "error")).is_null())
-            .map(|(name, _)| name)
-            .collect();
-        for (name, item) in named() {
-            let value = at(item, "value");
-            // An instance of a wildcard path, which says nothing of whether the
-            // path works. A path configured on its own can be one too, when a
-            // wildcard path that was read covers it.
-            let of = wildcards
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+        Ok(counter_entries(&items(&self.counters.read()), time))
+    }
+}
+
+/// A configured path's own item says whether it works. One with no wildcard has
+/// its value there too, and a wildcard path's instances are each an item of their
+/// own, which is a series under the path's: the path, then the instance.
+fn counter_entries(items: &[(String, Item)], time: DateTime<Utc>) -> Vec<Entry> {
+    let mut entries = Entries::at(time, &COUNTER_DESCRIPTIONS);
+    // The wildcard paths that were read, which are what the other items can be
+    // instances of. One that failed has an error for everything under it, which a
+    // value read in the same look can't be under.
+    let wildcards: Vec<&str> = items
+        .iter()
+        .filter(|(name, item)| item.ok.is_some() && name.contains("(*)"))
+        .filter(|(_, item)| item.error.is_none())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    for (name, item) in items {
+        let name = name.as_str();
+        // An instance of a wildcard path, which says nothing of whether the path
+        // works. A path configured on its own can be one too, when a wildcard path
+        // that was read covers it.
+        let of = wildcards
+            .iter()
+            .filter_map(|path| Some((*path, instance_of(path, name)?)));
+        for (path, instance) in of.filter(|_| item.value.is_some()) {
+            entries.number("counter.value", &[path, instance], item.value);
+        }
+        if item.ok.is_none() {
+            continue;
+        }
+        // A path that fails is a value of whether it works, and why is the error
+        // of what it didn't give, which the path's own series speaks for. One that
+        // works says its value, or each of its instances', or that it has none, so
+        // the error ends either way.
+        entries.flag("counter.ok", &[name], item.ok);
+        let wildcard = name.contains("(*)");
+        let has_instances = wildcard
+            && items
                 .iter()
-                .filter_map(|path| Some((*path, instance_of(path, name)?)));
-            for (path, instance) in of.filter(|_| !value.is_null()) {
-                entries.read("counter.value", &[path, instance], value);
-            }
-            if item.get("ok").is_none() {
-                continue;
-            }
-            // A path that fails is a value of whether it works, and why is the
-            // error of what it didn't give, which the path's own series speaks
-            // for. One that works says its value, or each of its instances', or
-            // that it has none, so the error ends either way.
-            entries.read("counter.ok", &[name], at(item, "ok"));
-            let why = filled(at(item, "error")).as_str();
-            let wildcard = name.contains("(*)");
-            let has_instances = wildcard
-                && named().any(|(other, item)| {
-                    instance_of(name, other).is_some() && !at(item, "value").is_null()
-                });
-            match why {
-                Some(why) if value.is_null() => entries.error("counter.value", &[name], why),
-                _ if value.is_null() && has_instances => {}
-                _ => entries.read("counter.value", &[name], value),
-            }
-            // Only a wildcard path has instances to leave out.
-            if wildcard {
-                entries.read_or("counter.dropped", &[name], at(item, "dropped"), why);
+                .any(|(other, item)| instance_of(name, other).is_some() && item.value.is_some());
+        match item.error {
+            Some(why) if item.value.is_none() => entries.error("counter.value", &[name], why),
+            _ if item.value.is_none() && has_instances => {}
+            _ => entries.number("counter.value", &[name], item.value),
+        }
+        // Only a wildcard path has instances to leave out.
+        if wildcard {
+            match (item.dropped, item.error) {
+                (None, Some(why)) => entries.error("counter.dropped", &[name], why),
+                (dropped, _) => entries.count("counter.dropped", &[name], dropped),
             }
         }
-        // With no paths, or none with a wildcard, the metric has nothing.
-        entries.fill(&COUNTER_METRICS);
-        entries.done()
     }
+    // With no paths, or none with a wildcard, the metric has nothing.
+    entries.fill(&COUNTER_METRICS);
+    entries.done()
 }
 
 /// A counter's metrics: whether its path works, each value, and how many instances
@@ -471,32 +472,65 @@ pub(crate) mod pdh {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
     use crate::entries::testing::{every_metric_has_an_entry, said, time};
+
+    /// Items by name, as a look at the counters finds them.
+    fn found(items: &[(&str, Item)]) -> Vec<(String, Item)> {
+        items
+            .iter()
+            .map(|(name, item)| (name.to_string(), item.clone()))
+            .collect()
+    }
+
+    fn works(value: Option<f64>, dropped: Option<usize>) -> Item {
+        Item {
+            ok: Some(true),
+            dropped,
+            value,
+            error: None,
+        }
+    }
+
+    fn fails(error: &'static str) -> Item {
+        Item {
+            ok: Some(false),
+            dropped: None,
+            value: None,
+            error: Some(error),
+        }
+    }
+
+    fn instance(value: f64) -> Item {
+        Item {
+            value: Some(value),
+            ..Item::default()
+        }
+    }
 
     #[test]
     fn counter_entries_have_a_series_for_each_path_and_each_instance() {
         let collector = CounterCollector::new(Vec::new());
-        let output = json!([
-            { "name": r"\Memory\Available MBytes", "ok": 1, "value": 2048.0 },
-            { "name": r"\PhysicalDisk(*)\Disk Reads/sec", "ok": 1, "dropped": 2 },
-            { "name": r"\PhysicalDisk(0 C:)\Disk Reads/sec", "value": 3.0 },
+        let items = found(&[
+            (r"\Memory\Available MBytes", works(Some(2048.0), None)),
+            (r"\PhysicalDisk(*)\Disk Reads/sec", works(None, Some(2))),
+            (r"\PhysicalDisk(0 C:)\Disk Reads/sec", instance(3.0)),
             // A rate waiting for its second look.
-            { "name": r"\PhysicalDisk(_Total)\Disk Writes/sec", "ok": 1 },
+            (r"\PhysicalDisk(_Total)\Disk Writes/sec", works(None, None)),
             // Paths that fail say why.
-            { "name": r"\Nothing\Here", "ok": 0, "error": NOT_FOUND },
-            { "name": r"\Nothing(*)\Here", "ok": 0, "error": NOT_READ },
+            (r"\Nothing\Here", fails(NOT_FOUND)),
+            (r"\Nothing(*)\Here", fails(NOT_READ)),
             // A wildcard path that works and has no instances.
-            { "name": r"\Idle(*)\Jobs", "ok": 1, "dropped": 0 },
+            (r"\Idle(*)\Jobs", works(None, Some(0))),
             // A path configured on its own that a wildcard path covers too.
-            { "name": r"\Process(*)\Threads", "ok": 1, "dropped": 0 },
-            { "name": r"\Process(a.b (1))\Threads", "ok": 1, "value": 4.0 },
+            (r"\Process(*)\Threads", works(None, Some(0))),
+            (r"\Process(a.b (1))\Threads", works(Some(4.0), None)),
             // A value that's no configured path's instance is nobody's.
-            { "name": r"\Other(x)\Jobs", "value": 5.0 },
-            // One without a name can't be told from the others.
-            { "ok": 1, "value": 1.0 },
+            (r"\Other(x)\Jobs", instance(5.0)),
         ]);
-        let entries = collector.entries(&output, time());
+        let entries = counter_entries(&items, time());
         let of = |name: &str| name.to_string();
         assert_eq!(
             said(&entries),
@@ -560,18 +594,16 @@ mod tests {
         every_metric_has_an_entry(&collector, &entries);
 
         // With no paths, each metric has nothing.
-        for output in [json!([]), Value::Null] {
-            let none = collector.entries(&output, time());
-            assert_eq!(
-                said(&none),
-                [
-                    (of("counter.ok"), Value::Null),
-                    (of("counter.value"), Value::Null),
-                    (of("counter.dropped"), Value::Null),
-                ]
-            );
-            every_metric_has_an_entry(&collector, &none);
-        }
+        let none = counter_entries(&[], time());
+        assert_eq!(
+            said(&none),
+            [
+                (of("counter.ok"), Value::Null),
+                (of("counter.value"), Value::Null),
+                (of("counter.dropped"), Value::Null),
+            ]
+        );
+        every_metric_has_an_entry(&collector, &none);
     }
 
     /// The wildcard path's error speaks for everything under it, so what was read of
@@ -589,7 +621,7 @@ mod tests {
             (wildcard.clone(), Reading::Failed(NOT_READ)),
             (own.clone(), read.clone()),
         ];
-        let entries = collector.entries(&output(&readings), time());
+        let entries = counter_entries(&items(&readings), time());
         let of = |name: &str| name.to_string();
         assert_eq!(
             said(&entries),
@@ -612,7 +644,7 @@ mod tests {
         // One that's waiting for its second look was read, so it's as any other
         // that works.
         let readings = [(wildcard, Reading::Waiting), (own, read)];
-        let entries = collector.entries(&output(&readings), time());
+        let entries = counter_entries(&items(&readings), time());
         assert!(
             said(&entries).contains(&(
                 of(r"counter.value[\Process(*)\Threads, _Total]"),
@@ -655,7 +687,7 @@ mod tests {
             ),
             (r"\Nothing\Here".to_string(), Reading::Failed(NOT_FOUND)),
         ];
-        let entries = collector.entries(&output(&readings), time());
+        let entries = counter_entries(&items(&readings), time());
         let of = |name: &str| name.to_string();
         assert_eq!(
             said(&entries),
@@ -675,11 +707,11 @@ mod tests {
     }
 
     #[test]
-    fn reading_no_counters_really_collects_nothing_for_each_metric() {
+    fn reading_no_counters_really_reads_nothing_for_each_metric() {
         let mut collector = CounterCollector::new(Vec::new());
-        let output = collector.collect().unwrap();
-        assert_eq!(output, json!([]));
-        every_metric_has_an_entry(&collector, &collector.entries(&output, time()));
+        assert_eq!(items(&collector.counters.read()), []);
+        let entries = collector.read(time()).unwrap();
+        every_metric_has_an_entry(&collector, &entries);
     }
 
     #[test]
@@ -734,10 +766,7 @@ mod tests {
                 dropped: 0,
             },
         )];
-        assert_eq!(
-            output(&readings),
-            json!([{ "name": path, "ok": 1, "value": 12.5 }])
-        );
+        assert_eq!(items(&readings), found(&[(&path, works(Some(12.5), None))]));
     }
 
     #[test]
@@ -749,11 +778,11 @@ mod tests {
         ];
         let readings = [(path.clone(), Reading::Values { values, dropped: 2 })];
         assert_eq!(
-            output(&readings),
-            json!([
-                { "name": r"\PhysicalDisk(*)\Disk Reads/sec", "ok": 1, "dropped": 2 },
-                { "name": r"\PhysicalDisk(0 C:)\Disk Reads/sec", "value": 3.0 },
-                { "name": r"\PhysicalDisk(_Total)\Disk Reads/sec", "value": 3.0 },
+            items(&readings),
+            found(&[
+                (r"\PhysicalDisk(*)\Disk Reads/sec", works(None, Some(2))),
+                (r"\PhysicalDisk(0 C:)\Disk Reads/sec", instance(3.0)),
+                (r"\PhysicalDisk(_Total)\Disk Reads/sec", instance(3.0)),
             ])
         );
     }
@@ -791,10 +820,10 @@ mod tests {
             ),
         ];
         assert_eq!(
-            output(&readings),
-            json!([
-                { "name": r"\Nothing\Here", "ok": 0, "error": NOT_FOUND },
-                { "name": r"\PhysicalDisk(_Total)\Disk Reads/sec", "ok": 1 },
+            items(&readings),
+            found(&[
+                (r"\Nothing\Here", fails(NOT_FOUND)),
+                (r"\PhysicalDisk(_Total)\Disk Reads/sec", works(None, None)),
             ])
         );
     }
@@ -809,15 +838,15 @@ mod tests {
                 dropped: 0,
             },
         )];
-        assert_eq!(output(&readings), json!([{ "name": path, "ok": 1 }]));
+        assert_eq!(items(&readings), found(&[(&path, works(None, None))]));
     }
 
     #[cfg(not(windows))]
     #[test]
     fn elsewhere_every_path_says_counters_are_only_on_windows() {
         let mut collector = CounterCollector::new(vec![r"\Memory\Available MBytes".into()]);
-        let output = collector.collect().unwrap();
-        assert_eq!(output[0]["error"], NOT_WINDOWS);
+        let read = items(&collector.counters.read());
+        assert_eq!(read[0].1.error, Some(NOT_WINDOWS));
     }
 
     #[cfg(windows)]
@@ -829,25 +858,20 @@ mod tests {
             r"\No Such Object\Nothing".into(),
         ]);
         std::thread::sleep(std::time::Duration::from_millis(250));
-        let output = collector.collect().unwrap();
+        let read = items(&collector.counters.read());
         let item = |name: &str| {
-            output
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|item| item["name"] == name)
-                .cloned()
-                .unwrap_or_else(|| panic!("no {name} in {output}"))
+            read.iter()
+                .find(|(found, _)| found == name)
+                .map(|(_, item)| item.clone())
+                .unwrap_or_else(|| panic!("no {name} in {read:?}"))
         };
 
         let memory = item(r"\Memory\Available MBytes");
-        assert_eq!(memory["ok"], 1, "{output}");
-        assert!(memory["value"].as_f64().unwrap() > 0.0, "{output}");
-        assert_eq!(item(r"\Processor(*)\% Processor Time")["ok"], 1);
-        let total = item(r"\Processor(_Total)\% Processor Time")["value"]
-            .as_f64()
-            .unwrap();
-        assert!((0.0..=100.0 * 1024.0).contains(&total), "{output}");
-        assert_eq!(item(r"\No Such Object\Nothing")["error"], NOT_FOUND);
+        assert_eq!(memory.ok, Some(true), "{read:?}");
+        assert!(memory.value.unwrap() > 0.0, "{read:?}");
+        assert_eq!(item(r"\Processor(*)\% Processor Time").ok, Some(true));
+        let total = item(r"\Processor(_Total)\% Processor Time").value.unwrap();
+        assert!((0.0..=100.0 * 1024.0).contains(&total), "{read:?}");
+        assert_eq!(item(r"\No Such Object\Nothing").error, Some(NOT_FOUND));
     }
 }
