@@ -17,18 +17,17 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use maxnines_collectors::descriptions::CUSTOM;
-use maxnines_collectors::entries::{Entries, at, filled, owners};
+use maxnines_collectors::entries::{Entries, under};
 use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::is_custom_metric_name;
 use serde::Deserialize;
-use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::{oneshot, watch};
 use tokio::time::timeout;
 
-use crate::background::{Background, FAILED_UNEXPECTEDLY, rows_of};
+use crate::background::{Background, FAILED_UNEXPECTEDLY};
 use crate::collector::Collector;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -103,24 +102,32 @@ pub fn check_definitions(definitions: &Definitions) -> Result<()> {
 }
 
 pub struct CustomCollector {
-    background: Background,
+    background: Background<Measured>,
+}
+
+/// What a command's run gave, by the name it's run under, or why it gave nothing.
+#[derive(Debug, Clone, PartialEq)]
+struct Measured {
+    name: String,
+    result: Result<Reading, String>,
 }
 
 impl CustomCollector {
     pub fn new(names: Vec<String>, definitions: &Definitions, interval: Duration) -> Result<Self> {
         let mut background = Background::new();
         for name in names {
+            let measured = |result| Measured {
+                name: name.clone(),
+                result,
+            };
             let Some(metric) = definitions.get(&name).cloned() else {
-                background.constant(
-                    Value::Array(report(&name, Err(NOT_DEFINED.to_string()))),
-                    interval,
-                )?;
+                background.constant(measured(Err(NOT_DEFINED.to_string())), interval)?;
                 continue;
             };
+            let late = measured(Err(TIMED_OUT.to_string()));
+            let broke = measured(Err(FAILED_UNEXPECTEDLY.to_string()));
             let limit = metric.limit();
             let wanted = Arc::new((name, metric));
-            let late = Value::Array(report(&wanted.0, Err(TIMED_OUT.to_string())));
-            let broke = Value::Array(report(&wanted.0, Err(FAILED_UNEXPECTEDLY.to_string())));
             let reported = wanted.clone();
             let panicked = broke.clone();
             background.repeat_one(
@@ -131,7 +138,10 @@ impl CustomCollector {
                     async move { measure(&wanted.0, &wanted.1, limit).await }
                 },
                 move |found| match found {
-                    Ok(result) => Value::Array(report(&reported.0, result)),
+                    Ok(result) => Measured {
+                        name: reported.0.clone(),
+                        result,
+                    },
                     Err(missed) => missed.pick(&late, &broke),
                 },
                 panicked,
@@ -146,10 +156,6 @@ impl Collector for CustomCollector {
         "custom"
     }
 
-    fn collect(&mut self) -> Result<Value> {
-        Ok(self.background.rows())
-    }
-
     fn descriptions(&self) -> &'static [Description] {
         &CUSTOM
     }
@@ -159,64 +165,47 @@ impl Collector for CustomCollector {
     }
 
     fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(self
-            .background
-            .read(|result, time| self.entries(result, time)))
-    }
-
-    /// One command's run, or each item of a list, under the command's own names
-    /// only, as each runs apart from the others. A command's own item says whether
-    /// it worked. One value is on that item, and several are each an item after it,
-    /// which is a series under the command's: the command, then the value's name.
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        let mut entries = Entries::at(time, &CUSTOM);
-        // One of several values is named by its command and its own name, joined
-        // by a dot, and says nothing of whether the command worked.
-        for command in owners(rows_of(output), "ok", '.') {
-            let (name, item) = (command.name, command.item);
-            let value = at(item, "value");
-            // A command that failed is a value of whether it worked, and why is the
-            // error of the values it didn't give, which the command's own series
-            // speaks for. One that worked says its value, or each of several, or
-            // that it has none, so the error ends either way.
-            entries.read("custom.ok", &[name], at(item, "ok"));
-            match filled(at(item, "error")).as_str() {
-                Some(why) if value.is_null() => entries.error("custom.value", &[name], why),
-                _ if value.is_null() && !command.under.is_empty() => {}
-                _ => entries.read("custom.value", &[name], value),
-            }
-            for (label, item) in command.under {
-                entries.read("custom.value", &[name, label], at(item, "value"));
-            }
-        }
-        entries.done()
+        Ok(self.background.read(measured_entries))
     }
 }
 
+/// One command's run, under the command's own name only, as each runs apart from
+/// the others: whether it worked, and its value, or each of several as a series
+/// under the command's, the command then the value's own name.
+fn measured_entries(measured: &Measured, time: DateTime<Utc>) -> Vec<Entry> {
+    let mut entries = Entries::at(time, &CUSTOM);
+    let name = measured.name.as_str();
+    // A command that failed is a value of whether it worked, and why is the error
+    // of the values it didn't give, which the command's own series speaks for. One
+    // that worked says its value, or each of several, or that it has none, so the
+    // error ends either way.
+    entries.flag("custom.ok", &[name], Some(measured.result.is_ok()));
+    match &measured.result {
+        Ok(Reading::One(value)) => entries.number("custom.value", &[name], Some(*value)),
+        Ok(Reading::Several(values)) => {
+            // Each is named by its command and its own name, joined by a dot.
+            let values: Vec<(&str, f64)> = values
+                .iter()
+                .filter_map(|(full, value)| Some((under(full, name, '.')?, *value)))
+                .collect();
+            if values.is_empty() {
+                entries.nothing("custom.value", &[name]);
+            }
+            for (label, value) in values {
+                entries.number("custom.value", &[name, label], Some(value));
+            }
+        }
+        Err(why) => entries.error("custom.value", &[name], why),
+    }
+    entries.done()
+}
+
 /// What a command printed.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Reading {
     One(f64),
     /// Full series names and their values.
     Several(BTreeMap<String, f64>),
-}
-
-/// One item per series. Whether the command worked goes on an item of its own
-/// when there are several values, as a failure can't say which ones it would have
-/// given, and it's what an alert watches. The values come straight after it, which
-/// is how its entries know whose they are.
-fn report(name: &str, result: Result<Reading, String>) -> Vec<Value> {
-    match result {
-        Ok(Reading::One(value)) => vec![json!({ "name": name, "ok": 1, "value": value })],
-        Ok(Reading::Several(values)) => std::iter::once(json!({ "name": name, "ok": 1 }))
-            .chain(
-                values
-                    .into_iter()
-                    .map(|(name, value)| json!({ "name": name, "value": value })),
-            )
-            .collect(),
-        Err(error) => vec![json!({ "name": name, "ok": 0, "error": error })],
-    }
 }
 
 /// Runs a command and gives what it printed.
@@ -448,6 +437,7 @@ mod tests {
     use maxnines_collectors::entries::testing::{
         every_entry_is_for_its_metrics, every_metric_has_an_entry, said, time,
     };
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::background::testing::{
@@ -459,29 +449,44 @@ mod tests {
         CustomCollector::new(Vec::new(), &Definitions::new(), Duration::from_secs(3600)).unwrap()
     }
 
+    fn measured(name: &str, result: Result<Reading, String>) -> Measured {
+        Measured {
+            name: name.to_string(),
+            result,
+        }
+    }
+
+    /// Several values, by their full names.
+    fn several(values: &[(&str, f64)]) -> Result<Reading, String> {
+        let values = values
+            .iter()
+            .map(|(name, value)| (name.to_string(), *value))
+            .collect();
+        Ok(Reading::Several(values))
+    }
+
+    /// What each of these runs says.
+    fn entries_of(runs: &[Measured]) -> Vec<Entry> {
+        runs.iter()
+            .flat_map(|run| measured_entries(run, time()))
+            .collect()
+    }
+
     #[test]
     fn custom_entries_have_a_series_for_each_command_and_each_of_its_values() {
         let collector = running_nothing();
-        let output = json!([
-            { "name": "queue", "ok": 1, "value": 12.0 },
-            // One that gave several values, each an item of its own.
-            { "name": "app", "ok": 1 },
-            { "name": "app.jobs", "value": 3.0 },
-            { "name": "app.workers" },
+        let runs = [
+            measured("queue", Ok(Reading::One(12.0))),
+            // One that gave several values.
+            measured("app", several(&[("app.jobs", 3.0)])),
             // A name can hold dots, and so can a value's.
-            { "name": "db.main", "ok": 1 },
-            { "name": "db.main.lag.secs", "value": 0.5 },
-            // A value that isn't under the command before it is nobody's.
-            { "name": "other.size", "value": 1.0 },
+            measured("db.main", several(&[("db.main.lag.secs", 0.5)])),
             // One that failed says why.
-            { "name": "backup", "ok": 0, "error": "timed out" },
+            measured("backup", Err("timed out".to_string())),
             // One that worked and gave nothing.
-            { "name": "idle", "ok": 1 },
-            // One without a name can't be told from the others, nor can its values.
-            { "ok": 1, "value": 1.0 },
-            { "name": "idle.late", "value": 2.0 },
-        ]);
-        let entries = collector.entries(&output, time());
+            measured("idle", several(&[])),
+        ];
+        let entries = entries_of(&runs);
         let of = |name: &str| name.to_string();
         assert_eq!(
             said(&entries),
@@ -491,7 +496,6 @@ mod tests {
                 // Its values are under it, and it says nothing of them itself.
                 (of("custom.ok[app]"), json!(true)),
                 (of("custom.value[app, jobs]"), json!(3.0)),
-                (of("custom.value[app, workers]"), Value::Null),
                 (of("custom.ok[db.main]"), json!(true)),
                 (of("custom.value[db.main, lag.secs]"), json!(0.5)),
                 // Failing is what it found, and why is the error of its values.
@@ -503,21 +507,14 @@ mod tests {
         );
         every_metric_has_an_entry(&collector, &entries);
         each_is_for_a_series(&entries);
-
-        // With no commands, or none run yet, nothing is said, as nothing one
-        // command says is about the others.
-        for output in [json!([]), Value::Null] {
-            assert_eq!(collector.entries(&output, time()), []);
-        }
     }
 
     #[test]
     fn each_commands_run_is_its_own_and_handed_over_once() {
-        let several = Reading::Several(BTreeMap::from([("app.jobs".to_string(), 3.0)]));
         let mut collector = CustomCollector {
             background: Background::holding([
-                Value::Array(report("app", Ok(several))),
-                Value::Array(report("gone", Err(NOT_DEFINED.to_string()))),
+                measured("app", several(&[("app.jobs", 3.0)])),
+                measured("gone", Err(NOT_DEFINED.to_string())),
             ]),
         };
         let read = read_once(&mut collector);
@@ -530,16 +527,13 @@ mod tests {
     /// before's, which is handed over too if it hadn't been.
     #[test]
     fn a_run_that_panics_as_it_is_published_is_an_error_on_the_commands_values() {
-        let several = Reading::Several(BTreeMap::from([("app.jobs".to_string(), 3.0)]));
-        let known = Value::Array(report("app", Ok(several)));
-        let broke = Value::Array(report("app", Err(FAILED_UNEXPECTEDLY.to_string())));
+        let known = measured("app", several(&[("app.jobs", 3.0)]));
+        let broke = measured("app", Err(FAILED_UNEXPECTEDLY.to_string()));
         let mut collector = CustomCollector {
             background: Background::unpublished_after(known.clone(), broke),
         };
-        assert_eq!(collector.collect().unwrap(), known);
-        let broke = read_after_breaking(&mut collector, |collector, time| {
-            collector.entries(&known, time)
-        });
+        assert_eq!(collector.background.newest(), [Some(known.clone())]);
+        let broke = read_after_breaking(&mut collector, |_, time| measured_entries(&known, time));
         every_metric_has_an_entry(&collector, &broke);
         assert_eq!(broke.len(), 2);
         assert_eq!(
@@ -573,11 +567,11 @@ mod tests {
     #[test]
     fn what_a_command_reports_becomes_entries() {
         let collector = running_nothing();
-        let several = Reading::Several(BTreeMap::from([("app.jobs".to_string(), 3.0)]));
-        let mut output = report("queue", Ok(Reading::One(12.0)));
-        output.extend(report("app", Ok(several)));
-        output.extend(report("gone", Err(NOT_DEFINED.to_string())));
-        let entries = collector.entries(&Value::Array(output), time());
+        let entries = entries_of(&[
+            measured("queue", Ok(Reading::One(12.0))),
+            measured("app", several(&[("app.jobs", 3.0)])),
+            measured("gone", Err(NOT_DEFINED.to_string())),
+        ]);
         let of = |name: &str| name.to_string();
         assert_eq!(
             said(&entries),
@@ -598,24 +592,19 @@ mod tests {
     /// from before on the command's own series still ends.
     #[test]
     fn a_value_with_a_blank_name_is_not_one_of_the_commands_values() {
-        let collector = running_nothing();
         let of = |name: &str| name.to_string();
-        let output = json!([{ "name": "app", "ok": 1 }, { "name": "app. ", "value": 1.0 }]);
+        let run = measured("app", several(&[("app. ", 1.0)]));
         assert_eq!(
-            said(&collector.entries(&output, time())),
+            said(&measured_entries(&run, time())),
             [
                 (of("custom.ok[app]"), json!(true)),
                 (of("custom.value[app]"), Value::Null),
             ]
         );
         // Beside one that can, the command says nothing of its values itself.
-        let output = json!([
-            { "name": "app", "ok": 1 },
-            { "name": "app. ", "value": 1.0 },
-            { "name": "app.jobs", "value": 3.0 },
-        ]);
+        let run = measured("app", several(&[("app. ", 1.0), ("app.jobs", 3.0)]));
         assert_eq!(
-            said(&collector.entries(&output, time())),
+            said(&measured_entries(&run, time())),
             [
                 (of("custom.ok[app]"), json!(true)),
                 (of("custom.value[app, jobs]"), json!(3.0)),
@@ -624,9 +613,8 @@ mod tests {
     }
 
     #[test]
-    fn running_no_commands_collects_and_says_nothing() {
+    fn running_no_commands_says_nothing() {
         let mut collector = running_nothing();
-        assert_eq!(collector.collect().unwrap(), json!([]));
         assert_eq!(collector.read(time()).unwrap(), []);
     }
 
@@ -716,30 +704,6 @@ mod tests {
         };
         assert!(parse_output("m", fields(MAX_VALUES).as_bytes()).is_some());
         assert!(parse_output("m", fields(MAX_VALUES + 1).as_bytes()).is_none());
-    }
-
-    #[test]
-    fn a_report_has_the_value_or_the_problem() {
-        assert_eq!(
-            report("a", Ok(Reading::One(2.5))),
-            [json!({ "name": "a", "ok": 1, "value": 2.5 })]
-        );
-        assert_eq!(
-            report("a", Err("broke".to_string())),
-            [json!({ "name": "a", "ok": 0, "error": "broke" })]
-        );
-    }
-
-    #[test]
-    fn several_values_report_that_the_command_worked_on_its_own_item() {
-        let values = BTreeMap::from([("a.x".to_string(), 1.0)]);
-        assert_eq!(
-            report("a", Ok(Reading::Several(values))),
-            [
-                json!({ "name": "a", "ok": 1 }),
-                json!({ "name": "a.x", "value": 1.0 }),
-            ]
-        );
     }
 
     #[test]
@@ -919,13 +883,13 @@ mod tests {
             assert_eq!(shell(&padded).await, Ok(Reading::One(5.0)));
         }
 
-        fn latest(collector: &mut CustomCollector, name: &str) -> Option<Value> {
-            let results = collector.collect().unwrap();
+        fn latest(collector: &CustomCollector, name: &str) -> Option<Result<Reading, String>> {
+            let results = collector.background.newest();
             results
-                .as_array()?
-                .iter()
-                .find(|item| item["name"] == name)
-                .cloned()
+                .into_iter()
+                .flatten()
+                .find(|measured| measured.name == name)
+                .map(|measured| measured.result)
         }
 
         #[test]
@@ -939,37 +903,31 @@ mod tests {
             ]);
 
             let names = vec!["wanted".to_string()];
-            let mut collector =
+            let collector =
                 CustomCollector::new(names, &defined, Duration::from_millis(20)).unwrap();
             wait_until(|| collector.background_has_results());
 
-            assert_eq!(
-                latest(&mut collector, "wanted").unwrap()["value"].as_f64(),
-                Some(3.0)
-            );
-            assert_eq!(latest(&mut collector, "other"), None);
+            assert_eq!(latest(&collector, "wanted"), Some(Ok(Reading::One(3.0))));
+            assert_eq!(latest(&collector, "other"), None);
             assert!(!marker.exists());
         }
 
         #[test]
         fn a_name_the_agent_does_not_define_is_never_run() {
             let names = vec!["/bin/sh".to_string()];
-            let mut collector =
+            let collector =
                 CustomCollector::new(names, &Definitions::new(), Duration::from_millis(20))
                     .unwrap();
             wait_until(|| collector.background_has_results());
             assert_eq!(
-                latest(&mut collector, "/bin/sh").unwrap()["error"],
-                NOT_DEFINED
+                latest(&collector, "/bin/sh"),
+                Some(Err(NOT_DEFINED.to_string()))
             );
         }
 
         impl CustomCollector {
             fn background_has_results(&self) -> bool {
-                self.background
-                    .rows()
-                    .as_array()
-                    .is_some_and(|list| !list.is_empty())
+                self.background.newest().iter().any(Option::is_some)
             }
         }
     }
