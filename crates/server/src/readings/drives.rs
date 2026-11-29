@@ -57,8 +57,8 @@ impl Drives {
 
     /// From what was last read of each drive's metrics. A drive is a series of
     /// them, and one that couldn't be read still says its device and whether it
-    /// was asleep. Why it couldn't is what's going wrong for its series, and why
-    /// none could be is what's going wrong for them all.
+    /// was asleep. Why it couldn't is its note, and what's going wrong for its
+    /// series, and why none could be is what's going wrong for them all.
     fn said(said: &Said) -> Self {
         let drive = |name: &str| {
             let series = [name];
@@ -71,7 +71,7 @@ impl Drives {
                 healthy: said.flag("smart.healthy", &series),
                 temperature_celsius: said.number("smart.temperature", &series),
                 asleep: said.flag("smart.asleep", &series) == Some(true),
-                note: said.error(&series),
+                note: text("smart.note").or_else(|| said.error(&series)),
             }
         };
         let mut drives: Vec<Drive> = said.items().into_iter().map(drive).collect();
@@ -96,7 +96,7 @@ impl Drives {
 
 /// Every metric a drive has, as what's going wrong reading any of them says why
 /// a drive couldn't be read.
-const SMART_METRICS: [&str; 19] = names_of(&SMART);
+const SMART_METRICS: [&str; 20] = names_of(&SMART);
 
 #[cfg(test)]
 mod tests {

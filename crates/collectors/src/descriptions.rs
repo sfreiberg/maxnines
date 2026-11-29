@@ -110,7 +110,7 @@ pub const AGENT: [Description; 3] = [
 ];
 
 /// A drive's metrics, each with a series for every drive.
-pub const SMART: [Description; 19] = [
+pub const SMART: [Description; 20] = [
     Description::new("smart.healthy", "Drive healthy", Unit::YesOrNo)
         .labels(&["drive"])
         .described(
@@ -189,6 +189,12 @@ pub const SMART: [Description; 19] = [
     Description::new("smart.asleep", "Drive asleep", Unit::YesOrNo)
         .labels(&["drive"])
         .described("Whether it was spun down, and so left unread rather than woken"),
+    Description::new("smart.note", "Drive note", Unit::Text)
+        .labels(&["drive"])
+        .described(
+            "What the agent noticed about it, such as why smartctl couldn't read it: a USB \
+             bridge it doesn't know, say",
+        ),
 ];
 
 /// An array's metrics, then what only a ZFS pool has, each with a series for every

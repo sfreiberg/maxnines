@@ -128,8 +128,8 @@ impl Collector for SmartCollector {
             (series.unwrap_or(name), drive)
         });
         for (name, drive) in named {
-            // Why a drive couldn't be read is its note, which is the error of
-            // whatever it has nothing for. Its device and whether it's asleep are
+            // Why a drive couldn't be read is its note, which is also the error
+            // of whatever it has nothing for. Its device and whether it's asleep are
             // still known.
             let why = filled(at(drive, "note")).as_str();
             for (metric, field) in SMART_FIELDS {
@@ -143,8 +143,8 @@ impl Collector for SmartCollector {
 }
 
 /// A drive's metrics, and what each is read from: what the drive counts, then what
-/// it is, where it is and whether it was asleep.
-const SMART_FIELDS: [(&str, &str); 19] = [
+/// it is, where it is, whether it was asleep and what was noticed about it.
+const SMART_FIELDS: [(&str, &str); 20] = [
     ("smart.healthy", "healthy"),
     ("smart.temperature", "temperature_celsius"),
     ("smart.power_on", "power_on_secs"),
@@ -164,9 +164,10 @@ const SMART_FIELDS: [(&str, &str); 19] = [
     ("smart.serial", "serial"),
     ("smart.protocol", "protocol"),
     ("smart.asleep", "asleep"),
+    ("smart.note", "note"),
 ];
 
-const SMART_METRICS: [&str; 19] = names_of(&SMART);
+const SMART_METRICS: [&str; 20] = names_of(&SMART);
 
 /// What one look at every drive found.
 #[derive(Debug, PartialEq)]
@@ -731,6 +732,7 @@ mod tests {
                 (of("smart.serial", sda), json!("S6PT")),
                 (of("smart.protocol", sda), json!("ATA")),
                 (of("smart.asleep", sda), json!(false)),
+                (of("smart.note", sda), Value::Null),
                 (of("smart.healthy", "/dev/sdc"), Value::Null),
                 (of("smart.temperature", "/dev/sdc"), Value::Null),
                 (of("smart.power_on", "/dev/sdc"), Value::Null),
@@ -750,6 +752,7 @@ mod tests {
                 (of("smart.serial", "/dev/sdc"), Value::Null),
                 (of("smart.protocol", "/dev/sdc"), Value::Null),
                 (of("smart.asleep", "/dev/sdc"), json!(true)),
+                (of("smart.note", "/dev/sdc"), Value::Null),
             ]
         );
         every_metric_has_an_entry(&collector, &entries);
@@ -958,7 +961,8 @@ mod tests {
         every_metric_has_an_entry(&collector, &entries);
         let said = said(&entries);
         assert_eq!(said.len(), 2 * SMART_METRICS.len());
-        let why = json!({ "error": "/dev/sdd: Unknown USB bridge [0x152d:0x0578 (0x214)]" });
+        let note = "/dev/sdd: Unknown USB bridge [0x152d:0x0578 (0x214)]";
+        let why = json!({ "error": note });
         for (name, value) in &said {
             let Some(metric) = name.strip_suffix("[/dev/sdd]") else {
                 // The drive that was read has no errors.
@@ -968,6 +972,8 @@ mod tests {
             let expected = match metric {
                 "smart.device" => json!("/dev/sdd"),
                 "smart.asleep" => json!(false),
+                // Which the host's page shows beside it.
+                "smart.note" => json!(note),
                 _ => why.clone(),
             };
             assert_eq!(value, &expected, "{name}");
