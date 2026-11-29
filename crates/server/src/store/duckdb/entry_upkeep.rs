@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context, Result};
 use chrono::DateTime;
-use duckdb::{Connection, Transaction};
+use duckdb::{Connection, Transaction, params};
 
 use super::super::rollups::{
     FIVE_MINUTES, HOUR, RATE_LEAD, Retention, full_resolution_cutoff, hours_to_redo, is_due,
@@ -326,4 +326,92 @@ fn roll_up_hour(connection: &Connection, totals: &[i32], hour: Timestamp) -> Res
         )
         .context("rolling up an hour of yes-or-nos")?;
     Ok(())
+}
+
+/// The tables new readings land in, each with the sorted one its finished hours
+/// move to.
+const SORTED: [(&str, &str); 2] = [
+    ("entry_numbers_recent", "entry_numbers"),
+    ("entry_flags_recent", "entry_flags"),
+];
+
+/// Moves part of a finished hour of readings into their sorted table, if any are
+/// waiting to be. A piece at a time, so that writes aren't kept waiting and a
+/// bigger fleet doesn't need more memory.
+pub(super) fn sort_next(
+    connection: &mut Connection,
+    now: Timestamp,
+    max_rows: i64,
+) -> Result<bool> {
+    for (recent, sorted) in SORTED {
+        if sort_piece(connection, recent, sorted, now, max_rows)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Moves a piece of one metric's finished hour from `recent` to `sorted`, in one
+/// transaction, so nothing can be lost or seen twice. Series are moved in order, so
+/// each one's rows stay together however many pieces its metric takes.
+fn sort_piece(
+    connection: &mut Connection,
+    recent: &str,
+    sorted: &str,
+    now: Timestamp,
+    max_rows: i64,
+) -> Result<bool> {
+    let found = connection.query_row(
+        &format!(
+            "SELECT metric_id, date_trunc('hour', time) FROM {recent}
+             WHERE time < $1::TIMESTAMP LIMIT 1"
+        ),
+        [timestamp(hour_of(now))],
+        |row| Ok((row.get::<_, i32>(0)?, row.get::<_, Timestamp>(1)?)),
+    );
+    let (metric, hour) = match found {
+        Ok(found) => found,
+        Err(duckdb::Error::QueryReturnedNoRows) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+
+    let chosen = "WHERE metric_id = $1
+                    AND time >= $2::TIMESTAMP AND time < $3::TIMESTAMP";
+    let (rows, first, last): (i64, i64, i64) = connection.query_row(
+        &format!("SELECT count(*), min(series_id), max(series_id) FROM {recent} {chosen}"),
+        params![metric, timestamp(hour), timestamp(hour + HOUR)],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let pieces = (rows + max_rows - 1) / max_rows;
+    let up_to = first + (last - first) / pieces.max(1);
+
+    let piece = format!("{chosen} AND series_id <= $4");
+    let values = params![metric, timestamp(hour), timestamp(hour + HOUR), up_to];
+    // A series has one reading at a moment, so anything more is an entry sent
+    // twice, which the writer only catches for a series' two newest readings once
+    // it's been restarted. That covers rows that arrived late for an hour already
+    // sorted too.
+    let already_sorted = format!(
+        "SELECT series_id, time FROM {sorted}
+         WHERE metric_id = {metric}
+           AND time >= {hour} AND time < {next_hour}
+           AND series_id BETWEEN {first} AND {up_to}",
+        hour = timestamp_literal(hour),
+        next_hour = timestamp_literal(hour + HOUR),
+    );
+    let transaction = connection.transaction()?;
+    transaction.execute(
+        &format!(
+            "INSERT INTO {sorted}
+             SELECT DISTINCT ON (series_id, time) r.*
+             FROM {recent} r
+             ANTI JOIN ({already_sorted}) sorted USING (series_id, time)
+             {piece}
+             ORDER BY series_id, time"
+        ),
+        values,
+    )?;
+    transaction.execute(&format!("DELETE FROM {recent} {piece}"), values)?;
+    transaction.commit()?;
+    Ok(true)
 }

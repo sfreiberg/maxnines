@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::super::can_store;
-use super::super::entries::{Arrival, Kept, Kind, Latest, Value, kept};
+use super::super::entries::{Arrival, Kept, Kind, Latest, Value, is_clock, kept};
 use super::super::shared::MAX_SERIES_PER_HOST;
 use super::ClickHouseStore;
 use crate::times::Timestamp;
@@ -245,9 +245,25 @@ impl Memory {
         true
     }
 
-    /// Turns a host's entries into rows. Each has a time of its own, and one no
-    /// store can keep is refused outright, as a sample's is.
-    pub(super) fn add(&mut self, host: &str, entries: &[Entry], rows: &mut Rows) -> Result<()> {
+    /// For a host whose rows have been deleted.
+    pub(super) fn forget(&mut self, host: &str) {
+        for print in self.latest.remove(host).unwrap_or_default().into_keys() {
+            self.texts.remove(&print);
+        }
+        self.over_limit.remove(host);
+    }
+
+    /// Turns a host's entries into rows, and says when the newest of them was
+    /// read, which is when the host last reported. The server's readings of its
+    /// clock don't count. Each entry has a time of its own, and one no store can
+    /// keep is refused outright, as a sample's is.
+    pub(super) fn add(
+        &mut self,
+        host: &str,
+        entries: &[Entry],
+        rows: &mut Rows,
+    ) -> Result<Option<Timestamp>> {
+        let mut reported = None;
         for entry in entries {
             let time = entry.time;
             anyhow::ensure!(can_store(time), "an entry's time is out of range");
@@ -294,6 +310,9 @@ impl Memory {
                     (Arrival::Newest, latest, None)
                 }
             };
+            if !is_clock(&entry.metric) {
+                reported = reported.max(Some(time));
+            }
             if matches!(arrival, Arrival::Newest | Arrival::Before) {
                 rows.undo.push(Undo::Latest {
                     host: host.to_string(),
@@ -382,7 +401,7 @@ impl Memory {
                 }
             }
         }
-        Ok(())
+        Ok(reported)
     }
 
     /// Forgets what a batch taught it, latest first, so that things end up as
@@ -461,6 +480,7 @@ mod tests {
     include!("../entry_read_contract_tests.rs");
     include!("../entry_rollup_contract_tests.rs");
     include!("../entry_current_contract_tests.rs");
+    include!("../entry_upkeep_contract_tests.rs");
 
     fn in_memory() -> TestStore {
         opened(&new_database())
@@ -484,6 +504,30 @@ mod tests {
 
     fn count(store: &TestStore, sql: &str) -> u64 {
         wait(store.client.query(sql).fetch_one()).unwrap()
+    }
+
+    /// How many rows of a host's each table has, by the table's name. Every row
+    /// names its host, so none can belong to no host at all.
+    fn rows_of(store: &TestStore, host: &str) -> Vec<(String, u64)> {
+        let tables = [
+            "reports",
+            "entry_numbers",
+            "entry_flags",
+            "entry_texts",
+            "entry_latest",
+            "entry_rollups_five_minute",
+            "entry_rollups_hour",
+            "entry_flag_rollups_five_minute",
+            "entry_flag_rollups_hour",
+        ];
+        let rows = |table: &str| -> u64 {
+            let sql = format!("SELECT count() FROM {table} WHERE host_id = ?");
+            wait(store.client.query(&sql).bind(host).fetch_one()).unwrap()
+        };
+        tables
+            .iter()
+            .map(|table| (table.to_string(), rows(table)))
+            .collect()
     }
 
     #[derive(Row, serde::Deserialize)]

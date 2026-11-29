@@ -23,6 +23,7 @@ use serde_json::Value;
 use tokio::runtime::{Builder, Runtime};
 use tracing::warn;
 
+use super::entries::counted_together;
 use super::flatten::{DataType, ENTRY_LABEL, Reported, flatten};
 use super::rollups::{
     EXPIRE_EVERY, FIVE_MINUTES, HOUR, RATE_LEAD, Retention, Tier, full_resolution_cutoff,
@@ -434,6 +435,7 @@ impl Memory {
         }
         self.text_series.retain(|(owner, _), _| owner != host);
         self.over_limit.remove(host);
+        self.entries.forget(host);
     }
 
     /// False once an agent has as many series as it's allowed.
@@ -477,7 +479,16 @@ impl Memory {
         let host = new.host_id.as_str();
         let metrics = match &new.said {
             Said::Collected(metrics) => metrics,
-            Said::Entries(entries) => return self.entries.add(host, entries, &mut rows.entries),
+            Said::Entries(entries) => {
+                // The newest of what the host said is when it last reported.
+                if let Some(time) = self.entries.add(host, entries, &mut rows.entries)? {
+                    rows.reports.push(ReportRow {
+                        time,
+                        host_id: host.to_string(),
+                    });
+                }
+                return Ok(());
+            }
         };
         // The server's reading of an agent's clock is saved whether or not anything
         // the agent sends is, so it doesn't say the host reported.
@@ -879,6 +890,15 @@ impl ClickHouseStore {
             "rollups_five_minute",
             "rollups_hour",
             "series",
+            // Entries, with their list of series last too.
+            "entry_numbers",
+            "entry_flags",
+            "entry_texts",
+            "entry_rollups_five_minute",
+            "entry_rollups_hour",
+            "entry_flag_rollups_five_minute",
+            "entry_flag_rollups_hour",
+            "entry_latest",
         ];
         for table in tables {
             self.client
@@ -1870,7 +1890,15 @@ impl MetricsReader for ClickHouseReader {
     fn series_count(&self) -> Result<u64> {
         let count = self
             .client
-            .query("SELECT count() FROM (SELECT DISTINCT host_id, metric, labels FROM series)")
+            // Series of collectors' output and of entries.
+            .query(
+                "SELECT sum(counted) FROM (
+                     SELECT count() AS counted
+                     FROM (SELECT DISTINCT host_id, metric, labels FROM series)
+                     UNION ALL
+                     SELECT count() AS counted FROM entry_latest FINAL
+                 )",
+            )
             .fetch_one();
         Ok(wait(count)?)
     }
@@ -1884,7 +1912,7 @@ impl MetricsReader for ClickHouseReader {
                 .query(
                     "SELECT formatReadableSize(sum(bytes_on_disk)) AS size, sum(rows) AS rows
                      FROM system.parts WHERE active AND database = currentDatabase()
-                       AND table = 'samples'",
+                       AND table IN ('samples', 'entry_numbers', 'entry_flags')",
                 )
                 .fetch_one(),
         )?;
@@ -1907,19 +1935,35 @@ impl MetricsReader for ClickHouseReader {
             hour_ago = moment(hour_ago),
         );
         let collectors: Vec<CollectorRow> = wait(self.client.query_raw(&sql).fetch_all())?;
-        let collectors = collectors
-            .into_iter()
-            .map(|row| {
-                CollectorStats {
-                    name: row.name,
-                    // Counting all time per collector would scan the whole table.
-                    rows: None,
-                    rows_last_hour: i64::try_from(row.rows).unwrap_or(i64::MAX),
-                    oldest_sample_at: row.oldest,
-                    newest_sample_at: row.newest,
-                }
-            })
-            .collect();
+        // Entries are counted under what their metrics' names start with.
+        let sql = format!(
+            "SELECT splitByChar('.', metric)[1] AS name, count() AS rows,
+                    min(time) AS oldest, max(time) AS newest
+             FROM (
+                 SELECT metric, time FROM entry_numbers WHERE time >= {hour_ago}
+                 UNION ALL
+                 SELECT metric, time FROM entry_flags WHERE time >= {hour_ago}
+             )
+             GROUP BY name ORDER BY name",
+            hour_ago = moment(hour_ago),
+        );
+        let entries: Vec<CollectorRow> = wait(self.client.query_raw(&sql).fetch_all())?;
+        let counted = |rows: Vec<CollectorRow>| -> Vec<CollectorStats> {
+            rows.into_iter()
+                .map(|row| {
+                    CollectorStats {
+                        name: row.name,
+                        // Counting all time per collector would scan the whole table.
+                        rows: None,
+                        rows_last_hour: i64::try_from(row.rows).unwrap_or(i64::MAX),
+                        oldest_sample_at: row.oldest,
+                        newest_sample_at: row.newest,
+                    }
+                })
+                .collect()
+        };
+        // From collectors' output and from what was said as entries, together.
+        let collectors = counted_together(counted(collectors), counted(entries));
         Ok(StoreStats {
             engine: "ClickHouse",
             size: size.size,

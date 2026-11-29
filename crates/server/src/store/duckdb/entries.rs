@@ -505,6 +505,7 @@ mod tests {
     include!("../entry_read_contract_tests.rs");
     include!("../entry_rollup_contract_tests.rs");
     include!("../entry_current_contract_tests.rs");
+    include!("../entry_upkeep_contract_tests.rs");
 
     fn in_memory() -> TestStore {
         with_retention(Retention::KEEP_EVERYTHING)
@@ -545,6 +546,49 @@ mod tests {
     fn count(store: &TestStore, sql: &str) -> i64 {
         let connection = &store.connection;
         connection.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    /// Every table that holds rows of a series.
+    const OF_SERIES: [&str; 11] = [
+        "entry_series_values",
+        "entry_numbers_recent",
+        "entry_numbers",
+        "entry_flags_recent",
+        "entry_flags",
+        "entry_texts",
+        "entry_latest",
+        "entry_rollups_five_minute",
+        "entry_rollups_hour",
+        "entry_flag_rollups_five_minute",
+        "entry_flag_rollups_hour",
+    ];
+
+    /// How many rows of a host's each table has, by the table's name. Nothing may
+    /// ever be left that belongs to no host at all.
+    fn rows_of(store: &TestStore, host: &str) -> Vec<(String, i64)> {
+        let of_host = format!(
+            "SELECT s.id FROM entry_series s JOIN hosts h ON h.number = s.host_number
+             WHERE h.host_id = '{host}'"
+        );
+        let known = format!("SELECT count(*) FROM hosts WHERE host_id = '{host}'");
+        let series = format!("SELECT count(*) FROM ({of_host})");
+        let mut found = vec![
+            ("hosts".to_string(), count(store, &known)),
+            ("entry_series".to_string(), count(store, &series)),
+        ];
+        for table in OF_SERIES {
+            let rows = format!("SELECT count(*) FROM {table} WHERE series_id IN ({of_host})");
+            found.push((table.to_string(), count(store, &rows)));
+            let adrift = format!(
+                "SELECT count(*) FROM {table}
+                 WHERE series_id NOT IN (SELECT id FROM entry_series)"
+            );
+            assert_eq!(count(store, &adrift), 0, "{table}");
+        }
+        let adrift = "SELECT count(*) FROM entry_series
+                      WHERE host_number NOT IN (SELECT number FROM hosts)";
+        assert_eq!(count(store, adrift), 0, "entry_series");
+        found
     }
 
     fn stored_entries(store: &TestStore) -> HeldEntries {
@@ -683,6 +727,71 @@ mod tests {
         assert!(names.entries.series.is_empty());
         assert!(names.entries.latest.is_empty());
         assert_eq!(count(&store, "SELECT count(*) FROM entry_all_numbers"), 0);
+    }
+
+    /// Finished hours leave the tables new readings land in for the sorted ones, a
+    /// piece at a time, in order of series and then time.
+    #[test]
+    fn finished_hours_of_entries_are_sorted_a_piece_at_a_time() {
+        let mut store = in_memory();
+        let start = hours_ago(3);
+        // Out of order, as they arrive from several hosts.
+        for (host, minute) in [("b", 2), ("a", 1), ("b", 0), ("a", 3)] {
+            let time = start + MINUTE * minute;
+            let entries = vec![
+                entry_at("cpu.usage", &[], time, number("1.5")),
+                entry_at("check.up", &["site"], time, flag(true)),
+            ];
+            say(&mut store, host, entries);
+        }
+        // This hour isn't over, so its readings stay where they landed.
+        let this_hour = entry_at("cpu.usage", &[], hours_ago(0), number("1.5"));
+        say(&mut store, "a", vec![this_hour]);
+
+        let now = crate::times::now();
+        let mut pieces = 0;
+        while super::super::entry_upkeep::sort_next(&mut store.connection, now, 2).unwrap() {
+            pieces += 1;
+        }
+
+        // Two series of numbers and two of yes-or-nos, each a piece.
+        assert_eq!(pieces, 4);
+        let recent = "SELECT count(*) FROM entry_numbers_recent";
+        assert_eq!(count(&store, recent), 1);
+        let recent = "SELECT count(*) FROM entry_flags_recent";
+        assert_eq!(count(&store, recent), 0);
+        for table in ["entry_numbers", "entry_flags"] {
+            let sorted = rows(
+                &store,
+                &format!("SELECT series_id, epoch_ms(time) FROM {table}"),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            );
+            let mut in_order = sorted.clone();
+            in_order.sort();
+            assert_eq!(sorted, in_order, "{table}");
+            assert_eq!(sorted.len(), 4, "{table}");
+        }
+        assert_eq!(held(&store).numbers.len(), 5);
+    }
+
+    #[test]
+    fn stats_count_every_number_and_yes_or_no_stored_as_an_entry() {
+        let mut store = in_memory();
+        say(
+            &mut store,
+            "a",
+            vec![
+                entry("cpu.usage", &[], 1000, number("1.5")),
+                entry("cpu.usage", &[], 2000, number("2.5")),
+                entry("check.up", &["site"], 1000, flag(true)),
+                entry("service.state", &["nginx"], 1000, text("active")),
+            ],
+        );
+        collected(&mut store, "a", 1000, 10.0);
+
+        let stats = store.reader().unwrap().stats(ms(0)).unwrap();
+
+        assert_eq!(stats.total_rows, Some(4));
     }
 
     /// A new connection has to make its own table of changes before the first

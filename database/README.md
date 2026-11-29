@@ -1042,7 +1042,7 @@ metric on a host for one list of values, which `entry_series_values` keeps in
 order, as there are no names to keep them by. Numbers and yes-or-nos are kept
 every time they're read, at the time each was read, and text only when it changes.
 Like samples, new ones land in `entry_numbers_recent` and `entry_flags_recent` in
-the order they arrive, and belong in `entry_numbers` and `entry_flags` once their
+the order they arrive, and move to `entry_numbers` and `entry_flags` once their
 hour is over, sorted and with a reading that was sent twice kept once. The views
 `entry_all_numbers` and `entry_all_flags` are each pair together, which is what's
 read.
@@ -1236,4 +1236,6 @@ Entries are rolled up as DuckDB's are, every metric an hour at a time, so
 version. Numbers keep their lowest, highest, total and count, a running total as
 its rate, and a yes or no keeps whether it was ever yes and ever no, in real `Bool`
 columns. A span rolled up again is written with a higher version, which replaces
-the old rows.
+the old rows. A sample of entries is a row in `reports` too, at the time the newest
+of its entries was read, and deleting a host deletes its rows from every one of
+these tables.

@@ -7,12 +7,12 @@ use anyhow::Result;
 use chrono::TimeDelta;
 use duckdb::{Connection, params};
 
-use super::super::entries::Kind;
+use super::super::entries::{Kind, is_clock};
 use super::super::rollups::{RATE_LEAD, Tier};
-use super::super::{Current, CurrentValue, StoredMetric};
+use super::super::{CollectorStats, Current, CurrentValue, StoredMetric};
 use super::{LARGEST_VALUE, bucket_of, interval_literal, timestamp, timestamp_literal};
 use crate::calculations::{Calculation, CalculationQuery};
-use crate::metrics::{Metric, NewestReading, StoredKind};
+use crate::metrics::{LastSample, Metric, NewestReading, StoredKind};
 use crate::times::Timestamp;
 
 /// How a metric's readings become the numbers a chart or a condition is given.
@@ -488,4 +488,77 @@ pub(super) fn stored_metrics(connection: &Connection, host: i32) -> Result<Vec<S
         metrics.push(StoredMetric { name, kind });
     }
     Ok(metrics)
+}
+
+/// When each host's newest entry was read, between two times, from the table of
+/// latest readings. The server's readings of a host's clock don't count.
+pub(super) fn last_reports(
+    connection: &Connection,
+    since: Timestamp,
+    until: Timestamp,
+) -> Result<Vec<LastSample>> {
+    let mut statement = connection.prepare("SELECT id, name FROM entry_metrics")?;
+    let metrics = statement.query_map([], |row| {
+        Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut clocks = Vec::new();
+    for metric in metrics {
+        let (id, name) = metric?;
+        if is_clock(&name) {
+            clocks.push(id.to_string());
+        }
+    }
+    // The numbers of metrics come from the database itself.
+    let from_hosts = if clocks.is_empty() {
+        String::new()
+    } else {
+        format!("AND se.metric_id NOT IN ({})", clocks.join(", "))
+    };
+    let mut statement = connection.prepare(&format!(
+        "SELECT h.host_id, max(l.time)
+         FROM entry_latest l
+         JOIN entry_series se ON se.id = l.series_id
+         JOIN hosts h ON h.number = se.host_number
+         WHERE l.time <= $2::TIMESTAMP {from_hosts}
+         GROUP BY h.host_id
+         HAVING max(l.time) >= $1::TIMESTAMP"
+    ))?;
+    let rows = statement.query_map([timestamp(since), timestamp(until)], |row| {
+        Ok(LastSample {
+            host_id: row.get(0)?,
+            time: row.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// How many numbers and yes-or-nos were stored since `hour_ago`, by what their
+/// metrics' names start with.
+pub(super) fn last_hour(
+    connection: &Connection,
+    hour_ago: Timestamp,
+) -> Result<Vec<CollectorStats>> {
+    let mut statement = connection.prepare(
+        "SELECT split_part(m.name, '.', 1) AS name, sum(counted.recent)::BIGINT,
+                min(counted.oldest), max(counted.newest)
+         FROM (
+             SELECT metric_id, count(*) AS recent, min(time) AS oldest, max(time) AS newest
+             FROM entry_all_numbers WHERE time >= $1::TIMESTAMP GROUP BY metric_id
+             UNION ALL
+             SELECT metric_id, count(*), min(time), max(time)
+             FROM entry_all_flags WHERE time >= $1::TIMESTAMP GROUP BY metric_id
+         ) counted
+         JOIN entry_metrics m ON m.id = counted.metric_id
+         GROUP BY name ORDER BY name",
+    )?;
+    let rows = statement.query_map([timestamp(hour_ago)], |row| {
+        Ok(CollectorStats {
+            name: row.get(0)?,
+            rows: None,
+            rows_last_hour: row.get(1)?,
+            oldest_sample_at: row.get(2)?,
+            newest_sample_at: row.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }

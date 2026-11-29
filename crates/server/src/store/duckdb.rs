@@ -13,6 +13,7 @@ use duckdb::{Config, Connection, Transaction, appender_params_from_iter, params}
 use serde_json::Value;
 use tracing::warn;
 
+use super::entries::counted_together;
 use super::flatten::{DataType, ENTRY_LABEL, Reported, flatten};
 use super::rollups::{
     EXPIRE_EVERY, FIVE_MINUTES, HOUR, RATE_LEAD, Retention, Tier, full_resolution_cutoff,
@@ -822,6 +823,7 @@ impl Store for DuckDbStore {
     fn tidy(&mut self, now: Timestamp) -> Result<bool> {
         let catalog = self.catalog.get();
         Ok(self.tidy_up_to(now, MAX_TIDY_ROWS)?
+            || entry_upkeep::sort_next(&mut self.connection, now, MAX_TIDY_ROWS)?
             || self.redo_next()?
             || self
                 .entry_upkeep
@@ -1407,7 +1409,19 @@ impl MetricsReader for DuckDbReader {
                 time: row.get(1)?,
             })
         })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        // From collectors' output and from what was said as entries, whichever a
+        // host said last.
+        let mut newest: HashMap<String, Timestamp> = HashMap::new();
+        let collected = rows.collect::<Result<Vec<_>, _>>()?;
+        let entries = entry_reads::last_reports(&connection, since, until)?;
+        for last in collected.into_iter().chain(entries) {
+            let time = newest.entry(last.host_id).or_insert(last.time);
+            *time = (*time).max(last.time);
+        }
+        Ok(newest
+            .into_iter()
+            .map(|(host_id, time)| LastSample { host_id, time })
+            .collect())
     }
 
     fn latest_output(
@@ -1650,8 +1664,12 @@ impl MetricsReader for DuckDbReader {
 
     fn series_count(&self) -> Result<u64> {
         let connection = self.connection()?;
-        let count: i64 =
-            connection.query_row("SELECT count(*) FROM series", [], |row| row.get(0))?;
+        // Series of collectors' output and of entries.
+        let count: i64 = connection.query_row(
+            "SELECT (SELECT count(*) FROM series) + (SELECT count(*) FROM entry_series)",
+            [],
+            |row| row.get(0),
+        )?;
         Ok(count.try_into()?)
     }
 
@@ -1670,7 +1688,10 @@ impl MetricsReader for DuckDbReader {
         // each time would read them all.
         let total_rows: i64 = connection.query_row(
             "SELECT coalesce(sum(estimated_size), 0)::BIGINT FROM duckdb_tables()
-             WHERE schema_name = 'main' AND table_name IN ('samples', 'samples_recent')",
+             WHERE schema_name = 'main' AND table_name IN (
+                 'samples', 'samples_recent', 'entry_numbers', 'entry_numbers_recent',
+                 'entry_flags', 'entry_flags_recent'
+             )",
             [],
             |row| row.get(0),
         )?;
@@ -1694,13 +1715,18 @@ impl MetricsReader for DuckDbReader {
             })
         })?;
 
+        // From collectors' output and from what was said as entries, together.
+        let collectors = counted_together(
+            rows.collect::<Result<_, _>>()?,
+            entry_reads::last_hour(&connection, hour_ago)?,
+        );
         Ok(StoreStats {
             engine: "DuckDB",
             size,
             write_ahead_log,
             memory_used,
             memory_limit,
-            collectors: rows.collect::<Result<_, _>>()?,
+            collectors,
             total_rows: Some(total_rows),
         })
     }
