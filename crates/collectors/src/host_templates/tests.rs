@@ -548,6 +548,7 @@ fn waiting(templates: &mut HostTemplates) -> &mut CountersAt {
         unsent_found: None,
         unsent_errors: None,
         found_to_say: None,
+        awaited: Vec::new(),
         counters: vec![CountersAt::new(&work, later)],
     };
     templates.templates.insert("iis".to_string(), running);
@@ -606,6 +607,108 @@ fn a_read_is_handed_over_once_as_entries_and_apart_from_a_samples_rows() {
     finish(&mut templates);
     assert_eq!(templates.collect(every).rows["iis"].len(), 1);
     assert_eq!(said(&templates.read(every, time())), wanted);
+    assert_eq!(templates.read(every, time()), []);
+}
+
+/// A template on the host whose discover block is due, with these metrics
+/// waiting for what it finds.
+fn awaiting(templates: &mut HostTemplates, metrics: &[&str]) {
+    use maxnines_protocol::templates::work::DiscoverWork;
+
+    let discover = DiscoverWork {
+        key: "server".to_string(),
+        interval: Duration::from_secs(3600),
+        sql: None,
+        columns: Default::default(),
+        registry: Vec::new(),
+        counter_sets: BTreeMap::from([("web".to_string(), "Web Service".to_string())]),
+    };
+    let running = HostTemplate {
+        work: TemplateWork {
+            template: "iis".to_string(),
+            database: None,
+            awaiting: metrics.iter().map(|metric| (*metric).to_string()).collect(),
+            discover: vec![discover],
+            queries: Vec::new(),
+            counters: Vec::new(),
+        },
+        discover_at: vec![(Instant::now(), None)],
+        said: None,
+        said_errors: Some(BTreeMap::new()),
+        unsent_found: None,
+        unsent_errors: None,
+        found_to_say: None,
+        awaited: Vec::new(),
+        counters: Vec::new(),
+    };
+    templates.templates.insert("iis".to_string(), running);
+}
+
+#[test]
+fn what_waited_for_discovery_says_nothing_with_no_series() {
+    let waited = labels(&["requests", "Not One", "connections"]);
+    assert_eq!(
+        said(&awaited("iis", &waited, time())),
+        [
+            ("iis.requests".to_string(), Value::Null),
+            ("iis.connections".to_string(), Value::Null),
+        ]
+    );
+    assert_eq!(awaited("iis", &[], time()), []);
+}
+
+/// Looking at the host always finds something, so the run that looked says
+/// nothing of what waited for it, which ends anything said to be wrong with it.
+#[test]
+fn what_waits_for_discovery_says_nothing_once_it_has_looked() {
+    let mut templates = HostTemplates::default();
+    let every = Duration::from_secs(10);
+    awaiting(&mut templates, &["requests", "connections"]);
+    assert_eq!(templates.metrics(), ["iis.connections", "iis.requests"]);
+
+    let nothing = [
+        ("iis.requests".to_string(), Value::Null),
+        ("iis.connections".to_string(), Value::Null),
+    ];
+    assert_eq!(said(&templates.read(every, time())), nothing);
+    // What it found is there to hand over too, and neither is said twice: its
+    // discover block isn't due again for an hour.
+    assert_eq!(templates.found().len(), 1);
+    assert_eq!(templates.read(every, time()), []);
+
+    // With nothing waiting, discovery says nothing of any metric.
+    let mut templates = HostTemplates::default();
+    awaiting(&mut templates, &[]);
+    assert_eq!(templates.read(every, time()), []);
+    assert!(templates.metrics().is_empty());
+}
+
+/// The server takes what was found and sends work with nothing waiting, which may
+/// come before the run that says discovery looked is handed over.
+#[cfg(windows)]
+#[test]
+fn that_discovery_looked_is_still_said_once_nothing_waits_any_more() {
+    let mut templates = HostTemplates::default();
+    awaiting(&mut templates, &["requests"]);
+    let running = templates.templates.get_mut("iis").unwrap();
+    // Not due again, so only what's put there is there to take.
+    running.discover_at[0].0 = Instant::now() + Duration::from_secs(3600);
+    running.discover_at[0].1 = Some(Map::new());
+    running.awaited = awaited("iis", &running.work.awaiting, time());
+    let mut work = running.work.clone();
+
+    work.awaiting.clear();
+    templates.update(std::slice::from_ref(&work));
+    let every = Duration::from_secs(3600);
+    assert_eq!(
+        said(&templates.read(every, time())),
+        [("iis.requests".to_string(), Value::Null)]
+    );
+
+    // Not once the template isn't read at all.
+    let running = templates.templates.get_mut("iis").unwrap();
+    running.awaited = awaited("iis", &labels(&["requests"]), time());
+    templates.update(&[]);
     assert_eq!(templates.read(every, time()), []);
 }
 

@@ -20,6 +20,15 @@
 //! each series by its labels' values, a running total as the total read, and why
 //! on each metric whose counter couldn't be read, every read rather than once.
 //!
+//! A template's work can name metrics that wait for discovery: those of counters
+//! blocks held back until it has found something. Looking at the host always finds
+//! something, if only that nothing it looks for is there, so there's never a why
+//! to say of them here, as there is for a database whose discovery fails. Each
+//! time discovery runs while they wait, a run says nothing of each of them, with
+//! no series, as of then: what was found may leave a counters block unsent for
+//! good, and whatever was said to be wrong with what waited is only over once a
+//! newer run doesn't repeat it.
+//!
 //! Other systems have none of this, so an agent on one reads nothing for them.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -276,6 +285,20 @@ pub fn entries(
     entries.done()
 }
 
+/// What was held back until discovery found something, once it has looked, at
+/// `time`: nothing, on each of a template's metrics that waited, `awaiting`, with
+/// no series, as no counters block has read them yet.
+pub fn awaited(template: &str, awaiting: &[String], time: DateTime<Utc>) -> Vec<Entry> {
+    // A template describes what it reads, so no table here does.
+    let mut entries = Entries::undescribed(time);
+    let metrics: Vec<String> = awaiting
+        .iter()
+        .filter_map(|name| template_metric(template, name))
+        .collect();
+    entries.fill(&metrics);
+    entries.done()
+}
+
 fn value_of(
     values: &HashMap<&str, HashMap<&str, f64>>,
     counter: &str,
@@ -377,6 +400,11 @@ struct HostTemplate {
     /// Kept apart from `unsent_found`, the copy a sample of collectors' output
     /// takes, which goes when that does, so taking either leaves the other.
     found_to_say: Option<Map<String, Value>>,
+    /// What the newest run of discovery says of the metrics that waited for it,
+    /// until it's handed over. It's kept though the work changes, as the work
+    /// that follows discovery has nothing waiting, and may have no counters
+    /// block that reads a metric that was.
+    awaited: Vec<Entry>,
 }
 
 impl HostTemplate {
@@ -479,6 +507,7 @@ impl HostTemplates {
                             unsent_found: None,
                             unsent_errors: None,
                             found_to_say: None,
+                            awaited: Vec::new(),
                             counters: one
                                 .counters
                                 .iter()
@@ -542,17 +571,22 @@ impl HostTemplates {
 
     /// Reads what's due, at `time`, and gives each counters block's read since
     /// this was last asked as entries, each with the time it was read, and none
-    /// twice. A sample's rows are left for [`Self::collect`], which leaves these.
+    /// twice, with what discovery's newest run says of what waited for it. A
+    /// sample's rows are left for [`Self::collect`], which leaves these.
     pub fn read(&mut self, every: Duration, time: DateTime<Utc>) -> Vec<Entry> {
         self.advance(every, time);
-        self.templates
-            .values_mut()
-            .flat_map(|running| &mut running.counters)
-            .flat_map(|counters| std::mem::take(&mut counters.entries))
-            .collect()
+        let mut entries = Vec::new();
+        for running in self.templates.values_mut() {
+            entries.append(&mut running.awaited);
+            for counters in &mut running.counters {
+                entries.append(&mut counters.entries);
+            }
+        }
+        entries
     }
 
-    /// Every metric the counters blocks read now can say something of.
+    /// Every metric the counters blocks read now can say something of, and those
+    /// that wait for discovery.
     pub fn metrics(&self) -> Vec<String> {
         let mut metrics: Vec<String> = self
             .templates
@@ -561,8 +595,10 @@ impl HostTemplates {
                 let read = running
                     .counters
                     .iter()
-                    .flat_map(|counters| &counters.work.metrics);
-                read.filter_map(move |metric| template_metric(key, &metric.key))
+                    .flat_map(|counters| &counters.work.metrics)
+                    .map(|metric| &metric.key);
+                read.chain(&running.work.awaiting)
+                    .filter_map(move |name| template_metric(key, name))
             })
             .collect();
         metrics.sort_unstable();
@@ -615,6 +651,11 @@ impl HostTemplates {
                 running.unsent_found = Some(values.clone());
                 running.found_to_say = Some(values.clone());
                 running.said = found;
+            }
+            // It looked, so what waited for it has nothing to say yet, in place
+            // of anything said of it before.
+            if discovered && !running.work.awaiting.is_empty() {
+                running.awaited = awaited(key, &running.work.awaiting, time);
             }
             for counters in &mut running.counters {
                 if counters.at > now {
