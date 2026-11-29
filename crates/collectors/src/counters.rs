@@ -251,7 +251,7 @@ pub const COUNTER_DESCRIPTIONS: [Description; 3] = [
         Unit::Number,
     )
     .labels(&["path"])
-    .described("Instances past the 64 reported"),
+    .described("Instances past the most that are reported"),
 ];
 
 const COUNTER_METRICS: [&str; 3] = names_of(&COUNTER_DESCRIPTIONS);

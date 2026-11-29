@@ -2923,8 +2923,14 @@ mod tests {
             assert!(!described.contains_key(here), "{here}");
             assert!(described.contains_key(sent_as), "{sent_as}");
         }
-        // So a slip in what's left out can't leave nothing compared.
-        assert_eq!(compared, 169);
+        // So a slip in what's left out can't leave nothing compared: it's every
+        // metric an agent sends but the ones listed as described otherwise.
+        let sent = METRICS
+            .iter()
+            .filter(|metric| !SERVER_ONLY.contains(&metric.collector))
+            .count();
+        assert_eq!(compared, sent - DESCRIBED_OTHERWISE.len());
+        assert!(compared > 0);
     }
 
     #[test]

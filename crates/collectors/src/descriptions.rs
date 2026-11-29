@@ -11,7 +11,7 @@ use maxnines_protocol::descriptions::{Description, Unit};
 
 use crate::{counters, host, time_sync};
 
-/// A GPU's metrics, which [`crate::gpu`] reads where it's built.
+/// A GPU's metrics, which the `gpu` module reads where it's built.
 pub const GPU: [Description; 2] = [
     Description::new("gpu.usage", "GPU usage", Unit::Percent)
         .labels(&["gpu"])
