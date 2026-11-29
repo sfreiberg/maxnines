@@ -1,6 +1,7 @@
 //! The simulated agents. Each holds a connection and behaves as a real one does: the
-//! same handshake, a sample on a timer that starts at a random point, live samples
-//! ahead of saved ones, and the same retry timing after losing the connection.
+//! same handshake, a sample of what it's read since the last on a timer that starts
+//! at a random point, live samples ahead of saved ones, and the same retry timing
+//! after losing the connection.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -11,7 +12,8 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use maxnines_protocol::auth::Identity;
-use maxnines_protocol::{AgentMessage, Backoff, RegistrationStatus, Sample, ServerMessage};
+use maxnines_protocol::entries::Sample;
+use maxnines_protocol::{AgentMessage, Backoff, EitherSample, RegistrationStatus, ServerMessage};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::{
@@ -153,22 +155,16 @@ pub async fn register(
     .context("the server didn't finish the handshake")?
 }
 
-/// A sample that's yet to reach the server.
+/// A sample that's yet to reach the server: what was read after `after`, up to
+/// when it was taken.
 #[derive(Clone, Copy)]
 struct Waiting {
+    after: DateTime<Utc>,
+    /// When it was put together, which is the time it's sent with.
     taken_at: DateTime<Utc>,
     /// Going again because the connection ended before it was confirmed, so it's
     /// already been counted.
     resend: bool,
-}
-
-impl Waiting {
-    fn new(taken_at: DateTime<Utc>) -> Self {
-        Self {
-            taken_at,
-            resend: false,
-        }
-    }
 }
 
 pub struct SimulatedAgent {
@@ -177,14 +173,15 @@ pub struct SimulatedAgent {
     hostname: String,
     readings: Readings,
     ticker: Interval,
-    last_sample: Instant,
+    /// When the last sample was taken, as the next holds what was read after it.
+    read_until: DateTime<Utc>,
     /// Samples to send from before, oldest first.
     saved: VecDeque<Waiting>,
     next_saved: Instant,
-    /// When samples the server hasn't confirmed yet were taken.
-    unconfirmed: Vec<DateTime<Utc>>,
+    /// Samples the server hasn't confirmed yet.
+    unconfirmed: Vec<Waiting>,
     /// The saved one on its way, as they go one at a time.
-    saved_unconfirmed: Option<DateTime<Utc>>,
+    saved_unconfirmed: Option<Waiting>,
     next_churn: Option<Instant>,
     build: u64,
     /// Whether it's had the config with the rule change in it.
@@ -212,10 +209,18 @@ impl SimulatedAgent {
             hostname,
             readings: Readings::new(shape, chance(plan.hot_percent)),
             ticker,
-            last_sample: Instant::now(),
-            saved: (1..=plan.backlog)
+            read_until: started,
+            // The newest taken as this one starts, which live samples carry on from.
+            saved: (0..plan.backlog)
                 .rev()
-                .map(|age| Waiting::new(started - plan.interval.mul_f64(age as f64)))
+                .map(|age| {
+                    let taken_at = started - plan.interval.mul_f64(age as f64);
+                    Waiting {
+                        after: taken_at - plan.interval,
+                        taken_at,
+                        resend: false,
+                    }
+                })
                 .collect(),
             next_saved: Instant::now(),
             unconfirmed: Vec::new(),
@@ -226,12 +231,30 @@ impl SimulatedAgent {
         }
     }
 
-    fn sample_text(&mut self, time: DateTime<Utc>) -> Result<String> {
-        let elapsed = self.last_sample.elapsed();
-        self.last_sample = Instant::now();
-        let metrics = self.readings.metrics(elapsed);
-        let sample = AgentMessage::collected(Sample { time, metrics });
-        Ok(serde_json::to_string(&sample)?)
+    /// A sample of what's been read since the last was taken.
+    fn take(&mut self) -> Waiting {
+        let taken_at = maxnines_protocol::time::now();
+        let after = std::mem::replace(&mut self.read_until, taken_at);
+        Waiting {
+            after,
+            taken_at,
+            resend: false,
+        }
+    }
+
+    /// A sample as it's sent, or nothing when nothing was read in its time, as an
+    /// agent sends nothing then.
+    fn sample_text(&mut self, waiting: &Waiting) -> Result<Option<String>> {
+        let entries = self.readings.read_between(waiting.after, waiting.taken_at);
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let sample = AgentMessage::Sample(EitherSample::Entries(Sample {
+            time: waiting.taken_at,
+            entries,
+            refused: Vec::new(),
+        }));
+        Ok(Some(serde_json::to_string(&sample)?))
     }
 
     fn facts_text(&self) -> Result<String> {
@@ -243,10 +266,10 @@ impl SimulatedAgent {
     fn requeue_unconfirmed(&mut self) {
         let saved = self.saved_unconfirmed.take();
         let live = self.unconfirmed.drain(..);
-        for taken_at in saved.into_iter().chain(live) {
+        for waiting in saved.into_iter().chain(live) {
             self.saved.push_back(Waiting {
-                taken_at,
                 resend: true,
+                ..waiting
             });
         }
     }
@@ -280,18 +303,20 @@ impl SimulatedAgent {
                     return Ok(End::Churn);
                 }
                 _ = self.ticker.tick() => {
-                    let taken_at = maxnines_protocol::time::now();
-                    let text = self.sample_text(taken_at)?;
-                    counters.bytes.fetch_add(text.len() as u64, Relaxed);
-                    self.unconfirmed.push(taken_at);
-                    counters.live_samples.fetch_add(1, Relaxed);
-                    socket.send(Message::text(text)).await?;
+                    let waiting = self.take();
+                    if let Some(text) = self.sample_text(&waiting)? {
+                        counters.bytes.fetch_add(text.len() as u64, Relaxed);
+                        self.unconfirmed.push(waiting);
+                        counters.live_samples.fetch_add(1, Relaxed);
+                        socket.send(Message::text(text)).await?;
+                    }
                 }
                 () = sleep_until(self.next_saved), if saved_due => {
-                    if let Some(waiting) = self.saved.pop_front() {
-                        let text = self.sample_text(waiting.taken_at)?;
+                    if let Some(waiting) = self.saved.pop_front()
+                        && let Some(text) = self.sample_text(&waiting)?
+                    {
                         counters.bytes.fetch_add(text.len() as u64, Relaxed);
-                        self.saved_unconfirmed = Some(waiting.taken_at);
+                        self.saved_unconfirmed = Some(waiting);
                         if !waiting.resend {
                             counters.saved_samples.fetch_add(1, Relaxed);
                         }
@@ -307,11 +332,11 @@ impl SimulatedAgent {
                 message = socket.next() => match message {
                     Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
                         Ok(ServerMessage::Ack { time }) => {
-                            if self.saved_unconfirmed == Some(time) {
+                            if self.saved_unconfirmed.is_some_and(|saved| saved.taken_at == time) {
                                 self.saved_unconfirmed = None;
                                 self.next_saved = Instant::now() + plan.backlog_gap;
                             } else {
-                                self.unconfirmed.retain(|taken_at| *taken_at != time);
+                                self.unconfirmed.retain(|waiting| waiting.taken_at != time);
                             }
                         }
                         Ok(ServerMessage::Config { version, config }) => {
@@ -418,7 +443,10 @@ impl SimulatedAgent {
             loop {
                 tokio::select! {
                     () = sleep_until(retry) => break,
-                    _ = self.ticker.tick() => self.saved.push_back(Waiting::new(maxnines_protocol::time::now())),
+                    _ = self.ticker.tick() => {
+                        let waiting = self.take();
+                        self.saved.push_back(waiting);
+                    }
                     _ = stop.changed() => return,
                 }
             }
@@ -481,7 +509,73 @@ mod tests {
         let saved: Vec<DateTime<Utc>> = agent.saved.iter().map(|sample| sample.taken_at).collect();
         assert_eq!(saved.len(), 3);
         assert_eq!(saved[1] - saved[0], chrono::TimeDelta::seconds(15));
-        assert!(saved[2] < maxnines_protocol::time::now());
+        // Each holds what was read since the one before, and the newest everything
+        // up to when live samples begin.
+        assert_eq!(agent.saved[1].after, saved[0]);
+        assert_eq!(
+            agent.saved[0].after,
+            saved[0] - chrono::TimeDelta::seconds(15)
+        );
+        assert_eq!(saved[2], agent.read_until);
+    }
+
+    #[tokio::test]
+    async fn each_sample_holds_what_was_read_since_the_last_and_nothing_twice() {
+        let plan = Plan {
+            url: String::new(),
+            interval: Duration::from_secs(5),
+            shape: Shape {
+                cores: 1,
+                disks: 1,
+                interfaces: 1,
+            },
+            backlog: 0,
+            backlog_gap: Duration::from_secs(1),
+            churn_percent: 0.0,
+            facts_every: Duration::from_secs(3600),
+            fact_change_percent: 0.0,
+            hot_percent: 0.0,
+            changed_facts_interval: changed_facts_interval(),
+            connector: None,
+            counters: Counters::default(),
+        };
+        let identity = Identity::from_pkcs8(&Identity::generate().unwrap()).unwrap();
+        let mut agent = SimulatedAgent::new(0, identity, "h".to_string(), &plan);
+        let started = agent.read_until;
+
+        let first = agent.take();
+        let second = agent.take();
+
+        assert_eq!(first.after, started);
+        assert_eq!(second.after, first.taken_at);
+        assert_eq!(agent.read_until, second.taken_at);
+
+        // One taken after ten minutes away has ten minutes of CPU, read every five
+        // seconds.
+        let away = Waiting {
+            after: started - chrono::TimeDelta::minutes(10),
+            taken_at: started,
+            resend: false,
+        };
+        let text = agent.sample_text(&away).unwrap().unwrap();
+        let AgentMessage::Sample(EitherSample::Entries(sample)) =
+            serde_json::from_str(&text).unwrap()
+        else {
+            panic!("{text}");
+        };
+        assert_eq!(sample.time, started);
+        let cpu = sample
+            .entries
+            .iter()
+            .filter(|entry| entry.metric == "cpu.usage");
+        assert_eq!(cpu.count(), 120);
+        // And one taken a moment after the last has nothing, so isn't sent.
+        let moment = Waiting {
+            after: started,
+            taken_at: started,
+            resend: false,
+        };
+        assert_eq!(agent.sample_text(&moment).unwrap(), None);
     }
 
     #[test]

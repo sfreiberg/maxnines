@@ -50,8 +50,8 @@ pub struct Options {
     #[arg(long, default_value = "5m", value_parser = parse_duration, help_heading = "Load")]
     pub duration: Duration,
 
-    /// How often each agent sends a sample
-    #[arg(long, default_value = "15s", value_parser = parse_duration, help_heading = "Load")]
+    /// How often each agent sends a sample of what it's read since the last
+    #[arg(long, default_value = "5s", value_parser = parse_duration, help_heading = "Load")]
     pub interval: Duration,
 
     /// How long to spread agents connecting over. 0s connects them all at once

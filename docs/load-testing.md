@@ -2,7 +2,7 @@
 
 `maxnines-loadtest` simulates a fleet of agents against a server and reports how it
 held up, so you can size a server before depending on it. The agents are simulated
-closely: the same handshake, timers, retries and sample shapes as real ones.
+closely: the same handshake, timers, retries and samples as real ones.
 
 Run it against a test server, because simulated agents are approved and saved like
 real ones. If `--url`, or `--admin-url` where rules are changed and agents approved,
@@ -21,9 +21,9 @@ JSON. Run `maxnines-loadtest --help` for everything that can be adjusted, includ
 
 | Option | What it does |
 | --- | --- |
-| `--agents`, `--duration`, `--interval` | How many agents, for how long, sending how often |
+| `--agents`, `--duration`, `--interval` | How many agents, for how long, and how often each sends what it's read, every 5 seconds unless you say |
 | `--ramp` | How long to spread agents connecting over, with `0s` for all at once |
-| `--disks`, `--interfaces`, `--cores` | How big each sample is |
+| `--disks`, `--interfaces`, `--cores` | How many readings each has of its disks, network interfaces and CPU cores |
 | `--churn` | Percent of agents reconnecting each minute |
 | `--backlog` | Saved samples each agent starts with, as if after an outage |
 | `--outage-at`, `--outage-for` | Drop every connection during the test |
@@ -31,6 +31,19 @@ JSON. Run `maxnines-loadtest --help` for everything that can be adjusted, includ
 | `--fact-changes`, `--facts-every` | How much facts change, and how often they're sent |
 | `--hot-agents` | Percent of agents at 99% CPU, to set off alert rules you've made |
 | `--viewers`, `--page-every` | People loading pages during the test |
+
+Each simulated agent reads its collectors on intervals of their own, as a real
+agent does, and sends what it's read since its last sample, each reading dated when
+it was read. A sample with nothing in it isn't sent, as a real agent doesn't send
+one, so an `--interval` shorter than 5 seconds sends fewer samples than it asks for.
+
+| Collector | Read every | What it reads |
+| --- | --- | --- |
+| CPU | 5 seconds | Usage overall and by core, load average, CPU time, context switches and interrupts |
+| Memory | 5 seconds | Memory and swap in use, and what the memory went on |
+| Network | 15 seconds | Traffic, packets, errors and drops of each interface, and whether its link is up |
+| Disk | 1 minute | Space, inodes, activity, device and file system of each disk |
+| Host | 5 minutes | Uptime, and when the host started |
 
 Each simulated agent takes a connection on the host running the test, so run it
 from a separate host to keep it from competing with the server. One address can
