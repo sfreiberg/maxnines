@@ -27,10 +27,9 @@ async fn host(server: &TestServer, hostname: &str, usage: f64, facts: Value) -> 
     let host = identity();
     let mut client = server.connect_approved(&host, hostname).await;
     send(&mut client, &AgentMessage::Facts { facts }).await;
-    let sample = AgentMessage::collected(Sample {
-        time: *READING_TIME,
-        metrics: BTreeMap::from([("cpu".to_string(), json!({ "usage_percent": usage }))]),
-    });
+    let usage = super::entries::number(&usage.to_string());
+    let reading = super::entries::entry("cpu.usage", &[], *READING_TIME, usage);
+    let sample = super::entries::entries(*READING_TIME, vec![reading]);
     send(&mut client, &sample).await;
     server.wait_for_facts(&host.id(), 1).await;
     (host, client)

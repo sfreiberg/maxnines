@@ -10105,6 +10105,72 @@ mod server_page {
         }
     }
 
+    /// Reads the host's CPU, or fails to, as it's told.
+    struct Cpu(Result<f64, &'static str>);
+
+    impl maxnines_collectors::Collector for Cpu {
+        fn name(&self) -> &'static str {
+            "cpu"
+        }
+
+        fn collect(&mut self) -> anyhow::Result<Value> {
+            match self.0 {
+                Ok(usage) => Ok(json!({ "usage_percent": usage })),
+                Err(why) => anyhow::bail!(why),
+            }
+        }
+
+        fn metrics(&self) -> Vec<String> {
+            vec!["cpu.usage".to_string(), "cpu.load".to_string()]
+        }
+
+        fn entries(
+            &self,
+            output: &Value,
+            time: Timestamp,
+        ) -> Vec<maxnines_protocol::entries::Entry> {
+            let usage = output["usage_percent"].to_string();
+            vec![
+                super::entries::entry("cpu.usage", &[], time, super::entries::number(&usage)),
+                super::entries::entry(
+                    "cpu.load",
+                    &["1 minute"],
+                    time,
+                    maxnines_protocol::entries::Reading::Nothing,
+                ),
+            ]
+        }
+    }
+
+    #[tokio::test]
+    async fn what_the_server_cannot_read_of_its_host_is_going_wrong_until_it_can() {
+        use crate::server_stats::record_host_with;
+
+        let server = start().await;
+        let database = &server.state.database;
+        let local = crate::remote_checks::LOCAL_HOST_ID;
+
+        let failing = Cpu(Err("the kernel wouldn't say"));
+        record_host_with(&server.state, vec![Box::new(failing)]).await;
+        let wrong = database.metric_errors(local).await.unwrap();
+        let said: Vec<(&str, &str)> = wrong
+            .iter()
+            .map(|error| (error.metric.as_str(), error.message.as_str()))
+            .collect();
+        // On every metric it would have read, whatever series each has.
+        assert_eq!(
+            said,
+            [
+                ("cpu.load", "the kernel wouldn't say"),
+                ("cpu.usage", "the kernel wouldn't say"),
+            ]
+        );
+        assert!(wrong.iter().all(|error| error.series.is_empty()));
+
+        record_host_with(&server.state, vec![Box::new(Cpu(Ok(12.5)))]).await;
+        assert!(database.metric_errors(local).await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn settings_links_to_the_server_page() {
         let server = start().await;

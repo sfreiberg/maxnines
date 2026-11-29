@@ -1,6 +1,5 @@
 //! How the server itself is doing: what the Server page and admin API report.
 
-use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,13 +8,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::TimeDelta;
-use maxnines_collectors::entries::Entries;
+use maxnines_collectors::entries::{Entries, failed};
 use maxnines_collectors::{Collector, WARMUP, host};
-use maxnines_protocol::Sample;
 use maxnines_protocol::descriptions::{Description, Unit};
 use maxnines_protocol::entries::Entry;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use sysinfo::{
     CpuRefreshKind, Disks, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate, System,
 };
@@ -153,30 +151,43 @@ impl Recorded {
     }
 }
 
-/// Reads the host, off the async threads as it can be slow. One failing only
-/// leaves that one out.
-async fn read_host(recorded: &mut Recorded) -> BTreeMap<String, Value> {
+/// Why what a collector reads of the server's own host wasn't read, when it broke
+/// rather than saying why.
+pub const BROKE: &str = "it failed unexpectedly, which the server's log says more about";
+
+/// Reads the host at `time`, off the async threads as it can be slow. One that
+/// fails says why on each metric it would have read, and costs the others nothing.
+async fn read_host(recorded: &mut Recorded, time: Timestamp) -> Vec<Entry> {
     let mut collectors = std::mem::take(&mut recorded.collectors);
     let read = tokio::task::spawn_blocking(move || {
-        let mut readings = BTreeMap::new();
+        let mut entries = Vec::new();
         for collector in &mut collectors {
-            match catch_unwind(AssertUnwindSafe(|| collector.collect())) {
-                Ok(Ok(value)) => {
-                    readings.insert(collector.name().to_string(), value);
+            let why = match catch_unwind(AssertUnwindSafe(|| collector.read(time))) {
+                Ok(Ok(read)) => {
+                    entries.extend(read);
+                    continue;
                 }
-                Ok(Err(error)) => warn!(
-                    collector = collector.name(),
-                    error = format!("{error:#}"),
-                    "reading the server's own host failed"
-                ),
-                Err(_) => error!(collector = collector.name(), "collector panicked"),
-            }
+                Ok(Err(error)) => {
+                    let error = format!("{error:#}");
+                    warn!(
+                        collector = collector.name(),
+                        error, "reading the server's own host failed"
+                    );
+                    error
+                }
+                Err(_) => {
+                    error!(collector = collector.name(), "collector panicked");
+                    BROKE.to_string()
+                }
+            };
+            let metrics = collector.metrics();
+            entries.extend(failed(collector.descriptions(), &metrics, time, &why));
         }
-        (collectors, readings)
+        (collectors, entries)
     });
-    let (collectors, readings) = read.await.unwrap_or_default();
+    let (collectors, entries) = read.await.unwrap_or_default();
     recorded.collectors = collectors;
-    readings
+    entries
 }
 
 /// Why what the server's own process uses couldn't be read.
@@ -298,27 +309,19 @@ fn slowest_write_secs(writes: &WriteCounts) -> f64 {
 }
 
 pub async fn record_once(state: &AppState, recorded: &mut Recorded) {
-    let host = read_host(recorded).await;
     let time = times::now();
-    // What's read of the host is still collectors' output, sent apart from the
-    // server's own numbers, until it's read as entries with them.
-    if !host.is_empty() {
-        let sample = Sample {
-            time,
-            metrics: host,
-        };
-        let command = WriterCommand::Save(NewSample::collected(
-            LOCAL_HOST_ID.to_string(),
-            LOCAL_HOSTNAME.to_string(),
-            sample,
-        ));
-        if state.writer.send(command).await.is_err() {
-            warn!(
-                "the metrics writer has stopped, so what the server read of its host was dropped"
-            );
-        }
-    }
-    save(state, own_numbers(state).await.entries(time), time).await;
+    let mut entries = read_host(recorded, time).await;
+    entries.extend(own_numbers(state).await.entries(time));
+    save(state, entries, time).await;
+}
+
+/// Records what these collectors read of the server's own host, as the ones it
+/// reads its host with, for a test of what's kept as going wrong.
+#[cfg(test)]
+pub async fn record_host_with(state: &AppState, collectors: Vec<Box<dyn Collector + Send>>) {
+    let time = times::now();
+    let mut recorded = Recorded { collectors };
+    save(state, read_host(&mut recorded, time).await, time).await;
 }
 
 /// Records the server's own numbers as they'd be if its series were counted as
@@ -541,6 +544,7 @@ pub async fn gather(state: &AppState) -> ServerStats {
 #[cfg(test)]
 mod tests {
     use maxnines_collectors::entries::testing::{said, time};
+    use serde_json::Value;
 
     use super::*;
 
