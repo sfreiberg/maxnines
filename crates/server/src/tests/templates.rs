@@ -1864,21 +1864,25 @@ const SHOP: &str = r#"template "shop" {
 /// Stores what an agent running the shop's template would send, straight through
 /// the metrics writer, and waits until it's stored.
 async fn store_shop(server: &TestServer, host_id: &str, time: Timestamp, waiting: u64) {
-    let rows = json!([
-        { "labels": { "instance": "main", "region": "north" }, "waiting": waiting },
-        { "labels": { "instance": "main", "region": "south" }, "waiting": 2 },
-        { "labels": { "instance": "main" }, "tills": 3 },
-    ]);
+    use super::entries::{entry, number};
+    let said = vec![
+        entry(
+            "shop.waiting",
+            &["main", "north"],
+            time,
+            number(&waiting.to_string()),
+        ),
+        entry("shop.waiting", &["main", "south"], time, number("2")),
+        entry("shop.tills", &["main"], time, number("3")),
+    ];
     let (acks, mut stored) = tokio::sync::mpsc::channel(1);
     let command = crate::store::WriterCommand::SaveAndAck {
-        sample: crate::store::NewSample::collected(
-            host_id.to_string(),
-            "web-1".to_string(),
-            Sample {
-                time,
-                metrics: BTreeMap::from([("template.shop".to_string(), rows)]),
-            },
-        ),
+        sample: crate::store::NewSample {
+            host_id: host_id.to_string(),
+            hostname: "web-1".to_string(),
+            time,
+            said: crate::store::Said::Entries(said),
+        },
         acks,
     };
     server.state.writer.send(command).await.unwrap();
@@ -2309,27 +2313,30 @@ async fn what_discovery_finds_is_kept_and_picks_queries_and_alerts() {
     };
     assert_eq!(queries(&config, "a"), ["orders"]);
 
-    // The agent sends what it found with a sample, with the rows it read.
-    let found = |role: &str, database: &str| json!({ "template": "stock", "database": database, "values": { "role": role } });
-    let rows = json!([
-        { "labels": { "instance": "a" }, "_query": "orders", "waiting": 40 },
-        { "labels": { "instance": "b" }, "_query": "orders", "waiting": 40 },
-    ]);
+    // The agent says what it found, and then the rows it read.
+    let found = |role: &str, database: &str| maxnines_protocol::templates::work::Discovered {
+        template: "stock".to_string(),
+        database: Some(database.to_string()),
+        values: json!({ "role": role }).as_object().unwrap().clone(),
+    };
     let time = crate::times::now() - TimeDelta::seconds(1);
-    let sample = AgentMessage::collected(Sample {
+    let said = AgentMessage::Discovered {
         time,
-        metrics: BTreeMap::from([
-            ("template.stock".to_string(), rows),
-            (
-                "discovered".to_string(),
-                json!([found("replica", "a"), found("primary", "b")]),
-            ),
-        ]),
-    });
-    send(&mut client, &sample).await;
+        found: vec![found("replica", "a"), found("primary", "b")],
+    };
+    send(&mut client, &said).await;
 
     // What's sent changes with it: a replica reads what only replicas do.
     let (_, config) = TestServer::next_config(&mut client).await;
+    let read = |database: &str| {
+        super::entries::entry(
+            "stock.waiting",
+            &[database],
+            time,
+            super::entries::number("40"),
+        )
+    };
+    super::entries::say(&mut client, vec![read("a"), read("b")]).await;
     assert_eq!(queries(&config, "a"), ["replicas", "orders"]);
     assert_eq!(queries(&config, "b"), ["orders"]);
     let kept = database.discoveries(&host.id()).await.unwrap();
@@ -2341,16 +2348,8 @@ async fn what_discovery_finds_is_kept_and_picks_queries_and_alerts() {
         &server.state,
         crate::times::now() - TimeDelta::hours(1),
     );
-    // The sample is stored apart from what discovery found, so it may come after.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let open = loop {
-        evaluator.evaluate(crate::times::now()).await.unwrap();
-        let open = database.open_alerts().await.unwrap();
-        if !open.is_empty() || std::time::Instant::now() > deadline {
-            break open;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    };
+    evaluator.evaluate(crate::times::now()).await.unwrap();
+    let open = database.open_alerts().await.unwrap();
     assert_eq!(open.len(), 1, "{open:?}");
     assert_eq!(open[0].series.as_deref(), Some("a"));
     // Trying it on the last day picks the same: the replica's series, not both.
@@ -2395,20 +2394,17 @@ async fn what_discovery_finds_is_kept_and_picks_queries_and_alerts() {
     // Not for the host for a while, what discovery found there was forgotten, and
     // the agent finds it again as it's sent the template again.
     assert!(database.discoveries(&host.id()).await.unwrap().is_empty());
-    let found_again = AgentMessage::collected(Sample {
+    let found_again = AgentMessage::Discovered {
         time: time + TimeDelta::milliseconds(1),
-        metrics: BTreeMap::from([(
-            "discovered".to_string(),
-            json!([found("replica", "a"), found("primary", "b")]),
-        )]),
-    });
+        found: vec![found("replica", "a"), found("primary", "b")],
+    };
     send(&mut client, &found_again).await;
     TestServer::next_config(&mut client).await;
     TestServer::next_config(&mut client).await;
 
     // What was found isn't stored as metrics.
     assert!(database.catalog().find("discovered").is_none());
-    // What the template works out with CEL is worked out as the sample arrives.
+    // What the template works out with CEL is worked out as it's read.
     let path = format!("/api/v1/hosts/{}/metrics/stock.doubled", host.id());
     let read = json_body(&server.http("GET", &path, Some(&server.api_key)).await);
     let names: Vec<&str> = read["series"]
@@ -2420,8 +2416,7 @@ async fn what_discovery_finds_is_kept_and_picks_queries_and_alerts() {
     assert_eq!(names, ["a", "b"], "{read}");
 
     // An older sample, sent late, doesn't undo what's newer.
-    let old: Vec<maxnines_protocol::templates::work::Discovered> =
-        serde_json::from_value(json!([found("primary", "a")])).unwrap();
+    let old = vec![found("primary", "a")];
     let late = time - TimeDelta::minutes(5);
     assert!(
         !database
@@ -2432,10 +2427,10 @@ async fn what_discovery_finds_is_kept_and_picks_queries_and_alerts() {
     let kept = database.discoveries(&host.id()).await.unwrap();
     assert!(kept.values().any(|values| values["role"] == "replica"));
     // A newer one does, and the alert goes.
-    let newer = AgentMessage::collected(Sample {
+    let newer = AgentMessage::Discovered {
         time: crate::times::now(),
-        metrics: BTreeMap::from([("discovered".to_string(), json!([found("primary", "a")]))]),
-    });
+        found: vec![found("primary", "a")],
+    };
     send(&mut client, &newer).await;
     let (_, config) = TestServer::next_config(&mut client).await;
     assert_eq!(queries(&config, "a"), ["orders"]);
@@ -2531,44 +2526,44 @@ async fn a_services_template_reads_a_windows_host_by_what_its_discovery_finds() 
     );
 
     // The agent sends what it found on the host, which picks the queues' counters.
-    let found = |queues: bool| json!([{ "template": "web", "values": { "version": "Version 10.0", "queues": queues } }]);
-    let sample = AgentMessage::collected(Sample {
-        time: crate::times::now() - TimeDelta::seconds(1),
-        metrics: BTreeMap::from([("discovered".to_string(), found(true))]),
-    });
-    send(&mut client, &sample).await;
+    let found = |time: Timestamp, queues: bool| {
+        let values = json!({ "version": "Version 10.0", "queues": queues });
+        let found = maxnines_protocol::templates::work::Discovered {
+            template: "web".to_string(),
+            database: None,
+            values: values.as_object().unwrap().clone(),
+        };
+        AgentMessage::Discovered {
+            time,
+            found: vec![found],
+        }
+    };
+    let time = crate::times::now() - TimeDelta::seconds(1);
+    send(&mut client, &found(time, true)).await;
     let (_, config) = TestServer::next_config(&mut client).await;
     assert_eq!(blocks(&config), ["sites", "queues"]);
     let kept = database.discoveries(&host.id()).await.unwrap();
     assert_eq!(kept.len(), 1);
     assert!(kept.keys().all(|(_, database)| database.is_empty()));
 
-    // Its rows are stored, with the metric worked out from the counter and facts.
-    let rows = json!([
-        { "labels": { "site": "Shop" }, "_query": "sites", "connections": 3 },
-        { "labels": { "pool": "shop" }, "_query": "queues", "queue_length": 20, "queue_share": 20 },
-    ]);
-    let sample = AgentMessage::collected(Sample {
-        time: crate::times::now(),
-        metrics: BTreeMap::from([("template.web".to_string(), rows)]),
-    });
-    send(&mut client, &sample).await;
+    // What it reads is stored, with the metric worked out from the counter and
+    // facts as it's read.
+    {
+        use super::entries::{entry, number};
+        let time = crate::times::now();
+        let said = vec![
+            entry("web.connections", &["Shop"], time, number("3")),
+            entry("web.queue_length", &["shop"], time, number("20")),
+            entry("web.queue_share", &["shop"], time, number("20")),
+        ];
+        super::entries::say(&mut client, said).await;
+    }
     let read = |metric: &str| {
         let path = format!("/api/v1/hosts/{}/metrics/{metric}", host.id());
         let server = &server;
         async move { json_body(&server.http("GET", &path, Some(&server.api_key)).await) }
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    let share = loop {
-        let share = read("web.queue_share").await;
-        let has = share["series"]
-            .as_array()
-            .is_some_and(|series| !series.is_empty());
-        if has || std::time::Instant::now() > deadline {
-            break share;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    };
+    let share = read("web.queue_share").await;
     assert_eq!(share["series"][0]["name"], "shop", "{share}");
     assert_eq!(share["series"][0]["points"][0]["avg"], 5.0, "{share}");
 
@@ -2580,11 +2575,7 @@ async fn a_services_template_reads_a_windows_host_by_what_its_discovery_finds() 
     evaluator.evaluate(crate::times::now()).await.unwrap();
     let open = database.open_alerts().await.unwrap();
     assert_eq!(open.len(), 1, "{open:?}");
-    let sample = AgentMessage::collected(Sample {
-        time: crate::times::now(),
-        metrics: BTreeMap::from([("discovered".to_string(), found(false))]),
-    });
-    send(&mut client, &sample).await;
+    send(&mut client, &found(crate::times::now(), false)).await;
     let (_, config) = TestServer::next_config(&mut client).await;
     assert_eq!(blocks(&config), ["sites"]);
     evaluator.evaluate(crate::times::now()).await.unwrap();
