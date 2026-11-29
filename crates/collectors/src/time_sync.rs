@@ -23,11 +23,11 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use maxnines_protocol::descriptions::{Description, Unit};
-use maxnines_protocol::entries::Entry;
-use serde_json::{Map, Value, json};
+use maxnines_protocol::entries::{Entry, EntryValue, Reading as Said};
+use serde_json::Number;
 
 use crate::Collector;
-use crate::entries::{Entries, at, filled};
+use crate::entries::Entries;
 
 /// One reading of the clock's sync. A number left out isn't known on this system.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -44,37 +44,6 @@ pub struct Reading {
     /// Whether that's a failure to read it, rather than a time service that's
     /// stopped and says so, which is a reading like any other.
     pub failed: bool,
-}
-
-impl Reading {
-    /// Its row, which always has a number, `known`, as the server keeps only the
-    /// numbers of a collector's newest reading that has any, with the texts beside.
-    pub fn to_value(&self) -> Value {
-        let mut row = Map::new();
-        row.insert("known".into(), json!(u8::from(self.synced.is_some())));
-        if let Some(synced) = self.synced {
-            row.insert("synced".into(), json!(u8::from(synced)));
-        }
-        let numbers = [
-            ("max_error_secs", self.max_error_secs),
-            ("offset_secs", self.offset_secs),
-            ("sources", self.sources.map(|sources| sources as f64)),
-        ];
-        for (name, number) in numbers {
-            if let Some(number) = number.filter(|number| number.is_finite()) {
-                row.insert(name.into(), json!(number));
-            }
-        }
-        row.insert(
-            "problem".into(),
-            json!(self.problem.clone().unwrap_or_default()),
-        );
-        // Always there, even when empty, as the server keeps a row's newest text
-        // until it's replaced.
-        let error = self.problem.as_deref().filter(|_| self.failed);
-        row.insert("error".into(), json!(error.unwrap_or_default()));
-        Value::Object(row)
-    }
 }
 
 /// The kernel's clock status bit saying no time service has the clock in sync, the
@@ -194,7 +163,7 @@ impl TimeSyncCollector {
         }
     }
 
-    fn read(&mut self) -> Reading {
+    fn look(&mut self) -> Reading {
         #[cfg(unix)]
         {
             kernel::read()
@@ -217,24 +186,17 @@ impl Collector for TimeSyncCollector {
         "time_sync"
     }
 
-    fn collect(&mut self) -> Result<Value> {
-        Ok(self.read().to_value())
-    }
-
     fn descriptions(&self) -> &'static [Description] {
         &TIME_SYNC_DESCRIPTIONS
     }
 
     /// Only what this system's clock says, as it never has the others'.
     fn metrics(&self) -> Vec<String> {
-        FIELDS
-            .iter()
-            .map(|(metric, ..)| metric.to_string())
-            .collect()
+        METRICS.iter().map(|metric| metric.to_string()).collect()
     }
 
-    fn entries(&self, output: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-        clock_entries(output, time, &FIELDS)
+    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
+        Ok(clock_entries(&self.look(), time, &METRICS))
     }
 }
 
@@ -242,16 +204,31 @@ impl Collector for TimeSyncCollector {
 /// the error of whatever it has no value for. A time service that's stopped is a
 /// reading, not a failure: it says what it knows, and has nothing for the rest,
 /// and why is its problem.
-fn clock_entries(output: &Value, time: DateTime<Utc>, fields: &[Field]) -> Vec<Entry> {
+fn clock_entries(reading: &Reading, time: DateTime<Utc>, metrics: &[&str]) -> Vec<Entry> {
     let mut entries = Entries::at(time, &TIME_SYNC_DESCRIPTIONS);
-    let error = filled(at(output, "error")).as_str();
-    for (metric, field) in fields {
-        // Why it couldn't be read is the problem's error, not a problem it read.
-        let value = match (*field, error) {
-            (PROBLEM, Some(_)) => &Value::Null,
-            _ => at(output, field),
+    let problem = reading
+        .problem
+        .as_deref()
+        .filter(|problem| !problem.trim().is_empty());
+    let error = problem.filter(|_| reading.failed);
+    let number = |number: Option<f64>| number.and_then(Number::from_f64).map(EntryValue::Number);
+    for metric in metrics {
+        let value = match *metric {
+            SYNCED => reading.synced.map(EntryValue::Bool),
+            MAX_ERROR => number(reading.max_error_secs),
+            OFFSET => number(reading.offset_secs),
+            SOURCES => number(reading.sources.map(|sources| sources as f64)),
+            // Why it couldn't be read is the problem's error, not a problem it read.
+            _ => problem
+                .filter(|_| error.is_none())
+                .map(|problem| EntryValue::Text(problem.to_string())),
         };
-        entries.read_or(metric, &[], value, error);
+        let said = match (value, error) {
+            (Some(value), _) => Said::Value(value),
+            (None, Some(why)) => Said::Error(why.to_string()),
+            (None, None) => Said::Nothing,
+        };
+        entries.said(metric, &[], said);
     }
     entries.done()
 }
@@ -283,32 +260,25 @@ pub const TIME_SYNC_DESCRIPTIONS: [Description; 5] = [
     ),
 ];
 
-/// A metric of the clock and what it's read from.
-type Field = (&'static str, &'static str);
-
-const SYNCED: Field = ("time_sync.synced", "synced");
+const SYNCED: &str = "time_sync.synced";
+const MAX_ERROR: &str = "time_sync.max_error";
+const OFFSET: &str = "time_sync.offset";
+const SOURCES: &str = "time_sync.sources";
+const PROBLEM: &str = "time_sync.problem";
 
 /// What a kernel says of its clock.
 #[cfg_attr(windows, allow(dead_code))]
-const KERNEL_FIELDS: [Field; 2] = [SYNCED, ("time_sync.max_error", "max_error_secs")];
-
-/// What a reading's problem is read from.
-const PROBLEM: &str = "problem";
+const KERNEL_METRICS: [&str; 2] = [SYNCED, MAX_ERROR];
 
 /// What the Windows Time service says of its.
 #[cfg_attr(not(windows), allow(dead_code))]
-const WINDOWS_FIELDS: [Field; 4] = [
-    SYNCED,
-    ("time_sync.offset", "offset_secs"),
-    ("time_sync.sources", "sources"),
-    ("time_sync.problem", PROBLEM),
-];
+const WINDOWS_METRICS: [&str; 4] = [SYNCED, OFFSET, SOURCES, PROBLEM];
 
 /// The metrics read on this system, which never has the others'.
 #[cfg(not(windows))]
-const FIELDS: [Field; 2] = KERNEL_FIELDS;
+const METRICS: [&str; 2] = KERNEL_METRICS;
 #[cfg(windows)]
-const FIELDS: [Field; 4] = WINDOWS_FIELDS;
+const METRICS: [&str; 4] = WINDOWS_METRICS;
 
 #[cfg(unix)]
 mod kernel {
@@ -396,6 +366,8 @@ mod windows {
 mod tests {
     use std::path::{Path, PathBuf};
 
+    use serde_json::{Value, json};
+
     use super::*;
     use crate::entries::testing::{every_metric_has_an_entry, said, time};
 
@@ -422,10 +394,10 @@ mod tests {
     /// Every system's metrics are described, and nothing else is.
     #[test]
     fn what_each_system_reads_is_what_is_described() {
-        let mut read: Vec<&str> = KERNEL_FIELDS
+        let mut read: Vec<&str> = KERNEL_METRICS
             .iter()
-            .chain(&WINDOWS_FIELDS)
-            .map(|(metric, _)| *metric)
+            .chain(&WINDOWS_METRICS)
+            .copied()
             .collect();
         read.sort_unstable();
         read.dedup();
@@ -436,14 +408,14 @@ mod tests {
 
     #[test]
     fn time_sync_entries_are_what_a_systems_time_service_says() {
-        let kernel = from_kernel(0, 2_500).to_value();
+        let kernel = from_kernel(0, 2_500);
         assert_eq!(
-            said(&clock_entries(&kernel, time(), &KERNEL_FIELDS)),
+            said(&clock_entries(&kernel, time(), &KERNEL_METRICS)),
             [synced(json!(true)), largest_error(json!(0.0025))]
         );
-        let windows = from_windows(Service::Running, Some(2.0), Some(1_500.0)).to_value();
+        let windows = from_windows(Service::Running, Some(2.0), Some(1_500.0));
         assert_eq!(
-            said(&clock_entries(&windows, time(), &WINDOWS_FIELDS)),
+            said(&clock_entries(&windows, time(), &WINDOWS_METRICS)),
             [
                 synced(json!(true)),
                 offset(json!(0.0015)),
@@ -456,9 +428,9 @@ mod tests {
     #[test]
     fn why_the_clock_could_not_be_read_is_the_error_of_what_was_not() {
         let error = json!({ "error": UNREADABLE });
-        let unreadable = from_windows(Service::Running, None, None).to_value();
+        let unreadable = from_windows(Service::Running, None, None);
         assert_eq!(
-            said(&clock_entries(&unreadable, time(), &WINDOWS_FIELDS)),
+            said(&clock_entries(&unreadable, time(), &WINDOWS_METRICS)),
             [
                 synced(error.clone()),
                 offset(error.clone()),
@@ -469,9 +441,9 @@ mod tests {
 
         // A time service that's missing still says the clock isn't synced.
         let error = json!({ "error": MISSING });
-        let missing = from_windows(Service::Missing, None, None).to_value();
+        let missing = from_windows(Service::Missing, None, None);
         assert_eq!(
-            said(&clock_entries(&missing, time(), &WINDOWS_FIELDS)),
+            said(&clock_entries(&missing, time(), &WINDOWS_METRICS)),
             [
                 synced(json!(false)),
                 offset(error.clone()),
@@ -480,8 +452,8 @@ mod tests {
             ]
         );
 
-        let stopped = from_windows(Service::Stopped, None, None).to_value();
-        let entries = clock_entries(&stopped, time(), &WINDOWS_FIELDS);
+        let stopped = from_windows(Service::Stopped, None, None);
+        let entries = clock_entries(&stopped, time(), &WINDOWS_METRICS);
         assert!(
             said(&entries)
                 .iter()
@@ -497,7 +469,7 @@ mod tests {
         let idle = from_windows(Service::Idle, None, None);
         let why = json!(idle.problem.clone().unwrap());
         assert_eq!(
-            said(&clock_entries(&idle.to_value(), time(), &WINDOWS_FIELDS)),
+            said(&clock_entries(&idle, time(), &WINDOWS_METRICS)),
             [
                 synced(Value::Null),
                 offset(Value::Null),
@@ -505,9 +477,9 @@ mod tests {
                 problem(why)
             ]
         );
-        let off = from_windows(Service::Off, None, None).to_value();
+        let off = from_windows(Service::Off, None, None);
         assert_eq!(
-            said(&clock_entries(&off, time(), &WINDOWS_FIELDS)),
+            said(&clock_entries(&off, time(), &WINDOWS_METRICS)),
             [
                 synced(json!(false)),
                 offset(Value::Null),
@@ -521,8 +493,8 @@ mod tests {
     #[test]
     fn what_this_hosts_clock_really_says_becomes_entries_for_its_metrics() {
         let mut collector = TimeSyncCollector::new();
-        let output = collector.collect().unwrap();
-        every_metric_has_an_entry(&collector, &collector.entries(&output, time()));
+        let entries = collector.read(time()).unwrap();
+        every_metric_has_an_entry(&collector, &entries);
     }
 
     fn fixtures() -> PathBuf {
@@ -702,29 +674,8 @@ mod tests {
     }
 
     #[test]
-    fn what_is_sent_leaves_out_what_isnt_known_but_always_has_a_number() {
-        let kernel = from_kernel(0x2001, 48_677).to_value();
-        assert_eq!(
-            kernel,
-            json!({
-                "known": 1, "synced": 1, "max_error_secs": 0.048677, "problem": "", "error": "",
-            })
-        );
-        // A service that's idle is a reading, so its problem isn't an error, and
-        // its texts are there all the same.
-        let idle = from_windows(Service::Idle, None, None).to_value();
-        assert_eq!(idle["known"], 0);
-        assert_eq!(idle["error"], "");
-        assert_eq!(idle.as_object().unwrap().len(), 3, "{idle}");
-        let missing = from_windows(Service::Missing, None, None).to_value();
-        assert_eq!(missing["error"], MISSING);
-        let off = from_windows(Service::Off, None, None).to_value();
-        assert_eq!((&off["known"], &off["synced"]), (&json!(1), &json!(0)));
-    }
-
-    #[test]
     fn this_host_says_how_its_clock_is_kept() {
-        let reading = TimeSyncCollector::new().read();
+        let reading = TimeSyncCollector::new().look();
         #[cfg(unix)]
         {
             assert_eq!(reading.problem, None);
