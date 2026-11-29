@@ -240,7 +240,7 @@ async fn show(
     let zone = viewer_zone();
     let chart = watched.as_ref().map(|watched| {
         let title = match &alert.series {
-            Some(series) if watched.metric.fixed_series().len() != 1 => {
+            Some(series) if !watched.metric.named_by_title() => {
                 format!("{} ({series})", watched.metric.title)
             }
             _ => watched.metric.title.clone(),

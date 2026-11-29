@@ -80,7 +80,8 @@ pub enum Reading {
 /// How a collector's output divides into series.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
-    /// A fixed set of named series.
+    /// A fixed set of named series. One by itself goes by the metric's title, not
+    /// by its name here.
     Fields(&'static [(&'static str, Reading)]),
     /// A list with one series per item, named by the item's `name` field.
     Items {
@@ -2408,18 +2409,24 @@ impl Metric {
     }
 
     /// The names of its series, in the catalog's order, for a metric with a fixed
-    /// set of them, or none for any other.
+    /// set of several, or none for any other.
     pub fn fixed_series(&self) -> Vec<&'static str> {
         match &self.source {
-            Source::Fields(fields) => fields.iter().map(|(name, _)| *name).collect(),
+            Source::Fields(fields) if fields.len() > 1 => {
+                fields.iter().map(|(name, _)| *name).collect()
+            }
             _ => Vec::new(),
         }
     }
 
-    /// Whether its one series is stored without a name, and so is called what the
-    /// metric is wherever it's shown.
+    /// Whether it only ever has one series for a host, which is stored without a
+    /// name, and so is called what the metric is wherever it's shown.
     pub fn named_by_title(&self) -> bool {
-        matches!(self.source, Source::Labelled(_)) && self.is_single()
+        match &self.source {
+            Source::Fields(fields) => fields.len() == 1,
+            Source::Labelled(labelled) => labelled.labels.is_empty(),
+            Source::Items { .. } | Source::Entries(_) => false,
+        }
     }
 
     /// What names each of its series in what its collector sends, for a metric
@@ -2606,7 +2613,6 @@ pub struct Trend {
 const CPU_USAGE: &str = "cpu.usage";
 const MEMORY_USAGE: &str = "memory.usage";
 const DISK_USAGE: &str = "disk.usage";
-const CPU_SERIES: &str = "CPU";
 const MEMORY_SERIES: &str = "Memory";
 
 /// Only agents that have sent something have values.
@@ -2621,7 +2627,7 @@ fn current_values(
         .map(|sample| (sample.host_id, CurrentValues::at(sample.time)))
         .collect();
 
-    for reading in cpu.into_iter().filter(|cpu| cpu.series == CPU_SERIES) {
+    for reading in cpu {
         if let Some(values) = hosts.get_mut(&reading.host_id) {
             values.cpu_percent = Some(reading.value);
         }
@@ -2679,7 +2685,7 @@ impl Metrics {
         range: TimeRange,
         name: &str,
     ) -> Result<SeriesResult> {
-        // A template's one series for the whole host is stored without a name, and
+        // A metric's one series for the whole host is stored without a name, and
         // shown with the metric's.
         let stored = if metric.named_by_title() && name == metric.title {
             ""
@@ -2718,8 +2724,8 @@ impl Metrics {
         result
             .series
             .sort_by_key(|series| metric.position(&series.name));
-        // A template's metric with one series for the whole host has nothing to
-        // name it by, so it's called what the metric is, as the built-in ones are.
+        // A metric with one series for the whole host has nothing to name it by,
+        // so it's called what the metric is.
         if metric.named_by_title() {
             for series in &mut result.series {
                 if series.name.is_empty() {
@@ -3038,7 +3044,7 @@ mod tests {
     fn current_values_combine_an_agents_headline_numbers() {
         let values = current_values(
             vec![last("a", 40)],
-            vec![reading("a", "CPU", 12.5)],
+            vec![reading("a", "", 12.5)],
             vec![reading("a", "Memory", 25.0), reading("a", "Swap", 80.0)],
             vec![reading("a", "/", 10.0), reading("a", "/data", 90.0)],
         );
@@ -3064,9 +3070,24 @@ mod tests {
 
     #[test]
     fn readings_for_agents_that_sent_nothing_lately_are_left_out() {
-        let cpu = vec![reading("gone", "CPU", 5.0)];
+        let cpu = vec![reading("gone", "", 5.0)];
         let values = current_values(Vec::new(), cpu, Vec::new(), Vec::new());
 
         assert!(values.is_empty());
+    }
+
+    #[test]
+    fn only_a_metric_with_one_series_is_named_by_its_title() {
+        let usage = find("cpu.usage").unwrap();
+        assert!(usage.named_by_title());
+        assert!(usage.fixed_series().is_empty());
+
+        let load = find("cpu.load").unwrap();
+        assert!(!load.named_by_title());
+        assert_eq!(load.fixed_series(), ["1 minute", "5 minutes", "15 minutes"]);
+
+        let disks = find("disk.usage").unwrap();
+        assert!(!disks.named_by_title());
+        assert!(disks.fixed_series().is_empty());
     }
 }

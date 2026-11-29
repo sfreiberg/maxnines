@@ -201,9 +201,7 @@ fn xml(text: &str) -> String {
 /// What the alert watches, in a few words.
 fn heading(alert: &Alert, metric: &Metric) -> String {
     let watched = match &alert.series {
-        Some(series) if metric.fixed_series().len() != 1 => {
-            format!("{} ({series})", metric.title)
-        }
+        Some(series) if !metric.named_by_title() => format!("{} ({series})", metric.title),
         _ => metric.title.to_string(),
     };
     format!("{watched} on {}", alert.hostname)

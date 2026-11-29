@@ -4289,7 +4289,7 @@ async fn the_metrics_api_returns_series_and_current_values() {
     assert_eq!(body["unit"], "percent");
     assert_eq!(body["step_secs"], 15);
     assert_eq!(body["hidden"], 0);
-    assert_eq!(body["series"][0]["name"], "CPU");
+    assert_eq!(body["series"][0]["name"], "CPU usage");
     let point = &body["series"][0]["points"][0];
     assert_eq!(point["avg"], 42.5);
     assert_eq!(point["min"], 42.5);
@@ -4323,7 +4323,7 @@ async fn the_metrics_api_can_be_given_a_time_range() {
     assert_eq!(body["step_secs"], 600);
     assert_eq!(body["from"], json!(from));
     assert_eq!(body["to"], json!(to));
-    assert_eq!(body["series"][0]["name"], "CPU");
+    assert_eq!(body["series"][0]["name"], "CPU usage");
     // Every point says when it is, as every other time in the API does.
     let first = body["series"][0]["points"][0]["time"].as_str().unwrap();
     assert!(crate::times::parse_moment(first).is_some(), "{first}");

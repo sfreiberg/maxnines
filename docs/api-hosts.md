@@ -289,7 +289,7 @@ curl -H "Authorization: Bearer $MAXNINES_API_KEY" \
   "step_secs": 15,
   "series": [
     {
-      "name": "CPU",
+      "name": "CPU usage",
       "points": [
         { "time": "2026-11-06T04:44:30Z", "avg": 19.4, "min": 19.4, "max": 19.4 }
       ]

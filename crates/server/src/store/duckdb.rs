@@ -973,6 +973,8 @@ fn readings(connection: &Connection, metric: &Metric, scope: &Scope) -> Result<S
             let selects = fields
                 .iter()
                 .map(|(name, field)| {
+                    // One series by itself has no name, as a template's has none.
+                    let name = if metric.named_by_title() { "" } else { name };
                     reading_values(connection, metric, *field, &Naming::Fixed(name), scope)
                 })
                 .collect::<Result<Vec<_>>>()?;

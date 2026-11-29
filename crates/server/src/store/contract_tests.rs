@@ -135,7 +135,7 @@ fn values_in_a_bucket_are_summarized_together() {
 
     let result = query(&store, "a", "cpu.usage", 8);
 
-    assert_eq!(names(&result), ["CPU"]);
+    assert_eq!(names(&result), [""]);
     assert_eq!(
         result.series[0].points,
         [
@@ -676,7 +676,7 @@ fn newest_gives_each_agents_latest_value() {
 
     assert_eq!(
         values(&newest(&store, "cpu.usage", 0, HOUR_MS)),
-        [("a", "CPU", 2000, 20.0), ("b", "CPU", 1500, 30.0)]
+        [("a", "", 2000, 20.0), ("b", "", 1500, 30.0)]
     );
 }
 
@@ -725,7 +725,7 @@ fn newest_ignores_samples_outside_its_window() {
 
     assert_eq!(
         values(&newest(&store, "cpu.usage", 1500, 2500)),
-        [("a", "CPU", 2000, 20.0)]
+        [("a", "", 2000, 20.0)]
     );
 }
 
@@ -782,7 +782,7 @@ fn newest_skips_values_that_are_not_usable_numbers() {
 
     assert_eq!(
         values(&newest(&store, "cpu.usage", 0, HOUR_MS)),
-        [("a", "CPU", 1000, 10.0)]
+        [("a", "", 1000, 10.0)]
     );
 }
 
@@ -999,15 +999,15 @@ fn new_metrics_read_what_the_agent_sends() {
     assert_eq!(value("check.connections", "cache"), Some(7.0));
     assert_eq!(value("check.search", "directory"), Some(0.25));
     assert_eq!(value("check.round_trip", "broker"), Some(0.5));
-    assert_eq!(value("unifi.up", "Up"), Some(1.0));
-    assert_eq!(value("unifi.cpu", "CPU"), Some(12.5));
-    assert_eq!(value("unifi.memory", "Memory"), Some(61.0));
-    assert_eq!(value("unifi.uptime", "Uptime"), Some(60.0));
+    assert_eq!(value("unifi.up", ""), Some(1.0));
+    assert_eq!(value("unifi.cpu", ""), Some(12.5));
+    assert_eq!(value("unifi.memory", ""), Some(61.0));
+    assert_eq!(value("unifi.uptime", ""), Some(60.0));
     assert_eq!(value("unifi.load", "15 minutes"), Some(0.125));
-    assert_eq!(value("unifi.uplink_received", "Received"), Some(2000.0));
-    assert_eq!(value("unifi.uplink_sent", "Sent"), Some(1000.0));
-    assert_eq!(value("unifi.clients", "Clients"), Some(4.0));
-    assert_eq!(value("unifi.firmware_update", "Update available"), Some(1.0));
+    assert_eq!(value("unifi.uplink_received", ""), Some(2000.0));
+    assert_eq!(value("unifi.uplink_sent", ""), Some(1000.0));
+    assert_eq!(value("unifi.clients", ""), Some(4.0));
+    assert_eq!(value("unifi.firmware_update", ""), Some(1.0));
     assert_eq!(value("service.running", "nginx"), Some(1.0));
     assert_eq!(value("file.exists", "/b"), Some(1.0));
     assert_eq!(value("file.exists", "/gone"), Some(0.0));

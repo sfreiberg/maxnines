@@ -1174,7 +1174,11 @@ fn readings(metric: &Metric, scope: &str) -> String {
     match &metric.source {
         Source::Fields(fields) => fields
             .iter()
-            .map(|(name, reading)| reading_values(metric, *reading, &Naming::Fixed(name), scope))
+            .map(|(name, reading)| {
+                // One series by itself has no name, as a template's has none.
+                let name = if metric.named_by_title() { "" } else { name };
+                reading_values(metric, *reading, &Naming::Fixed(name), scope)
+            })
             .collect::<Vec<_>>()
             .join(" UNION ALL "),
         Source::Items { name, reading } => {

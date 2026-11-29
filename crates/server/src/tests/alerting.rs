@@ -209,7 +209,7 @@ impl Harness {
     /// Checks rules `offset` after [`Self::now`] with a new CPU reading.
     async fn cpu(&mut self, offset: TimeDelta, value: f64) {
         let time = self.now + offset;
-        self.script.set(vec![self.reading("CPU", time, value)]);
+        self.script.set(vec![self.reading("", time, value)]);
         self.evaluate(offset).await;
     }
 
@@ -783,10 +783,10 @@ async fn a_condition_limits_which_agents_a_rule_watches() {
     };
     test.database().create_alert_rule(&rule).await.unwrap();
 
-    let mut readings = vec![test.reading("CPU", test.now, 95.0)];
+    let mut readings = vec![test.reading("", test.now, 95.0)];
     readings.push(NewestReading {
         host_id: other.id(),
-        ..test.reading("CPU", test.now, 95.0)
+        ..test.reading("", test.now, 95.0)
     });
     test.script.set(readings);
     test.evaluate(TimeDelta::zero()).await;
@@ -2238,7 +2238,7 @@ async fn a_problem_held_back_just_after_a_restart_alerts_once_the_wait_is_over()
     test.go_offline().await;
     let gone = test.server.state.presence.get(&test.id()).unwrap().since;
     // Its last reading, from before it went, which doesn't change while it's gone.
-    test.script.set(vec![test.reading("CPU", gone, 10.0)]);
+    test.script.set(vec![test.reading("", gone, 10.0)]);
 
     let restart = gone + TimeDelta::minutes(1);
     let mut restarted = evaluator(&test.server, restart);
@@ -2822,7 +2822,7 @@ async fn an_offline_host_is_not_reporting_only_if_it_had_stopped_before_it_went(
     }
     let connected = test.connected_at();
     test.script
-        .set(vec![test.reading("CPU", connected + MINUTE, 95.0)]);
+        .set(vec![test.reading("", connected + MINUTE, 95.0)]);
     test.evaluate_at(connected + MINUTE, Some(connected + MINUTE))
         .await;
     let names = |alerts: Vec<crate::alerting::Alert>| {
@@ -2836,8 +2836,7 @@ async fn an_offline_host_is_not_reporting_only_if_it_had_stopped_before_it_went(
     // leaves it to the offline rule. The CPU rule carries on, and clears.
     test.go_offline().await;
     let gone = test.connected_at();
-    test.script
-        .set(vec![test.reading("CPU", gone + MINUTE, 10.0)]);
+    test.script.set(vec![test.reading("", gone + MINUTE, 10.0)]);
     test.evaluate_at(gone + MINUTE, None).await;
     assert_eq!(names(test.open().await), ["Gone or quiet"]);
 }
@@ -2856,7 +2855,7 @@ async fn a_restart_leaves_an_alert_about_a_reporting_host_alone() {
     test.database().create_alert_rule(&busy).await.unwrap();
     let connected = test.connected_at();
     let sampled = connected + MINUTE;
-    test.script.set(vec![test.reading("CPU", sampled, 95.0)]);
+    test.script.set(vec![test.reading("", sampled, 95.0)]);
     test.evaluate_at(sampled, Some(sampled)).await;
     assert_eq!(test.open().await.len(), 1);
 
@@ -2887,10 +2886,10 @@ async fn a_long_restart_leaves_an_alert_about_a_reporting_host_alone() {
     test.database().create_alert_rule(&busy).await.unwrap();
     // An alert that began twenty minutes ago, and a sample since.
     let began = test.connected_at() - MINUTE * 20;
-    test.script.set(vec![test.reading("CPU", began, 95.0)]);
+    test.script.set(vec![test.reading("", began, 95.0)]);
     test.evaluate_at(began, Some(began)).await;
     let later = began + MINUTE;
-    test.script.set(vec![test.reading("CPU", later, 95.0)]);
+    test.script.set(vec![test.reading("", later, 95.0)]);
     test.evaluate_at(later, Some(later)).await;
     assert_eq!(test.open().await.len(), 1);
 
@@ -11013,10 +11012,7 @@ async fn an_alerts_chart_shows_its_first_metric_whatever_series_it_is_about() {
     let open = readings_at(
         &mut test,
         0,
-        &[
-            ("cpu.usage", &[("CPU", 97.0)]),
-            ("disk.usage", &[("/", 99.0)]),
-        ],
+        &[("cpu.usage", &[("", 97.0)]), ("disk.usage", &[("/", 99.0)])],
     )
     .await;
     assert_eq!(open[0].series.as_deref(), Some("/"));
@@ -11027,7 +11023,7 @@ async fn an_alerts_chart_shows_its_first_metric_whatever_series_it_is_about() {
         max: 97.0,
     };
     let cpu = crate::metrics::Series {
-        name: "CPU".to_string(),
+        name: String::new(),
         points: vec![point],
     };
     test.script
@@ -11040,7 +11036,7 @@ async fn an_alerts_chart_shows_its_first_metric_whatever_series_it_is_about() {
     let (status, body) = api(&test.server, "GET", &path, &Value::Null).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["metric"], "cpu.usage");
-    assert_eq!(body["series"][0]["name"], "CPU", "{body}");
+    assert_eq!(body["series"][0]["name"], "CPU usage", "{body}");
 }
 
 #[tokio::test]
