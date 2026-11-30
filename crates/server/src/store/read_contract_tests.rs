@@ -4,18 +4,18 @@
 
 use crate::calculations::{Calculation, CalculationQuery, Member};
 use crate::metrics::{
-    Labelled, Metric, NewestReading, Point, Series, SeriesQuery, SeriesResult, ShowChart, Source,
-    Stored, StoredKind, TimeRange, Trend, Unit,
+    Metric, NewestReading, Point, Series, SeriesQuery, SeriesResult, Stored, StoredKind, TimeRange,
+    Trend, Unit,
 };
+use maxnines_protocol::descriptions::Chart;
 
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
 /// A metric whose description says its values are stored as `kind`, with a series
-/// for each set of `labels`. Nothing was ever sent for it as a collector's output,
-/// so reading it that way finds nothing.
+/// for each set of `labels`.
 fn described(name: &str, labels: &[&str], kind: StoredKind) -> Metric {
-    let (collector, field) = name.split_once('.').unwrap();
+    let (collector, _) = name.split_once('.').unwrap();
     let labels: Vec<String> = labels.iter().map(|label| label.to_string()).collect();
     Metric {
         name: name.to_string(),
@@ -25,19 +25,16 @@ fn described(name: &str, labels: &[&str], kind: StoredKind) -> Metric {
         description: None,
         template: None,
         kind: crate::metrics::Kind::Number,
-        source: Source::Labelled(Labelled {
-            field: field.to_string(),
-            labels: labels.clone(),
-            total: false,
-        }),
-        chart: ShowChart::WithData,
-        stored: Some(Stored {
+        chart: Chart::WithData,
+        series: &[],
+        states: None,
+        stored: Stored {
             labels,
             total: false,
             kind: Some(kind),
             per_item: false,
             worked_out: None,
-        }),
+        },
     }
 }
 
@@ -48,7 +45,7 @@ fn numbers(name: &str, labels: &[&str]) -> Metric {
 /// A running total.
 fn total(name: &str, labels: &[&str]) -> Metric {
     let mut metric = numbers(name, labels);
-    metric.stored.as_mut().unwrap().total = true;
+    metric.stored.total = true;
     metric
 }
 
@@ -58,7 +55,7 @@ fn flags(name: &str, labels: &[&str]) -> Metric {
 
 /// The same metric, read an item at a time.
 fn per_item(mut metric: Metric) -> Metric {
-    metric.stored.as_mut().unwrap().per_item = true;
+    metric.stored.per_item = true;
     metric
 }
 
@@ -437,7 +434,7 @@ fn a_metric_whose_kind_nothing_says_is_read_as_what_it_was_first_stored_as() {
     say(&mut store, "a", vec![entry("shop.note", &["main"], 1000, text("busy"))]);
     let unknown = |name: &str| {
         let mut metric = numbers(name, &["instance"]);
-        metric.stored.as_mut().unwrap().kind = None;
+        metric.stored.kind = None;
         metric
     };
 
@@ -457,13 +454,11 @@ fn a_metric_whose_kind_nothing_says_is_read_as_what_it_was_first_stored_as() {
     assert_eq!(chart(&store, "a", &unknown("shop.idle")), SeriesResult::default());
 }
 
-/// A metric that isn't in collectors' output has nothing until entries say it,
-/// whatever is asked of it.
+/// A metric has nothing until something of it is said, whatever is asked of it.
 #[test]
-fn a_metric_that_is_only_said_as_entries_has_nothing_until_it_is_said() {
+fn a_metric_has_nothing_until_it_is_said() {
     let mut store = in_memory();
-    let mut metric = numbers("cpu.busy", &[]);
-    metric.source = Source::Unsent;
+    let metric = numbers("cpu.busy", &[]);
 
     assert_eq!(chart(&store, "a", &metric), SeriesResult::default());
     assert!(newest(&store, &metric).is_empty());

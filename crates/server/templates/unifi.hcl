@@ -30,7 +30,7 @@ template "unifi" {
   # turned on.
   alert "firmware_update" {
     name    = "UniFi firmware update available"
-    warning = "unifi.firmware_update > 0"
+    warning = "unifi.firmware_update"
     for     = "1d"
     enabled = false
   }

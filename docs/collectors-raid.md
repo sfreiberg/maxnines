@@ -155,14 +155,19 @@ the progress and speed are only there while a rebuild or scrub runs.
 
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
-| `raid.degraded` | 1 or 0 | Each array or pool | Whether it's running without all its redundancy |
-| `raid.failed` | 1 or 0 | Each array or pool | Whether it can't serve what's on it |
-| `raid.rebuilding` | 1 or 0 | Each array or pool | Whether it's rebuilding its redundancy: an md resync, recovery or reshape, a ZFS resilver, a Storage Spaces repair or an AppleRAID rebuild |
+| `raid.degraded` | Yes or no | Each array or pool | Whether it's running without all its redundancy |
+| `raid.failed` | Yes or no | Each array or pool | Whether it can't serve what's on it |
+| `raid.rebuilding` | Yes or no | Each array or pool | Whether it's rebuilding its redundancy: an md resync, recovery or reshape, a ZFS resilver, a Storage Spaces repair or an AppleRAID rebuild |
 | `raid.rebuild_progress` | % | Each array or pool rebuilding | How far the rebuild has got, where its system says |
 | `raid.scrub_progress` | % | Each array or pool being scrubbed | How far an md check or repair, or a ZFS scrub, has got |
 | `raid.speed` | Bytes/s | Each array or pool rebuilding or scrubbed | How fast the rebuild or scrub goes, on Linux md and ZFS |
 | `raid.devices` | Number | Each array or pool | The devices it's made of, leaving out spares and caches |
 | `raid.working_devices` | Number | Each array or pool | How many of them are working |
+| `raid.kind` | Text | Each array or pool | What keeps it, such as md or zfs |
+| `raid.level` | Text | Each array or pool | RAID level |
+| `raid.state` | Text | Each array or pool | Its system's own word for how it is |
+| `raid.not_working` | Text | Each array or pool | The devices that aren't working, each with what's wrong with it |
+| `raid.note` | Text | Each array or pool | What else its system says of it |
 | `zfs.size` | Bytes | Each ZFS pool | Its size |
 | `zfs.used` | % | Each ZFS pool | How much of it is used |
 | `zfs.fragmentation` | % | Each ZFS pool | How fragmented its free space is |

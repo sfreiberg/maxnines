@@ -18,7 +18,7 @@ template "updates" {
 
   alert "reboot_required" {
     name    = "Reboot required"
-    warning = "updates.reboot_required >= 1"
+    warning = "updates.reboot_required"
     for     = "7d"
     summary = "{{ hostname }} has needed a reboot to finish updating for a week"
   }

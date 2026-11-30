@@ -42,7 +42,7 @@ template "host" {
 
   alert "container_down" {
     name     = "Container down"
-    critical = "container.up < 1"
+    critical = "!container.up"
     for      = "1m"
   }
 
@@ -72,7 +72,7 @@ template "host" {
   # Long enough for a restart, and no longer: a service that's down is down.
   alert "service_stopped" {
     name     = "Service stopped"
-    critical = "service.running < 1"
+    critical = "!service.running"
     for      = "1m"
   }
 
@@ -90,7 +90,7 @@ template "host" {
   # template's SQL, or anyone with its password, could misuse.
   alert "database_account_overprivileged" {
     name    = "Database account can do more than read"
-    warning = "database_account.overprivileged > 0"
+    warning = "database_account.overprivileged"
     for     = "1m"
   }
 }

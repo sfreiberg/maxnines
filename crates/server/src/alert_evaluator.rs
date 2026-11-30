@@ -13,6 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use cel::Value as CelValue;
 use chrono::TimeDelta;
+use maxnines_protocol::descriptions::States;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -36,8 +37,7 @@ use crate::catalog::Catalog;
 use crate::facts::{FlatFacts, unflatten};
 use crate::metric_charts::format_value;
 use crate::metrics::{
-    self, Currency, Described, INSTANCE_LABEL, Metric, Metrics, NewestReading, TimeRange, Trend,
-    series_values,
+    Currency, INSTANCE_LABEL, Metric, Metrics, NewestReading, TimeRange, Trend, series_values,
 };
 use crate::models::{Database, HeldLevel};
 use crate::presence::Presence;
@@ -887,10 +887,10 @@ impl Evaluator {
         &self,
         host_id: &str,
         metric: &Arc<Metric>,
-        described: &Described,
+        described: &States,
         snapshot: &Snapshot,
     ) -> Vec<Current> {
-        let state = snapshot.catalog.find(described.state_metric).cloned();
+        let state = snapshot.catalog.find(described.metric).cloned();
         let read: Vec<Arc<Metric>> = [Some(metric.clone()), state]
             .into_iter()
             .flatten()
@@ -1344,7 +1344,7 @@ impl Evaluator {
         let described = conditions
             .primary()
             .filter(|primary| !primary.bracketed && !primary.forecast)
-            .and_then(|primary| metrics::described(&primary.metric));
+            .and_then(|primary| primary.metric.states);
         // The states the host last said, read once and only if an alert needs
         // their words.
         let mut states = None;
@@ -1442,7 +1442,7 @@ impl Evaluator {
                         states = Some(self.states(&host.id, metric, &described, snapshot).await);
                     }
                     let said = states.as_deref().unwrap_or_default();
-                    let state = described.state_said(&metric.name, said, &series);
+                    let state = metric.state_said(said, &series);
                     state.map(|state| {
                         AlertRuleInput::state_summary(described.noun, &hostname, &series, &state)
                     })

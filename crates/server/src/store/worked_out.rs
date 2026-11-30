@@ -123,13 +123,12 @@ impl Span {
 impl<'a> Worked<'a> {
     /// How a metric is worked out, if its description says it is.
     fn of(metric: &'a Metric) -> Option<Self> {
-        let stored = metric.stored.as_ref()?;
-        let described = stored.worked_out.as_ref()?;
+        let described = metric.stored.worked_out.as_ref()?;
         Some(Self {
             value: ReadValue::of(described),
             described,
-            flag: stored.kind == Some(StoredKind::Flag),
-            per_item: stored.per_item,
+            flag: metric.stored.kind == Some(StoredKind::Flag),
+            per_item: metric.stored.per_item,
         })
     }
 
@@ -270,16 +269,14 @@ impl WorkedOutReader {
     /// series and in order of time: a cell for each value worked out from a
     /// reading of its inputs, and, where a chart of this `step` is read from
     /// what's rolled up, a cell for each rolled-up span before those, as
-    /// [`rolled_cell`] works it out. Nothing at all if nothing is stored there for
-    /// any of its inputs, which is how things are for a host that has only sent
-    /// collectors' output, and told apart from no values so that's read instead.
+    /// [`rolled_cell`] works it out.
     fn cells(
         &self,
         worked: &Worked,
         hosts: Option<&[&str]>,
         (from, to): (Timestamp, Timestamp),
         step: Option<TimeDelta>,
-    ) -> Result<Option<BTreeMap<SeriesKey, Vec<Cell>>>> {
+    ) -> Result<BTreeMap<SeriesKey, Vec<Cell>>> {
         let stored = self.stored.points(&PointsQuery {
             metrics: &worked.stored_as(),
             hosts,
@@ -288,11 +285,8 @@ impl WorkedOutReader {
             lead: worked.lead(),
             step,
         })?;
-        if stored.read.is_empty() && stored.rolled.is_empty() {
-            return Ok(None);
-        }
         let Some(value) = &worked.value else {
-            return Ok(Some(BTreeMap::new()));
+            return Ok(BTreeMap::new());
         };
         let rolled = worked.gathered(stored.rolled.into_iter().map(|point| {
             let came_to = RolledInput {
@@ -341,7 +335,7 @@ impl WorkedOutReader {
                 cells.entry(series).or_default().extend(usable);
             }
         }
-        Ok(Some(cells))
+        Ok(cells)
     }
 
     /// The newest value of each series of a metric, across every host, from what
@@ -349,20 +343,15 @@ impl WorkedOutReader {
     /// which are all of them when they're read together. The reading before is
     /// the one the store kept with each latest reading, at the latest time any of
     /// them has one for, so a total whose own was read at another time has no
-    /// change. Nothing at all if no input has a latest reading, which is how things
-    /// are when hosts have only sent collectors' output, and told apart from no
-    /// values so that's read instead.
-    fn newest_of(&self, worked: &Worked, until: Timestamp) -> Result<Option<Vec<NewestReading>>> {
+    /// change.
+    fn newest_of(&self, worked: &Worked, until: Timestamp) -> Result<Vec<NewestReading>> {
         let latest = self.stored.latest_points(&LatestQuery {
             metrics: &worked.stored_as(),
             per_item: worked.per_item,
             until,
         })?;
-        if latest.is_empty() {
-            return Ok(None);
-        }
         let Some(value) = &worked.value else {
-            return Ok(Some(Vec::new()));
+            return Ok(Vec::new());
         };
         let mut gathered: BTreeMap<SeriesKey, Vec<LatestPoint>> = BTreeMap::new();
         for point in latest {
@@ -408,7 +397,7 @@ impl WorkedOutReader {
                 });
             }
         }
-        Ok(Some(newest))
+        Ok(newest)
     }
 }
 
@@ -591,23 +580,19 @@ impl MetricsReader for WorkedOutReader {
         };
         let range = query.range;
         let hosts = [query.host_id];
-        match self.cells(
+        let cells = self.cells(
             &worked,
             Some(&hosts),
             (range.from, range.to),
             Some(range.step),
-        )? {
-            Some(cells) => Ok(charted(
-                cells,
-                range.step,
-                query.max_series,
-                query.only,
-                worked.flag,
-            )),
-            // What the server worked out as collectors' output arrived is stored
-            // under the metric's own name, and read as any metric is.
-            None => self.stored.series(query),
-        }
+        )?;
+        Ok(charted(
+            cells,
+            range.step,
+            query.max_series,
+            query.only,
+            worked.flag,
+        ))
     }
 
     fn newest(
@@ -619,12 +604,7 @@ impl MetricsReader for WorkedOutReader {
         let Some(worked) = Worked::of(metric) else {
             return self.stored.newest(metric, since, until);
         };
-        match self.newest_of(&worked, until)? {
-            Some(newest) => Ok(newest),
-            // What the server worked out as collectors' output arrived is stored
-            // under the metric's own name, and read as any metric is.
-            None => self.stored.newest(metric, since, until),
-        }
+        self.newest_of(&worked, until)
     }
 
     fn trends(&self, metric: &Metric, since: Timestamp, until: Timestamp) -> Result<Vec<Trend>> {
@@ -633,11 +613,7 @@ impl MetricsReader for WorkedOutReader {
         };
         // Both ends count, and every time is a whole millisecond.
         let span = (since, until + TimeDelta::milliseconds(1));
-        let Some(cells) = self.cells(&worked, None, span, None)? else {
-            // What the server worked out as collectors' output arrived is stored
-            // under the metric's own name, and read as any metric is.
-            return self.stored.trends(metric, since, until);
-        };
+        let cells = self.cells(&worked, None, span, None)?;
         let trends = cells
             .into_iter()
             .filter_map(|((host_id, series), cells)| trend(host_id, series, &cells, since));
@@ -659,12 +635,8 @@ impl MetricsReader for WorkedOutReader {
         let range = query.range;
         let step = range.step.max(SMALLEST_STEP);
         let hosts: Vec<&str> = query.members.iter().map(|m| m.host_id.as_str()).collect();
-        match self.cells(&worked, Some(&hosts), (range.from, range.to), Some(step))? {
-            Some(cells) => Ok(combined(&cells, query, step, worked.flag)),
-            // What the server worked out as collectors' output arrived is stored
-            // under the metric's own name, and read as any metric is.
-            None => self.stored.calculate(query),
-        }
+        let cells = self.cells(&worked, Some(&hosts), (range.from, range.to), Some(step))?;
+        Ok(combined(&cells, query, step, worked.flag))
     }
 
     fn current(&self, host_id: &str, metrics: &[&Metric]) -> Result<Vec<Current>> {

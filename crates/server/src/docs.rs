@@ -928,10 +928,10 @@ mod tests {
         for (page, collectors) in COLLECTOR_PAGES {
             let markdown = file(&format!("{page}.md")).unwrap();
             let listed = metrics_listed(&markdown);
-            let expected: HashSet<&str> = crate::metrics::METRICS
+            let expected: HashSet<&str> = crate::metrics::built_in()
                 .iter()
-                .filter(|metric| collectors.contains(&metric.collector))
-                .map(|metric| metric.name)
+                .filter(|metric| collectors.contains(&metric.collector.as_str()))
+                .map(|metric| metric.name.as_str())
                 .collect();
             let mut missing: Vec<_> = expected.difference(&listed).collect();
             let mut unknown: Vec<_> = listed.difference(&expected).collect();
@@ -999,9 +999,9 @@ mod tests {
             .flat_map(|(_, collectors)| collectors.iter().copied())
             .chain(NO_METRIC_TABLE_YET.iter().copied())
             .collect();
-        for metric in crate::metrics::METRICS {
+        for metric in crate::metrics::built_in() {
             assert!(
-                documented.contains(metric.collector),
+                documented.contains(metric.collector.as_str()),
                 "{} is from the {} collector, which no collector page lists",
                 metric.name,
                 metric.collector

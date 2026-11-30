@@ -1,8 +1,8 @@
 //! What can be asked of stored metrics. The web pages, the API and alerting all
 //! read through here.
 //!
-//! What's queried never comes from a request or an agent: it's a metric named here
-//! in code, or one of a template's, whose names are checked as the template is
+//! What's queried never comes from a request or an agent: it's a metric a collector
+//! describes, or one of a template's, whose names are checked as the template is
 //! saved. [`crate::catalog::Catalog`] has both. Only agent IDs and times come from
 //! requests, and those are bound as parameters.
 
@@ -11,9 +11,8 @@ use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta};
-use maxnines_protocol::descriptions::{Description, Unit as Said};
+use maxnines_protocol::descriptions::{Chart, Description, States, Unit as Said};
 use maxnines_protocol::entries::split_metric;
-use maxnines_protocol::templates::work::ACCOUNTS;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::runtime::Handle;
@@ -84,53 +83,6 @@ impl Unit {
     }
 }
 
-/// How a number is read from a collector's output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reading {
-    Field(&'static str),
-    /// `part` as a percentage of `whole`.
-    Percent {
-        part: &'static str,
-        whole: &'static str,
-    },
-    /// A count since the previous sample, turned into a rate per second.
-    Rate(&'static str),
-}
-
-/// How a collector's output divides into series.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Source {
-    /// A fixed set of named series. One by itself goes by the metric's title, not
-    /// by its name here.
-    Fields(&'static [(&'static str, Reading)]),
-    /// A list with one series per item, named by the item's `name` field.
-    Items {
-        name: &'static str,
-        reading: Reading,
-    },
-    /// A map with one series per key.
-    Entries(Reading),
-    /// A template's metric: one stored number, with a series for each set of labels.
-    Labelled(Labelled),
-    /// Nothing, for a metric that isn't in collectors' output: it's only read from
-    /// what was said as entries, as its description says it's stored.
-    Unsent,
-}
-
-/// How a template's metric is stored: by its key, under the template's collector,
-/// each series told apart by its labels.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Labelled {
-    /// What it's stored as: the metric's key, `lag` for `postgres.lag`.
-    pub field: String,
-    /// The labels that tell its series apart, in the order a series' name gives
-    /// their values: what the template runs for first, then the query's or
-    /// counters' own.
-    pub labels: Vec<String>,
-    /// A running total, which is read as a rate each second.
-    pub total: bool,
-}
-
 /// The label a template's series has for what the template ran for, such as the
 /// name of a database.
 pub const INSTANCE_LABEL: &str = "instance";
@@ -178,23 +130,13 @@ pub enum Kind {
     Number,
     /// A length of time, compared with `duration('5m')`.
     Seconds,
-    /// True or false, stored as 1 or 0.
+    /// True or false.
     Flag,
     Unknown,
 }
 
-/// A metric the server reads that's named here in code.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StaticMetric {
-    pub name: &'static str,
-    pub title: &'static str,
-    pub unit: Unit,
-    pub collector: &'static str,
-    pub source: Source,
-    pub chart: ShowChart,
-}
-
-/// A metric that can be read: one named here in code, or one of a template's.
+/// A metric that can be read: one a collector describes, one of a template's, or
+/// one nothing describes, read as it was said.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Metric {
     pub name: String,
@@ -207,18 +149,24 @@ pub struct Metric {
     pub template: Option<String>,
     #[serde(skip)]
     pub kind: Kind,
+    /// Whether a host's page charts it.
     #[serde(skip)]
-    pub source: Source,
+    pub chart: Chart,
+    /// Its series, in the order they're shown, for a metric with a fixed set of
+    /// several, and none for any other.
     #[serde(skip)]
-    pub chart: ShowChart,
-    /// How it's read from what was said as entries. Without it, it's only read
-    /// from collectors' output.
+    pub series: &'static [&'static str],
+    /// For a metric that says whether each of its series works, what they are
+    /// and where the word for each one's state is.
     #[serde(skip)]
-    pub stored: Option<Stored>,
+    pub states: Option<States>,
+    /// How it's stored, and so read.
+    #[serde(skip)]
+    pub stored: Stored,
 }
 
-/// What a store has to know of a metric to read it from what was said as entries,
-/// which is what the metric's description says of it.
+/// What a store has to know of a metric to read it, which is what the metric's
+/// description says of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stored {
     /// What each part of a series is, in the order a series has them.
@@ -275,2160 +223,8 @@ pub enum StoredKind {
     Text,
 }
 
-impl From<&StaticMetric> for Metric {
-    fn from(metric: &StaticMetric) -> Self {
-        Self {
-            name: metric.name.to_string(),
-            title: metric.title.to_string(),
-            unit: metric.unit,
-            collector: metric.collector.to_string(),
-            description: None,
-            template: None,
-            kind: match metric.unit {
-                Unit::Seconds => Kind::Seconds,
-                _ => Kind::Number,
-            },
-            source: metric.source.clone(),
-            chart: metric.chart,
-            stored: None,
-        }
-    }
-}
-
-/// For a metric that only says whether something is working, the word its
-/// collector gives for the state it's in, which says far more than 0 does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Described {
-    /// What each series is, such as `Service`.
-    pub noun: &'static str,
-    /// The metric that holds the word, as text, for each series this one has.
-    pub state_metric: &'static str,
-}
-
-/// How a metric's series describe themselves, for the few that do.
-pub fn described(metric: &Metric) -> Option<Described> {
-    let described = |noun, state_metric| Described { noun, state_metric };
-    match metric.name.as_str() {
-        "service.running" => Some(described("Service", "service.state")),
-        "container.up" => Some(described("Container", "container.state")),
-        _ => None,
-    }
-}
-
-impl Described {
-    /// The state of the series called `series`, in what a host last said of the
-    /// metric and of the one that holds its state, unless it's working by now. A
-    /// host chooses the word, so it loses what could forge a line.
-    pub fn state_said(&self, metric: &str, said: &[Current], series: &str) -> Option<String> {
-        let last = |metric: &str| {
-            let of_series = |reading: &&Current| {
-                let name = series_name(reading.series.iter().map(String::as_str));
-                reading.metric == metric && crate::alerting::clean(&name) == series
-            };
-            said.iter().find(of_series).map(|reading| &reading.value)
-        };
-        if last(metric) == Some(&CurrentValue::Flag(true)) {
-            return None;
-        }
-        let Some(CurrentValue::Text(state)) = last(self.state_metric) else {
-            return None;
-        };
-        let state = crate::alerting::clean(state);
-        (!state.trim().is_empty()).then(|| state.chars().take(MAX_STATE_CHARS).collect())
-    }
-}
-
 /// A service manager's word for a state is a word or two.
 const MAX_STATE_CHARS: usize = 60;
-
-/// Whether an agent's page shows a chart for a metric.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShowChart {
-    Always,
-    /// Most agents won't report this, and a page of empty charts says nothing.
-    WithData,
-    /// Good to alert on, but not to look at, such as a line per interface that
-    /// sits at 1 all day. It can still be queried.
-    Never,
-}
-
-pub const METRICS: &[StaticMetric] = &[
-    StaticMetric {
-        name: "cpu.usage",
-        title: "CPU usage",
-        unit: Unit::Percent,
-        collector: "cpu",
-        source: Source::Fields(&[("CPU", Reading::Field("$.usage_percent"))]),
-        chart: ShowChart::Always,
-    },
-    // So one busy core shows on a host with many, where it barely moves the total.
-    // Agents send a plain list, so each core is named by its number, from 0. A chart
-    // keeps the busiest.
-    StaticMetric {
-        name: "cpu.cores",
-        title: "CPU usage by core",
-        unit: Unit::Percent,
-        collector: "cpu",
-        source: Source::Items {
-            name: "$.index",
-            reading: Reading::Field("$.per_core_percent"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "cpu.load",
-        title: "Load average",
-        unit: Unit::Number,
-        collector: "cpu",
-        source: Source::Fields(&[
-            ("1 minute", Reading::Field("$.load_average.one")),
-            ("5 minutes", Reading::Field("$.load_average.five")),
-            ("15 minutes", Reading::Field("$.load_average.fifteen")),
-        ]),
-        // Windows has no load average, so its agents send none.
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "cpu.time",
-        title: "CPU time",
-        unit: Unit::Percent,
-        collector: "cpu",
-        source: Source::Fields(&[
-            ("User", Reading::Field("$.time_percent.user")),
-            ("System", Reading::Field("$.time_percent.system")),
-            ("Nice", Reading::Field("$.time_percent.nice")),
-            ("Interrupt", Reading::Field("$.time_percent.interrupt")),
-            ("I/O wait", Reading::Field("$.time_percent.iowait")),
-            ("Steal", Reading::Field("$.time_percent.steal")),
-            ("Idle", Reading::Field("$.time_percent.idle")),
-        ]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "cpu.context_switches",
-        title: "Context switches",
-        unit: Unit::PerSecond,
-        collector: "cpu",
-        source: Source::Fields(&[("Switches", Reading::Rate("$.context_switches"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "cpu.interrupts",
-        title: "Interrupts",
-        unit: Unit::PerSecond,
-        collector: "cpu",
-        source: Source::Fields(&[("Interrupts", Reading::Rate("$.interrupts"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "memory.usage",
-        title: "Memory usage",
-        unit: Unit::Percent,
-        collector: "memory",
-        source: Source::Fields(&[
-            (
-                "Memory",
-                Reading::Percent {
-                    part: "$.used_bytes",
-                    whole: "$.total_bytes",
-                },
-            ),
-            (
-                "Swap",
-                Reading::Percent {
-                    part: "$.swap_used_bytes",
-                    whole: "$.swap_total_bytes",
-                },
-            ),
-        ]),
-        chart: ShowChart::Always,
-    },
-    StaticMetric {
-        name: "memory.detail",
-        title: "Memory breakdown",
-        unit: Unit::Bytes,
-        collector: "memory",
-        source: Source::Fields(&[
-            ("Active", Reading::Field("$.detail.active_bytes")),
-            ("Inactive", Reading::Field("$.detail.inactive_bytes")),
-            ("Wired", Reading::Field("$.detail.wired_bytes")),
-            ("Cached", Reading::Field("$.detail.cached_bytes")),
-            ("Buffers", Reading::Field("$.detail.buffers_bytes")),
-            ("Slab", Reading::Field("$.detail.slab_bytes")),
-            ("Shared", Reading::Field("$.detail.shared_bytes")),
-            ("Compressed", Reading::Field("$.detail.compressed_bytes")),
-            ("Speculative", Reading::Field("$.detail.speculative_bytes")),
-            ("Purgeable", Reading::Field("$.detail.purgeable_bytes")),
-            ("ZFS cache", Reading::Field("$.detail.zfs_arc_bytes")),
-            ("Page file", Reading::Field("$.detail.page_file_bytes")),
-            ("Free", Reading::Field("$.detail.free_bytes")),
-        ]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "memory.swap_activity",
-        title: "Swap activity",
-        unit: Unit::PerSecond,
-        collector: "memory",
-        source: Source::Fields(&[
-            ("Pages in", Reading::Rate("$.swap_in_pages")),
-            ("Pages out", Reading::Rate("$.swap_out_pages")),
-        ]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "disk.usage",
-        title: "Disk usage",
-        unit: Unit::Percent,
-        collector: "disk",
-        source: Source::Items {
-            name: "$.mount_point",
-            reading: Reading::Percent {
-                part: "$.used_bytes",
-                whole: "$.total_bytes",
-            },
-        },
-        chart: ShowChart::Always,
-    },
-    StaticMetric {
-        name: "network.received",
-        title: "Network received",
-        unit: Unit::BytesPerSecond,
-        collector: "network",
-        source: Source::Entries(Reading::Rate("$.received_bytes")),
-        chart: ShowChart::Always,
-    },
-    StaticMetric {
-        name: "network.transmitted",
-        title: "Network sent",
-        unit: Unit::BytesPerSecond,
-        collector: "network",
-        source: Source::Entries(Reading::Rate("$.transmitted_bytes")),
-        chart: ShowChart::Always,
-    },
-    // The programs using the most, by name, when a config rule turns this on.
-    StaticMetric {
-        name: "top.cpu",
-        title: "Top processes by CPU",
-        unit: Unit::Percent,
-        collector: "top_processes",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.cpu_percent"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "top.memory",
-        title: "Top processes by memory",
-        unit: Unit::Bytes,
-        collector: "top_processes",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.memory_bytes"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "process.count",
-        title: "Running processes",
-        unit: Unit::Number,
-        collector: "processes",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.count"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "process.cpu",
-        title: "Process CPU usage",
-        unit: Unit::Percent,
-        collector: "processes",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.cpu_percent"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "process.memory",
-        title: "Process memory usage",
-        unit: Unit::Bytes,
-        collector: "processes",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.memory_bytes"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "disk.read",
-        title: "Disk reads",
-        unit: Unit::BytesPerSecond,
-        collector: "disk",
-        source: Source::Items {
-            name: "$.mount_point",
-            reading: Reading::Rate("$.read_bytes"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "disk.written",
-        title: "Disk writes",
-        unit: Unit::BytesPerSecond,
-        collector: "disk",
-        source: Source::Items {
-            name: "$.mount_point",
-            reading: Reading::Rate("$.written_bytes"),
-        },
-        chart: ShowChart::WithData,
-    },
-    // How hard each disk is working, which bytes alone can't show. macOS has no busy
-    // time or queue, and FreeBSD reports none of these yet.
-    StaticMetric {
-        name: "disk.busy",
-        title: "Disk busy",
-        unit: Unit::Percent,
-        collector: "disk",
-        source: Source::Items {
-            name: "$.mount_point",
-            reading: Reading::Field("$.busy_percent"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "disk.read_ops",
-        title: "Disk read operations",
-        unit: Unit::PerSecond,
-        collector: "disk",
-        source: Source::Items {
-            name: "$.mount_point",
-            reading: Reading::Field("$.read_ops_per_sec"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "disk.write_ops",
-        title: "Disk write operations",
-        unit: Unit::PerSecond,
-        collector: "disk",
-        source: Source::Items {
-            name: "$.mount_point",
-            reading: Reading::Field("$.write_ops_per_sec"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "disk.read_latency",
-        title: "Disk read latency",
-        unit: Unit::Seconds,
-        collector: "disk",
-        source: Source::Items {
-            name: "$.mount_point",
-            reading: Reading::Field("$.read_latency_secs"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "disk.write_latency",
-        title: "Disk write latency",
-        unit: Unit::Seconds,
-        collector: "disk",
-        source: Source::Items {
-            name: "$.mount_point",
-            reading: Reading::Field("$.write_latency_secs"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "disk.queue",
-        title: "Disk queue length",
-        unit: Unit::Number,
-        collector: "disk",
-        source: Source::Items {
-            name: "$.mount_point",
-            reading: Reading::Field("$.queue_length"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "disk.inodes",
-        title: "Inode usage",
-        unit: Unit::Percent,
-        collector: "disk",
-        source: Source::Items {
-            name: "$.mount_point",
-            reading: Reading::Percent {
-                part: "$.inodes_used",
-                whole: "$.inodes_total",
-            },
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "network.packets.received",
-        title: "Packets received",
-        unit: Unit::PerSecond,
-        collector: "network",
-        source: Source::Entries(Reading::Rate("$.packets_received")),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "network.packets.transmitted",
-        title: "Packets sent",
-        unit: Unit::PerSecond,
-        collector: "network",
-        source: Source::Entries(Reading::Rate("$.packets_transmitted")),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "network.errors.received",
-        title: "Receive errors",
-        unit: Unit::PerSecond,
-        collector: "network",
-        source: Source::Entries(Reading::Rate("$.receive_errors")),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "network.errors.transmitted",
-        title: "Send errors",
-        unit: Unit::PerSecond,
-        collector: "network",
-        source: Source::Entries(Reading::Rate("$.transmit_errors")),
-        chart: ShowChart::WithData,
-    },
-    // Packets with nowhere to wait, which means the host isn't keeping up.
-    StaticMetric {
-        name: "network.drops.received",
-        title: "Received packets dropped",
-        unit: Unit::PerSecond,
-        collector: "network",
-        source: Source::Entries(Reading::Rate("$.receive_drops")),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "network.drops.transmitted",
-        title: "Sent packets dropped",
-        unit: Unit::PerSecond,
-        collector: "network",
-        source: Source::Entries(Reading::Rate("$.transmit_drops")),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "network.link",
-        title: "Network link up",
-        unit: Unit::Number,
-        collector: "network",
-        source: Source::Entries(Reading::Field("$.link_up")),
-        chart: ShowChart::Never,
-    },
-    // Worked out by the server, which asks each agent what its clock says. How
-    // far apart they are, whichever is ahead.
-    StaticMetric {
-        name: "clock.difference",
-        title: "Clock difference from the server",
-        unit: Unit::Seconds,
-        collector: crate::clock::COLLECTOR,
-        source: Source::Fields(&[("Difference", Reading::Field("$.difference_secs"))]),
-        chart: ShowChart::WithData,
-    },
-    // Only macOS reports these so far.
-    StaticMetric {
-        name: "gpu.usage",
-        title: "GPU usage",
-        unit: Unit::Percent,
-        collector: "gpu",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.usage_percent"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "gpu.memory",
-        title: "GPU memory used",
-        unit: Unit::Bytes,
-        collector: "gpu",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.memory_used_bytes"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "sensor.temperature",
-        title: "Temperature",
-        unit: Unit::Celsius,
-        collector: "sensors",
-        source: Source::Items {
-            name: "$.label",
-            reading: Reading::Field("$.celsius"),
-        },
-        chart: ShowChart::WithData,
-    },
-    // Each drive's SMART readings, named by its model and serial number.
-    StaticMetric {
-        name: "smart.healthy",
-        title: "Drive healthy",
-        unit: Unit::Number,
-        collector: "smart",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.healthy"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "smart.temperature",
-        title: "Drive temperature",
-        unit: Unit::Celsius,
-        collector: "smart",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.temperature_celsius"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "smart.power_on",
-        title: "Drive power-on time",
-        unit: Unit::Seconds,
-        collector: "smart",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.power_on_secs"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "smart.power_cycles",
-        title: "Drive power cycles",
-        unit: Unit::Number,
-        collector: "smart",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.power_cycles"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "smart.reallocated",
-        title: "Drive reallocated sectors",
-        unit: Unit::Number,
-        collector: "smart",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.reallocated"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "smart.pending",
-        title: "Drive sectors waiting to be reallocated",
-        unit: Unit::Number,
-        collector: "smart",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.pending"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "smart.uncorrectable",
-        title: "Drive uncorrectable sectors",
-        unit: Unit::Number,
-        collector: "smart",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.uncorrectable"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "smart.crc_errors",
-        title: "Drive cable errors",
-        unit: Unit::Number,
-        collector: "smart",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.crc_errors"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "smart.used",
-        title: "Drive life used",
-        unit: Unit::Percent,
-        collector: "smart",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.used_percent"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "smart.spare",
-        title: "Drive spare left",
-        unit: Unit::Percent,
-        collector: "smart",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.spare_percent"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "smart.spare_threshold",
-        title: "Drive spare threshold",
-        unit: Unit::Percent,
-        collector: "smart",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.spare_threshold_percent"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "smart.media_errors",
-        title: "Drive media errors",
-        unit: Unit::Number,
-        collector: "smart",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.media_errors"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "smart.unsafe_shutdowns",
-        title: "Drive unsafe shutdowns",
-        unit: Unit::Number,
-        collector: "smart",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.unsafe_shutdowns"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "smart.critical_warning",
-        title: "Drive critical warning",
-        unit: Unit::Number,
-        collector: "smart",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.critical_warning"),
-        },
-        chart: ShowChart::Never,
-    },
-    // Each md array, ZFS pool, Storage Spaces virtual disk and AppleRAID set,
-    // named by its own name.
-    StaticMetric {
-        name: "raid.degraded",
-        title: "RAID degraded",
-        unit: Unit::Number,
-        collector: "raid",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.degraded"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "raid.failed",
-        title: "RAID failed",
-        unit: Unit::Number,
-        collector: "raid",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.failed"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "raid.rebuilding",
-        title: "RAID rebuilding",
-        unit: Unit::Number,
-        collector: "raid",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.rebuilding"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "raid.rebuild_progress",
-        title: "RAID rebuild progress",
-        unit: Unit::Percent,
-        collector: "raid",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.rebuild_percent"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "raid.scrub_progress",
-        title: "RAID scrub progress",
-        unit: Unit::Percent,
-        collector: "raid",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.scrub_percent"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "raid.speed",
-        title: "RAID rebuild or scrub speed",
-        unit: Unit::BytesPerSecond,
-        collector: "raid",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.speed_bytes_per_sec"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "raid.devices",
-        title: "RAID devices",
-        unit: Unit::Number,
-        collector: "raid",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.devices"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "raid.working_devices",
-        title: "RAID devices working",
-        unit: Unit::Number,
-        collector: "raid",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.working_devices"),
-        },
-        chart: ShowChart::WithData,
-    },
-    // What only ZFS says about a pool.
-    StaticMetric {
-        name: "zfs.size",
-        title: "ZFS pool size",
-        unit: Unit::Bytes,
-        collector: "raid",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.size_bytes"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "zfs.used",
-        title: "ZFS pool space used",
-        unit: Unit::Percent,
-        collector: "raid",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.used_percent"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "zfs.fragmentation",
-        title: "ZFS pool fragmentation",
-        unit: Unit::Percent,
-        collector: "raid",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.fragmentation_percent"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "zfs.read_errors",
-        title: "ZFS read errors",
-        unit: Unit::Number,
-        collector: "raid",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.read_errors"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "zfs.write_errors",
-        title: "ZFS write errors",
-        unit: Unit::Number,
-        collector: "raid",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.write_errors"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "zfs.checksum_errors",
-        title: "ZFS checksum errors",
-        unit: Unit::Number,
-        collector: "raid",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.checksum_errors"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "zfs.data_errors",
-        title: "ZFS data errors",
-        unit: Unit::Number,
-        collector: "raid",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.data_errors"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "zfs.scrub_age",
-        title: "ZFS time since last scrub",
-        unit: Unit::Seconds,
-        collector: "raid",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.scrub_age_secs"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "zfs.scrub_repaired",
-        title: "ZFS repaired by last scrub",
-        unit: Unit::Bytes,
-        collector: "raid",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.scrub_repaired_bytes"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "zfs.scrub_errors",
-        title: "ZFS errors last scrub couldn't repair",
-        unit: Unit::Number,
-        collector: "raid",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.scrub_errors"),
-        },
-        chart: ShowChart::Never,
-    },
-    // Whether a host is up to date, from its own package manager.
-    StaticMetric {
-        name: "updates.pending",
-        title: "Updates waiting",
-        unit: Unit::Number,
-        collector: "updates",
-        source: Source::Fields(&[("Updates", Reading::Field("$.pending"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "updates.security",
-        title: "Security updates waiting",
-        unit: Unit::Number,
-        collector: "updates",
-        source: Source::Fields(&[("Security updates", Reading::Field("$.security"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "updates.vulnerable",
-        title: "Packages with known vulnerabilities",
-        unit: Unit::Number,
-        collector: "updates",
-        source: Source::Fields(&[("Vulnerable packages", Reading::Field("$.vulnerable"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "updates.reboot_required",
-        title: "Reboot required",
-        unit: Unit::Number,
-        collector: "updates",
-        source: Source::Fields(&[("Reboot required", Reading::Field("$.reboot_required"))]),
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "updates.lists_age",
-        title: "Package lists age",
-        unit: Unit::Seconds,
-        collector: "updates",
-        source: Source::Fields(&[("Package lists", Reading::Field("$.lists_age_secs"))]),
-        chart: ShowChart::WithData,
-    },
-    // Whether the host's time service keeps its clock in sync, as the host knows it.
-    StaticMetric {
-        name: "time_sync.synced",
-        title: "Time synced",
-        unit: Unit::Number,
-        collector: "time_sync",
-        source: Source::Fields(&[("Synced", Reading::Field("$.synced"))]),
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "time_sync.max_error",
-        title: "Clock's largest possible error",
-        unit: Unit::Seconds,
-        collector: "time_sync",
-        source: Source::Fields(&[("Largest error", Reading::Field("$.max_error_secs"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "time_sync.offset",
-        title: "Clock offset from its time source",
-        unit: Unit::Seconds,
-        collector: "time_sync",
-        source: Source::Fields(&[("Offset", Reading::Field("$.offset_secs"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "time_sync.sources",
-        title: "Time sources",
-        unit: Unit::Number,
-        collector: "time_sync",
-        source: Source::Fields(&[("Time sources", Reading::Field("$.sources"))]),
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "check.up",
-        title: "Checks passing",
-        unit: Unit::Number,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.up"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "check.response",
-        title: "Check response time",
-        unit: Unit::Seconds,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.response_secs"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "check.cert_days",
-        title: "Certificate days left",
-        unit: Unit::Number,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.cert_days_left"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "check.first_byte",
-        title: "Time to first byte",
-        unit: Unit::Seconds,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.first_byte_secs"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "check.dns",
-        title: "DNS lookup time",
-        unit: Unit::Seconds,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.dns_secs"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "check.connect",
-        title: "Connection time",
-        unit: Unit::Seconds,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.connect_secs"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "check.tls",
-        title: "TLS handshake time",
-        unit: Unit::Seconds,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.tls_secs"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "check.download",
-        title: "Download time",
-        unit: Unit::Seconds,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.download_secs"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "check.search",
-        title: "Directory search time",
-        unit: Unit::Seconds,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.search_secs"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "check.round_trip",
-        title: "Test message round trip",
-        unit: Unit::Seconds,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.round_trip_secs"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "check.size",
-        title: "Page size",
-        unit: Unit::Bytes,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.content_length"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "check.status",
-        title: "HTTP status",
-        unit: Unit::Number,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.status"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "check.records",
-        title: "DNS records returned",
-        unit: Unit::Number,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.records"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "check.domain_days",
-        title: "Domain days left",
-        unit: Unit::Number,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.domain_days_left"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "check.password_sign_in",
-        title: "SSH offers password sign-in",
-        unit: Unit::Number,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.password_sign_in"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "check.packet_loss",
-        title: "Packet loss",
-        unit: Unit::Percent,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.packet_loss_percent"),
-        },
-        chart: ShowChart::WithData,
-    },
-    // Memcached's own figures, from its stats. A check keeps nothing between runs,
-    // so hits and evictions are counted since Memcached last started.
-    StaticMetric {
-        name: "check.hit_rate",
-        title: "Cache hit rate",
-        unit: Unit::Percent,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.hit_rate_percent"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "check.memory_used",
-        title: "Cache memory used",
-        unit: Unit::Bytes,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.memory_used_bytes"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "check.memory_usage",
-        title: "Cache memory used of its limit",
-        unit: Unit::Percent,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Percent {
-                part: "$.memory_used_bytes",
-                whole: "$.memory_limit_bytes",
-            },
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "check.evictions",
-        title: "Cache evictions",
-        unit: Unit::Number,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.evictions"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "check.connections",
-        title: "Open connections",
-        unit: Unit::Number,
-        collector: "checks",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.connections"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "service.running",
-        title: "Services running",
-        unit: Unit::Number,
-        collector: "services",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.running"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "container.up",
-        title: "Containers up",
-        unit: Unit::Number,
-        collector: "containers",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.up"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "container.cpu",
-        title: "Container CPU usage",
-        unit: Unit::Percent,
-        collector: "containers",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.cpu_percent"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "container.memory",
-        title: "Container memory",
-        unit: Unit::Bytes,
-        collector: "containers",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.memory_bytes"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "container.memory_usage",
-        title: "Container memory of its limit",
-        unit: Unit::Percent,
-        collector: "containers",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Percent {
-                part: "$.memory_bytes",
-                whole: "$.memory_limit_bytes",
-            },
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "container.memory_limit",
-        title: "Container memory limit",
-        unit: Unit::Bytes,
-        collector: "containers",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.memory_limit_bytes"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "container.received",
-        title: "Container network received",
-        unit: Unit::BytesPerSecond,
-        collector: "containers",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Rate("$.received_bytes"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "container.sent",
-        title: "Container network sent",
-        unit: Unit::BytesPerSecond,
-        collector: "containers",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Rate("$.sent_bytes"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "container.read",
-        title: "Container disk reads",
-        unit: Unit::BytesPerSecond,
-        collector: "containers",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Rate("$.read_bytes"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "container.written",
-        title: "Container disk writes",
-        unit: Unit::BytesPerSecond,
-        collector: "containers",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Rate("$.written_bytes"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "container.restarts",
-        title: "Container restarts",
-        unit: Unit::Number,
-        collector: "containers",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.restarts"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "system.open_files",
-        title: "Open files",
-        unit: Unit::Number,
-        collector: "system",
-        source: Source::Fields(&[
-            ("Open", Reading::Field("$.open_files")),
-            ("Limit", Reading::Field("$.max_open_files")),
-        ]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "system.open_files_used",
-        title: "Open file limit used",
-        unit: Unit::Percent,
-        collector: "system",
-        source: Source::Fields(&[(
-            "Used",
-            Reading::Percent {
-                part: "$.open_files",
-                whole: "$.max_open_files",
-            },
-        )]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "system.processes",
-        title: "Processes",
-        unit: Unit::Number,
-        collector: "system",
-        source: Source::Fields(&[
-            ("Running", Reading::Field("$.processes")),
-            ("Limit", Reading::Field("$.max_processes")),
-        ]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "system.processes_used",
-        title: "Process limit used",
-        unit: Unit::Percent,
-        collector: "system",
-        source: Source::Fields(&[(
-            "Used",
-            Reading::Percent {
-                part: "$.processes",
-                whole: "$.max_processes",
-            },
-        )]),
-        chart: ShowChart::WithData,
-    },
-    // Only Linux sends threads, as its limit is on them rather than on processes.
-    StaticMetric {
-        name: "system.threads",
-        title: "Threads",
-        unit: Unit::Number,
-        collector: "system",
-        source: Source::Fields(&[
-            ("Running", Reading::Field("$.threads")),
-            ("Limit", Reading::Field("$.max_threads")),
-        ]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "system.threads_used",
-        title: "Thread limit used",
-        unit: Unit::Percent,
-        collector: "system",
-        source: Source::Fields(&[(
-            "Used",
-            Reading::Percent {
-                part: "$.threads",
-                whole: "$.max_threads",
-            },
-        )]),
-        chart: ShowChart::WithData,
-    },
-    // Linux's firewall table of connections, which drops new ones when it's full.
-    StaticMetric {
-        name: "system.conntrack",
-        title: "Tracked connections",
-        unit: Unit::Number,
-        collector: "system",
-        source: Source::Fields(&[
-            ("Tracked", Reading::Field("$.conntrack")),
-            ("Limit", Reading::Field("$.max_conntrack")),
-        ]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "system.conntrack_used",
-        title: "Connection tracking table used",
-        unit: Unit::Percent,
-        collector: "system",
-        source: Source::Fields(&[(
-            "Used",
-            Reading::Percent {
-                part: "$.conntrack",
-                whole: "$.max_conntrack",
-            },
-        )]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "system.sessions",
-        title: "Login sessions",
-        unit: Unit::Number,
-        collector: "system",
-        source: Source::Fields(&[("Sessions", Reading::Field("$.login_sessions"))]),
-        chart: ShowChart::WithData,
-    },
-    // Connections piling up in TIME_WAIT use up ports, and ones in CLOSE_WAIT are
-    // usually a program that never closed them.
-    StaticMetric {
-        name: "system.tcp",
-        title: "TCP connections",
-        unit: Unit::Number,
-        collector: "system",
-        source: Source::Fields(&[
-            ("Established", Reading::Field("$.tcp_established")),
-            ("Listening", Reading::Field("$.tcp_listening")),
-            ("Time wait", Reading::Field("$.tcp_time_wait")),
-            ("Close wait", Reading::Field("$.tcp_close_wait")),
-        ]),
-        chart: ShowChart::WithData,
-    },
-    // Services that should be running but stopped with an error, on Linux and Windows,
-    // without having to name them first.
-    StaticMetric {
-        name: "system.failed_services",
-        title: "Failed services",
-        unit: Unit::Number,
-        collector: "system",
-        source: Source::Fields(&[("Failed", Reading::Field("$.failed_services"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "system.tcp_total",
-        title: "All TCP connections",
-        unit: Unit::Number,
-        collector: "system",
-        source: Source::Fields(&[("Connections", Reading::Field("$.tcp_connections"))]),
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "server.metrics",
-        title: "Metrics per second",
-        unit: Unit::PerSecond,
-        collector: "server",
-        source: Source::Fields(&[("Metrics", Reading::Rate("$.values_written"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "server.memory",
-        title: "Server memory",
-        unit: Unit::Bytes,
-        collector: "server",
-        source: Source::Fields(&[("Memory", Reading::Field("$.memory_bytes"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "server.cpu",
-        title: "Server CPU",
-        unit: Unit::Percent,
-        collector: "server",
-        source: Source::Fields(&[("CPU", Reading::Field("$.cpu_percent"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "server.samples",
-        title: "Samples per second",
-        unit: Unit::PerSecond,
-        collector: "server",
-        source: Source::Fields(&[
-            ("Saved", Reading::Rate("$.samples_written")),
-            ("Failed", Reading::Rate("$.samples_failed")),
-        ]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "server.write_queue",
-        title: "Write queue",
-        unit: Unit::Number,
-        collector: "server",
-        source: Source::Fields(&[("Waiting", Reading::Field("$.write_queue"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "server.write_time",
-        title: "Slowest write",
-        unit: Unit::Seconds,
-        collector: "server",
-        source: Source::Fields(&[("Slowest", Reading::Field("$.slowest_write_secs"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "server.series",
-        title: "Series stored",
-        unit: Unit::Number,
-        collector: "server",
-        source: Source::Fields(&[("Series", Reading::Field("$.series"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "server.hosts",
-        title: "Hosts",
-        unit: Unit::Number,
-        collector: "server",
-        source: Source::Fields(&[
-            ("Online", Reading::Field("$.hosts_online")),
-            ("Approved", Reading::Field("$.hosts_approved")),
-            ("Waiting", Reading::Field("$.hosts_waiting")),
-        ]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "server.alerts",
-        title: "Open alerts",
-        unit: Unit::Number,
-        collector: "server",
-        source: Source::Fields(&[("Open", Reading::Field("$.alerts_firing"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "server.database_size",
-        title: "Database size",
-        unit: Unit::Bytes,
-        collector: "server",
-        source: Source::Fields(&[
-            ("Metrics", Reading::Field("$.metrics_database_bytes")),
-            ("Write-ahead log", Reading::Field("$.metrics_wal_bytes")),
-            ("Main", Reading::Field("$.main_database_bytes")),
-        ]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "server.open_files",
-        title: "Server open files",
-        unit: Unit::Number,
-        collector: "server",
-        source: Source::Fields(&[("Open", Reading::Field("$.open_files"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "apache.up",
-        title: "Apache status page up",
-        unit: Unit::Number,
-        collector: "apache",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.up"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "apache.requests",
-        title: "Apache requests",
-        unit: Unit::PerSecond,
-        collector: "apache",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Rate("$.requests"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "apache.traffic",
-        title: "Apache traffic",
-        unit: Unit::BytesPerSecond,
-        collector: "apache",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Rate("$.bytes"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "apache.worker_usage",
-        title: "Apache workers in use",
-        unit: Unit::Percent,
-        collector: "apache",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Percent {
-                part: "$.busy_workers",
-                whole: "$.worker_slots",
-            },
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "apache.busy_workers",
-        title: "Apache busy workers",
-        unit: Unit::Number,
-        collector: "apache",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.busy_workers"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "apache.idle_workers",
-        title: "Apache idle workers",
-        unit: Unit::Number,
-        collector: "apache",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.idle_workers"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "apache.connections",
-        title: "Apache connections",
-        unit: Unit::Number,
-        collector: "apache",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.connections"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "apache.cpu_load",
-        title: "Apache CPU load",
-        unit: Unit::Percent,
-        collector: "apache",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.cpu_load"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "apache.uptime",
-        title: "Apache uptime",
-        unit: Unit::Seconds,
-        collector: "apache",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.uptime_secs"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "nginx.up",
-        title: "nginx status page up",
-        unit: Unit::Number,
-        collector: "nginx",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.up"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "nginx.connections",
-        title: "nginx connections",
-        unit: Unit::Number,
-        collector: "nginx",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.connections"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "nginx.requests",
-        title: "nginx requests",
-        unit: Unit::PerSecond,
-        collector: "nginx",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Rate("$.requests"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "nginx.accepted",
-        title: "nginx connections accepted",
-        unit: Unit::PerSecond,
-        collector: "nginx",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Rate("$.accepted"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "nginx.dropped",
-        title: "nginx connections dropped",
-        unit: Unit::PerSecond,
-        collector: "nginx",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Rate("$.dropped"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "nginx.reading",
-        title: "nginx connections reading",
-        unit: Unit::Number,
-        collector: "nginx",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.reading"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "nginx.writing",
-        title: "nginx connections writing",
-        unit: Unit::Number,
-        collector: "nginx",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.writing"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "nginx.waiting",
-        title: "nginx connections waiting",
-        unit: Unit::Number,
-        collector: "nginx",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.waiting"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "php_fpm.up",
-        title: "PHP-FPM status page up",
-        unit: Unit::Number,
-        collector: "php_fpm",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.up"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "php_fpm.requests",
-        title: "PHP-FPM requests",
-        unit: Unit::PerSecond,
-        collector: "php_fpm",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Rate("$.requests"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "php_fpm.active_processes",
-        title: "PHP-FPM active processes",
-        unit: Unit::Number,
-        collector: "php_fpm",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.active_processes"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "php_fpm.idle_processes",
-        title: "PHP-FPM idle processes",
-        unit: Unit::Number,
-        collector: "php_fpm",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.idle_processes"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "php_fpm.total_processes",
-        title: "PHP-FPM processes",
-        unit: Unit::Number,
-        collector: "php_fpm",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.total_processes"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "php_fpm.listen_queue",
-        title: "PHP-FPM requests waiting",
-        unit: Unit::Number,
-        collector: "php_fpm",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.listen_queue"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "php_fpm.max_children_reached",
-        title: "PHP-FPM process limit reached",
-        unit: Unit::PerSecond,
-        collector: "php_fpm",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Rate("$.max_children_reached"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "php_fpm.slow_requests",
-        title: "PHP-FPM slow requests",
-        unit: Unit::PerSecond,
-        collector: "php_fpm",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Rate("$.slow_requests"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "php_fpm.uptime",
-        title: "PHP-FPM uptime",
-        unit: Unit::Seconds,
-        collector: "php_fpm",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.uptime_secs"),
-        },
-        chart: ShowChart::Never,
-    },
-    // Whatever a page in the Prometheus or OpenMetrics format lists, each line a
-    // series named by its page and the line. They measure all sorts of things, so
-    // they're numbers here: levels as they are, and running totals as rates.
-    StaticMetric {
-        name: "openmetrics.up",
-        title: "OpenMetrics page up",
-        unit: Unit::Number,
-        collector: "openmetrics",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.up"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "openmetrics.value",
-        title: "OpenMetrics values",
-        unit: Unit::Number,
-        collector: "openmetrics",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.value"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "openmetrics.total",
-        title: "OpenMetrics rates",
-        unit: Unit::PerSecond,
-        collector: "openmetrics",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Rate("$.change"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "openmetrics.dropped",
-        title: "OpenMetrics series over the limit",
-        unit: Unit::Number,
-        collector: "openmetrics",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.dropped"),
-        },
-        chart: ShowChart::Never,
-    },
-    // What the account each database a template reads is signed in as may do
-    // beyond reading, a 1 or a 0 by the database's name. MaxNines only reads, but
-    // an account that could do more could be misused, so it's an alert.
-    StaticMetric {
-        name: "database_account.overprivileged",
-        title: "Database account can do more than read",
-        unit: Unit::Number,
-        collector: ACCOUNTS,
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.overprivileged"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "database_account.superuser",
-        title: "Database account is a superuser",
-        unit: Unit::Number,
-        collector: ACCOUNTS,
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.superuser"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "database_account.writes",
-        title: "Database account can change data",
-        unit: Unit::Number,
-        collector: ACCOUNTS,
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.writes"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "database_account.manages",
-        title: "Database account can manage accounts",
-        unit: Unit::Number,
-        collector: ACCOUNTS,
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.manages"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "database_account.server_files",
-        title: "Database account can reach server files",
-        unit: Unit::Number,
-        collector: ACCOUNTS,
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.server_files"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "custom.value",
-        title: "Custom metrics",
-        unit: Unit::Number,
-        collector: "custom",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.value"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "custom.ok",
-        title: "Custom metric working",
-        unit: Unit::Number,
-        collector: "custom",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.ok"),
-        },
-        chart: ShowChart::Never,
-    },
-    // Monitoring plugins in the Nagios style: 0 OK, 1 warning, 2 critical, 3 unknown,
-    // and whatever performance data they give.
-    StaticMetric {
-        name: "command.status",
-        title: "Check command status",
-        unit: Unit::Number,
-        collector: "commands",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.status"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "command.ok",
-        title: "Check command passing",
-        unit: Unit::Number,
-        collector: "commands",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.ok"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "command.value",
-        title: "Check command values",
-        unit: Unit::Number,
-        collector: "commands",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.value"),
-        },
-        chart: ShowChart::WithData,
-    },
-    // Windows performance counters, each by its path. They measure all sorts of things,
-    // so they're numbers here, and the busiest are charted together.
-    StaticMetric {
-        name: "counter.value",
-        title: "Performance counters",
-        unit: Unit::Number,
-        collector: "counters",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.value"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "counter.ok",
-        title: "Performance counter working",
-        unit: Unit::Number,
-        collector: "counters",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.ok"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "counter.dropped",
-        title: "Performance counter instances over the limit",
-        unit: Unit::Number,
-        collector: "counters",
-        source: Source::Items {
-            name: "$.name",
-            reading: Reading::Field("$.dropped"),
-        },
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "file.exists",
-        title: "File exists",
-        unit: Unit::Number,
-        collector: "files",
-        source: Source::Items {
-            name: "$.path",
-            reading: Reading::Field("$.exists"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "file.size",
-        title: "File size",
-        unit: Unit::Bytes,
-        collector: "files",
-        source: Source::Items {
-            name: "$.path",
-            reading: Reading::Field("$.size_bytes"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "file.age",
-        title: "Time since file changed",
-        unit: Unit::Seconds,
-        collector: "files",
-        source: Source::Items {
-            name: "$.path",
-            reading: Reading::Field("$.age_secs"),
-        },
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "agent.memory",
-        title: "Agent memory",
-        unit: Unit::Bytes,
-        collector: "agent",
-        source: Source::Fields(&[("Memory", Reading::Field("$.memory_bytes"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "agent.cpu",
-        title: "Agent CPU",
-        unit: Unit::Percent,
-        collector: "agent",
-        source: Source::Fields(&[("CPU", Reading::Field("$.cpu_percent"))]),
-        chart: ShowChart::WithData,
-    },
-    // A UniFi device, read through its console by a UniFi check, each device a
-    // host of its own. See crate::unifi.
-    StaticMetric {
-        name: "unifi.up",
-        title: "UniFi device up",
-        unit: Unit::Number,
-        collector: "unifi",
-        source: Source::Fields(&[("Up", Reading::Field("$.up"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "unifi.uptime",
-        title: "UniFi device uptime",
-        unit: Unit::Seconds,
-        collector: "unifi",
-        source: Source::Fields(&[("Uptime", Reading::Field("$.uptime_secs"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "unifi.cpu",
-        title: "UniFi device CPU usage",
-        unit: Unit::Percent,
-        collector: "unifi",
-        source: Source::Fields(&[("CPU", Reading::Field("$.cpu_percent"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "unifi.memory",
-        title: "UniFi device memory usage",
-        unit: Unit::Percent,
-        collector: "unifi",
-        source: Source::Fields(&[("Memory", Reading::Field("$.memory_percent"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "unifi.load",
-        title: "UniFi device load average",
-        unit: Unit::Number,
-        collector: "unifi",
-        source: Source::Fields(&[
-            ("1 minute", Reading::Field("$.load_average.one")),
-            ("5 minutes", Reading::Field("$.load_average.five")),
-            ("15 minutes", Reading::Field("$.load_average.fifteen")),
-        ]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "unifi.uplink_received",
-        title: "UniFi uplink received",
-        unit: Unit::BytesPerSecond,
-        collector: "unifi",
-        source: Source::Fields(&[("Received", Reading::Field("$.uplink_received_bytes"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "unifi.uplink_sent",
-        title: "UniFi uplink sent",
-        unit: Unit::BytesPerSecond,
-        collector: "unifi",
-        source: Source::Fields(&[("Sent", Reading::Field("$.uplink_sent_bytes"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "unifi.clients",
-        title: "UniFi clients connected",
-        unit: Unit::Number,
-        collector: "unifi",
-        source: Source::Fields(&[("Clients", Reading::Field("$.clients"))]),
-        chart: ShowChart::WithData,
-    },
-    StaticMetric {
-        name: "unifi.firmware_update",
-        title: "UniFi firmware update available",
-        unit: Unit::Number,
-        collector: "unifi",
-        source: Source::Fields(&[("Update available", Reading::Field("$.firmware_update"))]),
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "agent.uptime",
-        title: "Agent uptime",
-        unit: Unit::Seconds,
-        collector: "agent",
-        source: Source::Fields(&[("Uptime", Reading::Field("$.uptime_secs"))]),
-        chart: ShowChart::Never,
-    },
-    StaticMetric {
-        name: "host.uptime",
-        title: "Uptime",
-        unit: Unit::Seconds,
-        collector: "host",
-        source: Source::Fields(&[("Uptime", Reading::Field("$.uptime_secs"))]),
-        chart: ShowChart::Never,
-    },
-];
 
 /// Each collector that describes metrics, by its name, with what it says of them:
 /// those in the crates the server shares with agents, and the server's own, which
@@ -2463,9 +259,8 @@ fn stored_as(description: &Description) -> Stored {
     }
 }
 
-/// A metric that's only described, as it's read: nothing here names it, so it
-/// isn't in collectors' output.
-fn described_only(collector: &str, description: &Description) -> Metric {
+/// A metric as its collector describes it.
+fn described(collector: &str, description: &Description) -> Metric {
     // A running total is shown as how fast it's changing.
     let unit = match (description.unit, description.total) {
         (Said::Bytes, true) => Unit::BytesPerSecond,
@@ -2494,14 +289,10 @@ fn described_only(collector: &str, description: &Description) -> Metric {
             Unit::Text | Unit::Time => Kind::Unknown,
             _ => Kind::Number,
         },
-        source: Source::Unsent,
-        // A yes or no, or text, is what something is now, which a chart of it
-        // says little of.
-        chart: match unit {
-            Unit::YesOrNo | Unit::Text | Unit::Time => ShowChart::Never,
-            _ => ShowChart::WithData,
-        },
-        stored: Some(stored_as(description)),
+        chart: description.chart,
+        series: description.series,
+        states: description.states,
+        stored: stored_as(description),
     }
 }
 
@@ -2524,9 +315,10 @@ pub fn raw(name: &str, kind: Option<StoredKind>) -> Option<Metric> {
         description: None,
         template: None,
         kind: Kind::Unknown,
-        source: Source::Unsent,
-        chart: ShowChart::WithData,
-        stored: Some(Stored {
+        chart: Chart::WithData,
+        series: &[],
+        states: None,
+        stored: Stored {
             // Nothing says what the parts of its series are, so a series is
             // named by its values alone, and the one with none by the metric.
             labels: Vec::new(),
@@ -2534,106 +326,63 @@ pub fn raw(name: &str, kind: Option<StoredKind>) -> Option<Metric> {
             kind,
             per_item: false,
             worked_out: None,
-        }),
+        },
     })
 }
 
-/// The metrics named here in code, as they're read, each stored as its
-/// description says, and with them every metric that's only described, after the
-/// last of its collector's that's named here. The two are only put together
-/// until what's named here goes with collectors' output, which it says how to
-/// read: every metric is then made from its description alone.
+/// Every metric a collector describes, as it's read: those charted even before
+/// anything is read first, as they're what every agent reads, and then each
+/// collector's in the order it describes them.
 pub fn built_in() -> &'static [Arc<Metric>] {
     static BUILT_IN: LazyLock<Vec<Arc<Metric>>> = LazyLock::new(|| {
-        let described: HashMap<&str, &Description> = by_collector()
-            .flat_map(|(_, table)| table)
-            .map(|description| (description.name, description))
-            .collect();
-        let mut metrics: Vec<Metric> = METRICS
-            .iter()
-            .map(|named| {
-                let mut metric = Metric::from(named);
-                metric.stored = described.get(named.name).map(|one| stored_as(one));
-                metric
-            })
-            .collect();
-        for (collector, table) in by_collector() {
-            for description in table {
-                if METRICS.iter().any(|named| named.name == description.name) {
-                    continue;
-                }
-                let after = metrics
-                    .iter()
-                    .rposition(|metric| metric.collector == collector)
-                    .map_or(metrics.len(), |last| last + 1);
-                metrics.insert(after, described_only(collector, description));
-            }
-        }
-        metrics.into_iter().map(Arc::new).collect()
+        let all = by_collector().flat_map(|(collector, table)| {
+            table
+                .iter()
+                .map(move |description| described(collector, description))
+        });
+        let (first, rest): (Vec<Metric>, Vec<Metric>) =
+            all.partition(|metric| metric.chart == Chart::Always);
+        first.into_iter().chain(rest).map(Arc::new).collect()
     });
     &BUILT_IN
 }
 
-/// What the metrics named or described in code start with, `cpu` for `cpu.usage`.
-/// No template with metrics of its own can have one as its key, as its metrics
-/// would be named among them.
+/// What the metrics collectors describe start with, `cpu` for `cpu.usage`. No
+/// template with metrics of its own can have one as its key, as its metrics would
+/// be named among them.
 pub fn prefixes() -> &'static BTreeSet<&'static str> {
     static PREFIXES: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
-        let named = METRICS.iter().map(|metric| metric.name);
-        let described = by_collector()
+        by_collector()
             .flat_map(|(_, table)| table)
-            .map(|description| description.name);
-        named
-            .chain(described)
-            .filter_map(split_metric)
+            .filter_map(|description| split_metric(description.name))
             .map(|(prefix, _)| prefix)
             .collect()
     });
     &PREFIXES
 }
 
-/// One of the metrics named or described in code, which is all this finds: what a
+/// One of the metrics collectors describe, which is all this finds: what a
 /// template adds is only in a [`crate::catalog::Catalog`].
 pub fn find(name: &str) -> Option<Arc<Metric>> {
     static BY_NAME: LazyLock<HashMap<&'static str, Arc<Metric>>> = LazyLock::new(|| {
-        let named = METRICS.iter().map(|metric| metric.name);
-        let described = by_collector()
-            .flat_map(|(_, table)| table)
-            .map(|description| description.name);
-        named
-            .chain(described)
-            .filter_map(|name| {
-                let metric = built_in().iter().find(|metric| metric.name == name)?;
-                Some((name, metric.clone()))
-            })
+        let metrics = built_in().iter();
+        metrics
+            .map(|metric| (metric.name.as_str(), metric.clone()))
             .collect()
     });
     BY_NAME.get(name).cloned()
 }
 
 impl Metric {
-    /// Where a series sits in the catalog, for metrics with fixed series.
+    /// Where a series sits among the fixed series, for a metric with them.
     pub fn position(&self, series: &str) -> Option<usize> {
-        match &self.source {
-            Source::Fields(fields) => fields.iter().position(|(name, _)| *name == series),
-            _ => None,
-        }
-    }
-
-    /// What each part of a series is, as its description says, for a metric that's
-    /// only read from what was said as entries.
-    fn described_labels(&self) -> &[String] {
-        match &self.stored {
-            Some(stored) => &stored.labels,
-            None => &[],
-        }
+        self.series.iter().position(|name| *name == series)
     }
 
     /// Whether it has numbers, so it can be charted, combined across hosts and
     /// compared in a condition, which text can't.
     pub fn has_numbers(&self) -> bool {
-        let text = |stored: &Stored| stored.kind == Some(StoredKind::Text);
-        self.unit.has_numbers() && !self.stored.as_ref().is_some_and(text)
+        self.unit.has_numbers() && self.stored.kind != Some(StoredKind::Text)
     }
 
     /// Whether it's only there for a template's other metrics to be worked out
@@ -2645,87 +394,59 @@ impl Metric {
     }
 
     /// Whether it has one value for a host whatever series is looked at, rather
-    /// than a series for each disk, database or such.
+    /// than a series for each disk, database or such. One with a fixed set of
+    /// series, such as memory and swap, is one thing measured several ways.
     pub fn is_single(&self) -> bool {
-        match &self.source {
-            Source::Fields(_) => true,
-            Source::Labelled(labelled) => labelled.labels.is_empty(),
-            Source::Items { .. } | Source::Entries(_) => false,
-            Source::Unsent => self.described_labels().is_empty(),
-        }
+        self.labels().is_empty()
     }
 
-    /// The labels of a template's metric, or of one that's only read from what
-    /// was said as entries, and none for any other.
+    /// What each part of a series is, for a metric with a series for each disk,
+    /// database or such, and none for any other.
     pub fn labels(&self) -> &[String] {
-        match &self.source {
-            Source::Labelled(labelled) => &labelled.labels,
-            Source::Unsent => self.described_labels(),
-            _ => &[],
+        match self.series.is_empty() {
+            true => &self.stored.labels,
+            false => &[],
         }
     }
 
-    /// The names of its series, in the catalog's order, for a metric with a fixed
-    /// set of several, or none for any other.
+    /// The names of its series, in the order they're shown, for a metric with a
+    /// fixed set of several, or none for any other.
     pub fn fixed_series(&self) -> Vec<&'static str> {
-        match &self.source {
-            Source::Fields(fields) if fields.len() > 1 => {
-                fields.iter().map(|(name, _)| *name).collect()
-            }
-            _ => Vec::new(),
-        }
+        self.series.to_vec()
     }
 
     /// Whether it only ever has one series for a host, which is stored without a
     /// name, and so is called what the metric is wherever it's shown.
     pub fn named_by_title(&self) -> bool {
-        match &self.source {
-            Source::Fields(fields) => fields.len() == 1,
-            Source::Labelled(labelled) => labelled.labels.is_empty(),
-            Source::Items { .. } | Source::Entries(_) => false,
-            Source::Unsent => self.described_labels().is_empty(),
-        }
-    }
-
-    /// What names each of its series in what its collector sends, for a metric
-    /// with a series for each item there: the field of an item that holds its
-    /// name, or nothing where the items are a map's and named by its keys.
-    pub fn item_name(&self) -> Option<&'static str> {
-        match &self.source {
-            Source::Items { name, .. } => Some(name),
-            Source::Entries(_) => Some(""),
-            Source::Fields(_) | Source::Labelled(_) | Source::Unsent => None,
-        }
+        self.stored.labels.is_empty()
     }
 
     /// Whether it's shown as how fast a count changes each second.
     pub fn is_rate(&self) -> bool {
-        let rate = |reading: &Reading| matches!(reading, Reading::Rate(_));
-        match &self.source {
-            Source::Fields(fields) => fields.iter().any(|(_, reading)| rate(reading)),
-            Source::Items { reading, .. } | Source::Entries(reading) => rate(reading),
-            Source::Labelled(labelled) => labelled.total,
-            Source::Unsent => self.stored.as_ref().is_some_and(|stored| stored.total),
-        }
+        self.stored.total
     }
 
-    /// The fields it's read from, of what its collector sends for one item or for
-    /// the host.
-    pub fn fields(&self) -> Vec<&str> {
-        let read = |reading: &Reading| match *reading {
-            Reading::Field(field) | Reading::Rate(field) => vec![field],
-            Reading::Percent { part, whole } => vec![part, whole],
+    /// The state of the series called `series`, in what a host last said of the
+    /// metric and of the one that holds its state, unless it's working by now, for
+    /// a metric that says what state its series are in. A host chooses the word,
+    /// so it loses what could forge a line.
+    pub fn state_said(&self, said: &[Current], series: &str) -> Option<String> {
+        let states = self.states?;
+        let last = |metric: &str| {
+            let of_series = |reading: &&Current| {
+                let name = series_name(reading.series.iter().map(String::as_str));
+                reading.metric == metric && crate::alerting::clean(&name) == series
+            };
+            said.iter().find(of_series).map(|reading| &reading.value)
         };
-        let paths = match &self.source {
-            Source::Fields(fields) => fields.iter().flat_map(|(_, one)| read(one)).collect(),
-            Source::Items { reading, .. } | Source::Entries(reading) => read(reading),
-            Source::Labelled(labelled) => vec![labelled.field.as_str()],
-            Source::Unsent => Vec::new(),
+        if last(&self.name) == Some(&CurrentValue::Flag(true)) {
+            return None;
+        }
+        let Some(CurrentValue::Text(state)) = last(states.metric) else {
+            return None;
         };
-        paths
-            .into_iter()
-            .map(|path| path.trim_start_matches("$."))
-            .collect()
+        let state = crate::alerting::clean(state);
+        (!state.trim().is_empty()).then(|| state.chars().take(MAX_STATE_CHARS).collect())
     }
 
     /// A value as people read it, in its unit, with yes or no for a flag.
@@ -3254,8 +975,7 @@ struct Reported {
 /// template's is read a database at a time, which isn't something a host is told
 /// to read by name here.
 fn configured(metric: &Metric) -> Option<&'static str> {
-    let per_item = metric.stored.as_ref().is_some_and(|stored| stored.per_item);
-    match per_item && metric.template.is_none() {
+    match metric.stored.per_item && metric.template.is_none() {
         true => Items::known_for(&metric.collector),
         false => None,
     }
@@ -3272,11 +992,11 @@ mod tests {
 
     #[test]
     fn the_state_a_host_said_as_text_is_the_word_for_what_is_not_working() {
-        let services = find("service.running").and_then(|metric| described(&metric));
-        let services = services.unwrap();
-        assert_eq!(services.noun, "Service");
-        assert_eq!(services.state_metric, "service.state");
-        assert!(find(services.state_metric).is_some());
+        let services = find("service.running").unwrap();
+        let states = services.states.unwrap();
+        assert_eq!(states.noun, "Service");
+        assert_eq!(states.metric, "service.state");
+        assert!(find(states.metric).is_some());
         let read = |metric: &str, service: &str, value: CurrentValue| Current {
             metric: metric.to_string(),
             series: vec![service.to_string()],
@@ -3307,7 +1027,7 @@ mod tests {
             read("service.state", "odd.service", CurrentValue::Number(3.0)),
             word("a, b", "stopped"),
         ];
-        let state = |series: &str| services.state_said("service.running", &said, series);
+        let state = |series: &str| services.state_said(&said, series);
         assert_eq!(state("nginx.service").as_deref(), Some("failed"));
         // One that's working by now has nothing to say, and nor has one unheard of.
         assert_eq!(state("sshd.service"), None);
@@ -3319,91 +1039,26 @@ mod tests {
         assert_eq!(state("long.service").map(|state| state.len()), Some(60));
         // A series is called what an alert about it is.
         assert_eq!(state("a\\, b").as_deref(), Some("stopped"));
-        assert_eq!(services.state_said("service.running", &[], "x"), None);
+        assert_eq!(services.state_said(&[], "x"), None);
 
-        let containers = find("container.up").and_then(|metric| described(&metric));
-        let containers = containers.unwrap();
+        let containers = find("container.up").unwrap().states.unwrap();
         assert_eq!(containers.noun, "Container");
-        assert_eq!(containers.state_metric, "container.state");
+        assert_eq!(containers.metric, "container.state");
         assert!(find("container.state").is_some());
-        assert!(
-            find("cpu.usage")
-                .and_then(|metric| described(&metric))
-                .is_none()
-        );
+        let usage = find("cpu.usage").unwrap();
+        assert!(usage.states.is_none());
+        assert_eq!(usage.state_said(&said, "nginx.service"), None);
     }
 
     #[test]
     fn every_metric_has_a_unique_name_and_can_be_found() {
-        assert!(built_in().len() > METRICS.len());
+        let listed: Vec<&str> = built_in().iter().map(|m| m.name.as_str()).collect();
+        let once: BTreeSet<&str> = listed.iter().copied().collect();
+        assert_eq!(once.len(), listed.len());
         for metric in built_in() {
             assert_eq!(find(&metric.name).as_ref(), Some(metric));
         }
         assert_eq!(find("cpu.nonsense"), None);
-    }
-
-    /// Whether a metric is shown as how fast a count changes.
-    fn is_rate(source: &Source) -> bool {
-        let rate = |reading: &Reading| matches!(reading, Reading::Rate(_));
-        match source {
-            Source::Fields(fields) => fields.iter().any(|(_, reading)| rate(reading)),
-            Source::Items { reading, .. } | Source::Entries(reading) => rate(reading),
-            Source::Labelled(_) | Source::Unsent => false,
-        }
-    }
-
-    /// What's said for a metric shown here in this unit: the count itself for one
-    /// shown as its rate, which is a running total.
-    fn sent(unit: Unit, rate: bool) -> Said {
-        match unit {
-            Unit::Percent => Said::Percent,
-            Unit::Number => Said::Number,
-            Unit::BytesPerSecond if rate => Said::Bytes,
-            Unit::BytesPerSecond => Said::BytesPerSecond,
-            Unit::PerSecond if rate => Said::Number,
-            Unit::PerSecond => Said::PerSecond,
-            Unit::Bytes => Said::Bytes,
-            Unit::Seconds => Said::Seconds,
-            Unit::Celsius => Said::Celsius,
-            Unit::YesOrNo => Said::YesOrNo,
-            Unit::Text => Said::Text,
-            Unit::Time => Said::Time,
-        }
-    }
-
-    /// Every metric named here is one that what reads it describes, in the crates
-    /// the server shares with agents or beside the server's own readers, and the
-    /// two say the same of it: its title, what's said for it, whether that's a
-    /// running total, and whether it has one series or several. So the
-    /// descriptions can take over from what's named here with nothing changing but
-    /// what's listed.
-    #[test]
-    fn every_metric_named_here_is_described_the_same_way_by_what_reads_it() {
-        let described: HashMap<&str, (&str, &Description)> = by_collector()
-            .flat_map(|(collector, table)| table.iter().map(move |one| (collector, one)))
-            .map(|(collector, description)| (description.name, (collector, description)))
-            .collect();
-        for metric in METRICS {
-            let name = metric.name;
-            let (collector, description) = described
-                .get(name)
-                .unwrap_or_else(|| panic!("nothing describes {name}"));
-            assert_eq!(*collector, metric.collector, "{name}");
-            assert_eq!(description.title, metric.title, "{name}");
-            let rate = is_rate(&metric.source);
-            assert_eq!(description.total, rate, "{name}");
-            // A yes or a no is stored here as 1 or 0, so it's named as a number.
-            let unit = match description.unit {
-                Said::YesOrNo => Said::Number,
-                unit => unit,
-            };
-            assert_eq!(unit, sent(metric.unit, rate), "{name}");
-            let several = match &metric.source {
-                Source::Fields(fields) => fields.len() > 1,
-                _ => true,
-            };
-            assert_eq!(!description.labels.is_empty(), several, "{name}");
-        }
     }
 
     /// What the server describes itself is as well described as what the
@@ -3432,85 +1087,92 @@ mod tests {
         }
     }
 
+    /// Every metric is as its collector describes it, and those charted even
+    /// before anything is read come first, then each collector's in its order.
     #[test]
-    fn every_described_metric_is_listed_once_with_its_collectors_others() {
-        let listed: Vec<&str> = built_in().iter().map(|m| m.name.as_str()).collect();
-        let once: BTreeSet<&str> = listed.iter().copied().collect();
-        assert_eq!(once.len(), listed.len());
+    fn every_metric_is_listed_once_as_its_description_says() {
+        let mut order = Vec::new();
         for (collector, table) in by_collector() {
             for description in table {
                 let metric = find(description.name).unwrap();
                 assert_eq!(metric.collector, collector, "{}", metric.name);
-                let stored = metric.stored.as_ref().unwrap();
+                assert_eq!(metric.title, description.title, "{}", metric.name);
+                assert_eq!(metric.chart, description.chart, "{}", metric.name);
+                assert_eq!(metric.series, description.series, "{}", metric.name);
+                let stored = &metric.stored;
                 assert_eq!(stored.labels, description.labels, "{}", metric.name);
                 assert_eq!(stored.total, description.total, "{}", metric.name);
                 assert_eq!(stored.per_item, description.per_item, "{}", metric.name);
                 assert!(stored.kind.is_some() && stored.worked_out.is_none());
+                order.push(metric.name.clone());
             }
         }
-        // One that's only described comes after another of its collector's,
-        // unless nothing of that collector's is named here.
-        for (at, metric) in built_in().iter().enumerate() {
-            if metric.source != Source::Unsent {
-                continue;
-            }
-            let named = METRICS.iter().any(|one| one.collector == metric.collector);
-            let before = &built_in()[at - 1];
-            assert!(
-                !named || before.collector == metric.collector,
-                "{}",
-                metric.name
-            );
-        }
-        // What's named here comes first and in its own order.
-        let named: Vec<&str> = METRICS.iter().map(|metric| metric.name).collect();
-        let kept: Vec<&str> = listed
+        let (first, rest): (Vec<&String>, Vec<&String>) = order
             .iter()
-            .copied()
-            .filter(|name| named.contains(name))
-            .collect();
-        assert_eq!(kept, named);
+            .partition(|name| find(name).unwrap().chart == Chart::Always);
+        let listed: Vec<&String> = built_in().iter().map(|metric| &metric.name).collect();
+        assert_eq!(listed, [first, rest].concat());
+        let headline = &listed[..5];
+        assert_eq!(
+            headline,
+            [
+                "cpu.usage",
+                "memory.usage",
+                "disk.usage",
+                "network.received",
+                "network.transmitted"
+            ]
+        );
     }
 
     #[test]
-    fn a_metric_that_is_only_described_is_read_as_its_description_says() {
+    fn a_metric_is_read_as_its_description_says() {
         // Text has no numbers, so it's listed but never charted or compared.
         let model = find("smart.model").unwrap();
         assert_eq!(model.title, "Drive model");
         assert_eq!((model.unit, model.kind), (Unit::Text, Kind::Unknown));
-        assert_eq!(model.source, Source::Unsent);
-        assert_eq!(model.chart, ShowChart::Never);
+        assert_eq!(model.chart, Chart::Never);
         assert_eq!(model.labels(), ["drive"]);
         assert!(!model.has_numbers() && !model.is_single() && !model.named_by_title());
-        assert_eq!(model.stored.as_ref().unwrap().kind, Some(StoredKind::Text));
+        assert_eq!(model.stored.kind, Some(StoredKind::Text));
         let booted = find("host.booted_at").unwrap();
         assert_eq!(booted.unit, Unit::Time);
         assert!(!booted.has_numbers());
 
-        // A yes or no.
+        // A yes or no, which is charted only where its description says so.
         let valid = find("check.cert_valid").unwrap();
         assert_eq!((valid.unit, valid.kind), (Unit::YesOrNo, Kind::Flag));
-        assert_eq!(valid.stored.as_ref().unwrap().kind, Some(StoredKind::Flag));
-        assert!(valid.stored.as_ref().unwrap().per_item);
+        assert_eq!(valid.stored.kind, Some(StoredKind::Flag));
+        assert!(valid.stored.per_item);
         assert!(valid.has_numbers());
         assert_eq!(valid.format(1.0), "yes");
+        assert_eq!(valid.chart, Chart::Never);
+        let up = find("check.up").unwrap();
+        assert_eq!((up.unit, up.chart), (Unit::YesOrNo, Chart::WithData));
 
         // A number, with one series, which goes by the metric's title.
         let total = find("memory.total").unwrap();
         assert_eq!((total.unit, total.kind), (Unit::Bytes, Kind::Number));
-        assert_eq!(total.chart, ShowChart::WithData);
+        assert_eq!(total.chart, Chart::WithData);
         assert!(total.is_single() && total.named_by_title() && total.has_numbers());
-        assert!(total.fixed_series().is_empty() && total.fields().is_empty());
-        assert!(!total.is_rate() && total.item_name().is_none());
+        assert!(total.fixed_series().is_empty() && !total.is_rate());
 
-        // One named here is stored as its description says too, and still read
-        // from collectors' output as it was.
-        let up = find("check.up").unwrap();
-        assert_eq!(up.unit, Unit::Number);
-        assert_ne!(up.source, Source::Unsent);
-        assert_eq!(up.stored.as_ref().unwrap().kind, Some(StoredKind::Flag));
+        // A running total is shown as how fast it changes, and what every agent
+        // reads is charted even before anything is.
         let received = find("network.received").unwrap();
-        assert!(received.stored.as_ref().unwrap().total && received.is_rate());
+        assert!(received.stored.total && received.is_rate());
+        assert_eq!(
+            (received.unit, received.chart),
+            (Unit::BytesPerSecond, Chart::Always)
+        );
+        assert_eq!(received.labels(), ["interface"]);
+        assert!(!received.is_single());
+
+        // One measured several fixed ways is one thing, not one for each way.
+        let usage = find("memory.usage").unwrap();
+        assert_eq!(usage.fixed_series(), ["Memory", "Swap"]);
+        assert!(usage.is_single() && !usage.named_by_title() && usage.labels().is_empty());
+        assert_eq!(usage.stored.labels, ["kind"]);
     }
 
     #[test]
@@ -3521,9 +1183,8 @@ mod tests {
             ("myapp.queue_depth", Unit::Number)
         );
         assert_eq!(depth.collector, "myapp");
-        assert_eq!(depth.source, Source::Unsent);
         assert!(depth.has_numbers() && depth.named_by_title() && !depth.is_rate());
-        let stored = depth.stored.as_ref().unwrap();
+        let stored = &depth.stored;
         assert!(!stored.total && !stored.per_item && stored.worked_out.is_none());
 
         let mode = raw("myapp.mode", Some(StoredKind::Text)).unwrap();

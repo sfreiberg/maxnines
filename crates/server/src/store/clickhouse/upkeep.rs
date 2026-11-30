@@ -98,8 +98,7 @@ impl ClickHouseStore {
         let catalog = self.catalog.get();
         let is_total = |name: &String| {
             let described = catalog.described(name);
-            described
-                .is_some_and(|metric| metric.stored.as_ref().is_some_and(|stored| stored.total))
+            described.is_some_and(|metric| metric.stored.total)
         };
         Ok(numbers
             .iter()

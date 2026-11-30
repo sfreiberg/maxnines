@@ -42,6 +42,16 @@ pub fn entries(results: &[Value], time: DateTime<Utc>) -> Vec<Entry> {
     entries.done()
 }
 
+/// Whether a check of `kind` can say anything of `metric`, as a page of the
+/// check's charts asks.
+pub fn reads(metric: &str, kind: CheckKind) -> bool {
+    let kinds = CHECK_FIELDS.iter().find(|(read, ..)| *read == metric);
+    match kinds {
+        Some((_, _, kinds)) => kinds.has(Some(kind)),
+        None => metric != "check.memory_usage" || MEMCACHED.has(Some(kind)),
+    }
+}
+
 /// The kinds of check a metric is read from.
 enum Kinds {
     Every,

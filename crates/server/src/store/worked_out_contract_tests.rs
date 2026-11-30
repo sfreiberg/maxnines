@@ -187,13 +187,13 @@ fn worked_out(template: &str, name: &str, labels: &[&str]) -> Metric {
     let template = maxnines_protocol::templates::parse(template).unwrap();
     let described = read_values(&template).into_iter().find(|(metric, _)| metric == name);
     let mut metric = numbers(name, labels);
-    metric.stored.as_mut().unwrap().worked_out = Some(described.unwrap().1);
+    metric.stored.worked_out = Some(described.unwrap().1);
     metric
 }
 
 /// The same metric, working out to a yes or no.
 fn yes_or_no(mut metric: Metric) -> Metric {
-    metric.stored.as_mut().unwrap().kind = Some(StoredKind::Flag);
+    metric.stored.kind = Some(StoredKind::Flag);
     metric
 }
 

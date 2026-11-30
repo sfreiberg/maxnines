@@ -52,9 +52,7 @@ impl Read {
         metric: &Metric,
         host: Option<i32>,
     ) -> Result<Option<Self>> {
-        let Some(stored) = &metric.stored else {
-            return Ok(None);
-        };
+        let stored = &metric.stored;
         let found = connection.query_row(
             "SELECT m.id, (SELECT max(done_until) FROM rollup_progress), m.kind
              FROM metrics m
@@ -599,10 +597,7 @@ pub(super) fn current(
         let names: Vec<String> = metrics.iter().map(|metric| quoted(&metric.name)).collect();
         names.join(", ")
     };
-    let read_by_item = |metric: &&&Metric| {
-        let stored = metric.stored.as_ref();
-        stored.is_some_and(|stored| stored.per_item)
-    };
+    let read_by_item = |metric: &&&Metric| metric.stored.per_item;
     let by_item = listed(metrics.iter().filter(read_by_item).collect());
     let item = if by_item.is_empty() {
         String::new()

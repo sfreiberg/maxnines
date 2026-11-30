@@ -12,7 +12,7 @@ template "raid" {
   # SUSPENDED, a Storage Spaces virtual disk detached, an AppleRAID set offline.
   alert "raid_failed" {
     name     = "RAID failed"
-    critical = "raid.failed >= 1"
+    critical = "raid.failed"
     for      = "1m"
     summary  = "{{ series }} on {{ hostname }} has failed"
   }
@@ -21,7 +21,7 @@ template "raid" {
   # data. It's critical for that reason, even while it rebuilds.
   alert "raid_degraded" {
     name     = "RAID degraded"
-    critical = "raid.degraded >= 1"
+    critical = "raid.degraded"
     for      = "1m"
     summary  = "{{ series }} on {{ hostname }} is degraded"
   }
@@ -31,7 +31,7 @@ template "raid" {
   # its own. md resyncs a new array and one shut down uncleanly too.
   alert "raid_rebuilding" {
     name    = "RAID rebuilding"
-    warning = "raid.rebuilding >= 1"
+    warning = "raid.rebuilding"
     for     = "1m"
     summary = "{{ series }} on {{ hostname }} is rebuilding"
   }

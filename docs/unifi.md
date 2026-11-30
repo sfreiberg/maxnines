@@ -77,7 +77,8 @@ here.
 
 | Metric | Unit | What it is |
 | --- | --- | --- |
-| `unifi.up` | 1 or 0 | Whether the console says the device is online |
+| `unifi.up` | Yes or no | Whether the console says the device is online |
+| `unifi.state` | Text | One | What the console says the device is doing, such as ONLINE or UPDATING |
 | `unifi.uptime` | Seconds | How long since the device started |
 | `unifi.cpu` | % | The device's CPU in use |
 | `unifi.memory` | % | The device's memory in use |
@@ -85,7 +86,7 @@ here.
 | `unifi.uplink_received` | Bytes a second | What it's receiving over its connection to the device above it, or for a gateway, the internet |
 | `unifi.uplink_sent` | Bytes a second | What it's sending over that connection |
 | `unifi.clients` | Number | Wired and wireless clients connected through it. VPN clients aren't through a device, so aren't counted |
-| `unifi.firmware_update` | 1 or 0 | Whether newer firmware is waiting to be put on it |
+| `unifi.firmware_update` | Yes or no | Whether newer firmware is waiting to be put on it |
 
 The console gives its uplink's rates as they are now, in bits a second, which are
 kept in bytes as every other rate is. What the console says a device is doing, such

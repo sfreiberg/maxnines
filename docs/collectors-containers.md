@@ -28,7 +28,7 @@ Compose recreates keeps its history. An agent reports at most 64 containers.
 
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
-| `container.up` | 1 or 0 | Each container | Whether it's up |
+| `container.up` | Yes or no | Each container | Whether it's up |
 | `container.cpu` | % | Each container | Its CPU use |
 | `container.memory` | Bytes | Each container | Its memory use |
 | `container.memory_usage` | % | Each container | Its memory use against its limit, when it has one |
@@ -38,6 +38,11 @@ Compose recreates keeps its history. An agent reports at most 64 containers.
 | `container.read` | Bytes a second | Each container | Read from disk |
 | `container.written` | Bytes a second | Each container | Written to disk |
 | `container.restarts` | Number | Each container | How many times it has restarted |
+| `container.processes` | Number | Each container | How many processes are running in it |
+| `container.image` | Text | Each container | Container image |
+| `container.state` | Text | Each container | Docker's own word for its state |
+| `container.health` | Text | Each container | What its health check says, when it has one |
+| `container.exit_code` | Number | Each container | How it ended, for one that isn't running |
 
 A container is **up** while it's running and its health check, if it has one, doesn't
 call it unhealthy. One that stopped with an error, keeps restarting, or is unhealthy

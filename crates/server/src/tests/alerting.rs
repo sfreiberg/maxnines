@@ -1479,14 +1479,15 @@ async fn every_server_starts_with_rules_for_agents_going_offline_and_disks_filli
 async fn every_server_starts_with_a_rule_for_failing_containers() {
     let rule = built_in("Container down").await;
     assert_eq!(rule.warning, None);
-    assert_eq!(rule.critical.as_deref(), Some("container.up < 1"));
+    assert_eq!(rule.critical.as_deref(), Some("!container.up"));
     let stored = crate::alerting::AlertRule::new(
         1,
         rule.clone(),
         None,
         &crate::catalog::Catalog::built_in(),
     );
-    assert_eq!(stored.thresholds(), [(Severity::Critical, 1.0)]);
+    // A yes or no has no line to draw on a chart.
+    assert!(stored.thresholds().is_empty());
     assert_eq!(rule.hold, TimeDelta::seconds(60));
     assert!(rule.all_channels);
     check_rule(&rule).unwrap();
@@ -1496,7 +1497,7 @@ async fn every_server_starts_with_a_rule_for_failing_containers() {
 async fn a_stopped_service_alerts_in_its_service_managers_words() {
     let mut test = Harness::start().await;
     let rule = built_in("Service stopped").await;
-    assert_eq!(rule.critical.as_deref(), Some("service.running < 1"));
+    assert_eq!(rule.critical.as_deref(), Some("!service.running"));
     assert_eq!(rule.hold, TimeDelta::seconds(60));
     test.database().create_alert_rule(&rule).await.unwrap();
     let channel = webhook_channel("http://127.0.0.1:9/hook");
@@ -1624,7 +1625,7 @@ async fn a_clock_not_synced_is_only_not_synced_and_a_synced_one_left_to_drift_ha
 async fn a_drive_failing_its_own_assessment_is_critical_after_a_minute() {
     let mut test = Harness::start().await;
     let rule = built_in("Drive failing").await;
-    assert_eq!(rule.critical.as_deref(), Some("smart.healthy < 1"));
+    assert_eq!(rule.critical.as_deref(), Some("!smart.healthy"));
     check_rule(&rule).unwrap();
     test.database().create_alert_rule(&rule).await.unwrap();
 
@@ -1648,7 +1649,7 @@ async fn a_drive_failing_its_own_assessment_is_critical_after_a_minute() {
 async fn a_degraded_array_is_critical_after_a_minute() {
     let mut test = Harness::start().await;
     let rule = built_in("RAID degraded").await;
-    assert_eq!(rule.critical.as_deref(), Some("raid.degraded >= 1"));
+    assert_eq!(rule.critical.as_deref(), Some("raid.degraded"));
     check_rule(&rule).unwrap();
     test.database().create_alert_rule(&rule).await.unwrap();
 
@@ -1703,7 +1704,7 @@ async fn a_database_read_with_an_account_that_can_do_more_than_read_warns() {
     let rule = built_in("Database account can do more than read").await;
     assert_eq!(
         rule.warning.as_deref(),
-        Some("database_account.overprivileged > 0")
+        Some("database_account.overprivileged")
     );
     assert_eq!(rule.critical, None);
     test.database().create_alert_rule(&rule).await.unwrap();
@@ -2647,11 +2648,12 @@ async fn charts_keep_the_catalog_order_however_their_queries_finish() {
         .get(&server, &format!("/hosts/{}/metrics", host.id()))
         .await;
     let position = |title: &str| page.body.find(&format!("<h2>{title}</h2>")).unwrap();
-    assert!(position("CPU usage") < position("Load average"));
-    assert!(position("Load average") < position("Memory usage"));
+    // What every agent reads comes first, and then each collector's in turn.
+    assert!(position("CPU usage") < position("Memory usage"));
     assert!(position("Memory usage") < position("Disk usage"));
     assert!(position("Disk usage") < position("Network received"));
     assert!(position("Network received") < position("Network sent"));
+    assert!(position("Network sent") < position("Load average"));
 }
 
 // ---- agents connected but sending no metrics
@@ -7809,7 +7811,7 @@ mod remote {
             .unwrap();
         let rule = AlertRuleInput {
             name: "Check failing".to_string(),
-            critical: Some("check.up < 1".to_string()),
+            critical: Some("!check.up".to_string()),
             hold: TimeDelta::seconds(0),
             ..cpu_rule()
         };
@@ -7841,7 +7843,7 @@ mod remote {
         let open = server.state.database.open_alerts().await.unwrap();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].host_id, host);
-        assert_eq!(open[0].summary, "Check failing on orders-db: db is 0");
+        assert_eq!(open[0].summary, "Check failing on orders-db: db is no");
     }
 
     #[tokio::test]

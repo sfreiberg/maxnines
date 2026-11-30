@@ -54,6 +54,7 @@ pub const TOP: [Description; 3] = [
 /// What the host has limits on, and what it counts as a whole.
 pub const SYSTEM: [Description; 13] = [
     Description::new("system.open_files", "Open files", Unit::Number)
+        .series(&["Open", "Limit"])
         .labels(&["kind"])
         .described("Files open across the system, and the most it allows. Not on Windows"),
     Description::new(
@@ -63,11 +64,13 @@ pub const SYSTEM: [Description; 13] = [
     )
     .described("How close that is to the limit. Not on Windows"),
     Description::new("system.processes", "Processes", Unit::Number)
+        .series(&["Running", "Limit"])
         .labels(&["kind"])
         .described("Every process, without threads, and the most the system allows"),
     Description::new("system.processes_used", "Process limit used", Unit::Percent)
         .described("How close that is to the limit"),
     Description::new("system.threads", "Threads", Unit::Number)
+        .series(&["Running", "Limit"])
         .labels(&["kind"])
         .described(
             "Every thread, and the most allowed. Linux, which limits threads rather than \
@@ -76,6 +79,7 @@ pub const SYSTEM: [Description; 13] = [
     Description::new("system.threads_used", "Thread limit used", Unit::Percent)
         .described("How close that is to the limit. Linux"),
     Description::new("system.conntrack", "Tracked connections", Unit::Number)
+        .series(&["Tracked", "Limit"])
         .labels(&["kind"])
         .described("Connections Linux's firewall is tracking, and the size of its table"),
     Description::new(
@@ -86,9 +90,11 @@ pub const SYSTEM: [Description; 13] = [
     .described("How full that table is"),
     Description::new("system.sessions", "Login sessions", Unit::Number),
     Description::new("system.tcp", "TCP connections", Unit::Number)
+        .series(&["Established", "Listening", "Time wait", "Close wait"])
         .labels(&["state"])
         .described("TCP connections by state"),
     Description::new("system.tcp_total", "All TCP connections", Unit::Number)
+        .not_charted()
         .described("Every TCP connection, whatever its state"),
     Description::new("system.failed_services", "Failed services", Unit::Number)
         .described("Services that stopped with an error. Linux and Windows"),
@@ -106,6 +112,7 @@ pub const AGENT: [Description; 3] = [
         .described("The agent's own memory"),
     Description::new("agent.cpu", "Agent CPU", Unit::Percent).described("The agent's own CPU use"),
     Description::new("agent.uptime", "Agent uptime", Unit::Seconds)
+        .not_charted()
         .described("How long since the agent started"),
 ];
 
@@ -159,6 +166,7 @@ pub const SMART: [Description; 20] = [
         "Drive spare threshold",
         Unit::Percent,
     )
+    .not_charted()
     .labels(&["drive"])
     .described("The spare below which the drive says it's in trouble"),
     Description::new("smart.media_errors", "Drive media errors", Unit::Number)
@@ -176,6 +184,7 @@ pub const SMART: [Description; 20] = [
         "Drive critical warning",
         Unit::Number,
     )
+    .not_charted()
     .labels(&["drive"])
     .described("The drive's critical warning, 0 when there's none"),
     Description::new("smart.device", "Drive device", Unit::Text)
@@ -230,6 +239,7 @@ pub const RAID: [Description; 23] = [
     .labels(&["array"])
     .described("How fast the rebuild or scrub goes, on Linux md and ZFS"),
     Description::new("raid.devices", "RAID devices", Unit::Number)
+        .not_charted()
         .labels(&["array"])
         .described("The devices it's made of, leaving out spares and caches"),
     Description::new("raid.working_devices", "RAID devices working", Unit::Number)
@@ -248,7 +258,9 @@ pub const RAID: [Description; 23] = [
     Description::new("raid.note", "RAID note", Unit::Text)
         .labels(&["array"])
         .described("What else its system says of it"),
-    Description::new("zfs.size", "ZFS pool size", Unit::Bytes).labels(&["pool"]),
+    Description::new("zfs.size", "ZFS pool size", Unit::Bytes)
+        .not_charted()
+        .labels(&["pool"]),
     Description::new("zfs.used", "ZFS pool space used", Unit::Percent)
         .labels(&["pool"])
         .described("How much of it is used"),
@@ -277,6 +289,7 @@ pub const RAID: [Description; 23] = [
         "ZFS repaired by last scrub",
         Unit::Bytes,
     )
+    .not_charted()
     .labels(&["pool"])
     .described("What its last scrub repaired"),
     Description::new(
@@ -284,6 +297,7 @@ pub const RAID: [Description; 23] = [
         "ZFS errors last scrub couldn't repair",
         Unit::Number,
     )
+    .not_charted()
     .labels(&["pool"])
     .described("Errors its last scrub found and couldn't repair"),
 ];
@@ -312,6 +326,8 @@ pub const UPDATES: [Description; 7] = [
 /// A watched service's metrics.
 pub const SERVICE: [Description; 2] = all_per_item([
     Description::new("service.running", "Services running", Unit::YesOrNo)
+        .charted()
+        .states("Service", "service.state")
         .labels(&["service"])
         .described("Whether it's running"),
     Description::new("service.state", "Service state", Unit::Text)
@@ -329,6 +345,8 @@ pub const CONTAINER: [Description; 15] = [
     .labels(&["container"])
     .described("Its memory use against its limit, when it has one"),
     Description::new("container.up", "Containers up", Unit::YesOrNo)
+        .charted()
+        .states("Container", "container.state")
         .labels(&["container"])
         .described("Whether it's up"),
     Description::new("container.cpu", "Container CPU usage", Unit::Percent)
@@ -385,6 +403,7 @@ pub const CONTAINER: [Description; 15] = [
 /// A watched path's metrics.
 pub const FILE: [Description; 5] = all_per_item([
     Description::new("file.exists", "File exists", Unit::YesOrNo)
+        .charted()
         .labels(&["path"])
         .described("Whether it's there"),
     Description::new("file.size", "File size", Unit::Bytes)
@@ -432,6 +451,7 @@ pub const OPENMETRICS: [Description; 4] = all_per_item([
         "OpenMetrics series over the limit",
         Unit::Number,
     )
+    .not_charted()
     .labels(&["page"]),
     Description::new("openmetrics.value", "OpenMetrics values", Unit::Number)
         .labels(&["page", "line"])
@@ -469,6 +489,7 @@ pub const APACHE: [Description; 10] = all_per_item([
         .labels(&["page"])
         .described("Workers handling a request"),
     Description::new("apache.idle_workers", "Apache idle workers", Unit::Number)
+        .not_charted()
         .labels(&["page"])
         .described("Workers waiting for one"),
     Description::new("apache.worker_slots", "Apache worker slots", Unit::Number)
@@ -478,9 +499,11 @@ pub const APACHE: [Description; 10] = all_per_item([
         .labels(&["page"])
         .described("Open connections. The event MPM only"),
     Description::new("apache.cpu_load", "Apache CPU load", Unit::Percent)
+        .not_charted()
         .labels(&["page"])
         .described("The CPU Apache's processes are using"),
     Description::new("apache.uptime", "Apache uptime", Unit::Seconds)
+        .not_charted()
         .labels(&["page"])
         .described("How long since Apache started"),
 ]);
@@ -498,20 +521,25 @@ pub const NGINX: [Description; 8] = all_per_item([
         .total()
         .described("Requests served, counted since nginx started"),
     Description::new("nginx.accepted", "nginx connections accepted", Unit::Number)
+        .not_charted()
         .labels(&["page"])
         .total()
         .described("Connections accepted, counted since nginx started"),
     Description::new("nginx.dropped", "nginx connections dropped", Unit::Number)
+        .not_charted()
         .labels(&["page"])
         .total()
         .described("Connections accepted but never handled, counted since nginx started"),
     Description::new("nginx.reading", "nginx connections reading", Unit::Number)
+        .not_charted()
         .labels(&["page"])
         .described("Connections whose request it's reading"),
     Description::new("nginx.writing", "nginx connections writing", Unit::Number)
+        .not_charted()
         .labels(&["page"])
         .described("Connections it's answering"),
     Description::new("nginx.waiting", "nginx connections waiting", Unit::Number)
+        .not_charted()
         .labels(&["page"])
         .described("Idle connections kept open for the client's next request"),
 ]);
@@ -540,6 +568,7 @@ pub const PHP_FPM: [Description; 9] = all_per_item([
     .labels(&["page"])
     .described("Processes waiting for one"),
     Description::new("php_fpm.total_processes", "PHP-FPM processes", Unit::Number)
+        .not_charted()
         .labels(&["page"])
         .described("Every process in the pool"),
     Description::new(
@@ -557,6 +586,7 @@ pub const PHP_FPM: [Description; 9] = all_per_item([
         "PHP-FPM process limit reached",
         Unit::Number,
     )
+    .not_charted()
     .labels(&["page"])
     .total()
     .described(
@@ -568,6 +598,7 @@ pub const PHP_FPM: [Description; 9] = all_per_item([
         "PHP-FPM slow requests",
         Unit::Number,
     )
+    .not_charted()
     .labels(&["page"])
     .total()
     .described(
@@ -575,6 +606,7 @@ pub const PHP_FPM: [Description; 9] = all_per_item([
          pool started",
     ),
     Description::new("php_fpm.uptime", "PHP-FPM uptime", Unit::Seconds)
+        .not_charted()
         .labels(&["page"])
         .described("How long since the pool started"),
 ]);

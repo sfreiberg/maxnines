@@ -72,9 +72,7 @@ impl Read {
     /// something of it is: from `host`, or from any host at all. Otherwise there's
     /// nothing to read.
     pub(super) fn of(client: &Client, metric: &Metric, host: Option<&str>) -> Result<Option<Self>> {
-        let Some(stored) = &metric.stored else {
-            return Ok(None);
-        };
+        let stored = &metric.stored;
         let name = quoted(&metric.name);
         let host = host.map_or_else(String::new, |host| {
             format!("AND host_id = {}", quoted(host))
@@ -525,10 +523,7 @@ pub(super) fn current(client: &Client, host: &str, metrics: &[&Metric]) -> Resul
         let names: Vec<String> = metrics.iter().map(|metric| quoted(&metric.name)).collect();
         names.join(", ")
     };
-    let read_by_item = |metric: &&&Metric| {
-        let stored = metric.stored.as_ref();
-        stored.is_some_and(|stored| stored.per_item)
-    };
+    let read_by_item = |metric: &&&Metric| metric.stored.per_item;
     let by_item = listed(metrics.iter().filter(read_by_item).collect());
     // A series with no values is told from one whose first is empty.
     let item = if by_item.is_empty() {

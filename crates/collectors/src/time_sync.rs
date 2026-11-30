@@ -253,6 +253,7 @@ pub const TIME_SYNC_DESCRIPTIONS: [Description; 5] = [
     )
     .described("How far the clock is from its time source, on Windows, while it has one"),
     Description::new("time_sync.sources", "Time sources", Unit::Number)
+        .not_charted()
         .described("How many time sources the Windows Time service is using"),
     Description::new("time_sync.problem", "Time sync problem", Unit::Text).described(
         "Why the Windows Time service isn't keeping the clock in sync, or why whether it \

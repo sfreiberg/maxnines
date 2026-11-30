@@ -52,6 +52,7 @@ fn host_entries(
 /// The host's metrics.
 pub const HOST_DESCRIPTIONS: [Description; 2] = [
     Description::new("host.uptime", "Uptime", Unit::Seconds)
+        .not_charted()
         .described("How long since the host started"),
     Description::new("host.booted_at", "Booted at", Unit::Time).described("When the host started"),
 ];
@@ -149,17 +150,28 @@ fn cpu_entries(cpu: &CpuReading, time: DateTime<Utc>) -> Vec<Entry> {
 /// The processors' metrics.
 pub const CPU_DESCRIPTIONS: [Description; 6] = [
     Description::new("cpu.usage", "CPU usage", Unit::Percent)
+        .always_charted()
         .described("How busy the processors are, all cores together"),
     Description::new("cpu.cores", "CPU usage by core", Unit::Percent)
         .labels(&["core"])
         .described("How busy each core is, each named by its number, from 0"),
     Description::new("cpu.load", "Load average", Unit::Number)
+        .series(&["1 minute", "5 minutes", "15 minutes"])
         .labels(&["period"])
         .described(
             "The load average: how many programs were running or waiting to. Not on Windows, \
              which has none",
         ),
     Description::new("cpu.time", "CPU time", Unit::Percent)
+        .series(&[
+            "User",
+            "System",
+            "Nice",
+            "Interrupt",
+            "I/O wait",
+            "Steal",
+            "Idle",
+        ])
         .labels(&["kind"])
         .described("What the processors' time went on"),
     Description::new("cpu.context_switches", "Context switches", Unit::Number)
@@ -272,6 +284,8 @@ fn memory_entries(memory: &MemoryReading, time: DateTime<Utc>) -> Vec<Entry> {
 /// Memory's metrics.
 pub const MEMORY_DESCRIPTIONS: [Description; 8] = [
     Description::new("memory.usage", "Memory usage", Unit::Percent)
+        .always_charted()
+        .series(&["Memory", "Swap"])
         .labels(&["kind"])
         .described(
             "How much is in use. Memory the system can give back at once, such as its file \
@@ -287,9 +301,25 @@ pub const MEMORY_DESCRIPTIONS: [Description; 8] = [
         .described("All the swap the host has"),
     Description::new("memory.swap_used", "Swap used", Unit::Bytes).described("Swap in use"),
     Description::new("memory.detail", "Memory breakdown", Unit::Bytes)
+        .series(&[
+            "Active",
+            "Inactive",
+            "Wired",
+            "Cached",
+            "Buffers",
+            "Slab",
+            "Shared",
+            "Compressed",
+            "Speculative",
+            "Purgeable",
+            "ZFS cache",
+            "Page file",
+            "Free",
+        ])
         .labels(&["kind"])
         .described("Where the memory went"),
     Description::new("memory.swap_activity", "Swap activity", Unit::Number)
+        .series(&["Pages in", "Pages out"])
         .labels(&["direction"])
         .total()
         .described(
@@ -456,6 +486,7 @@ fn disk_entries(disks: &[DiskReading], time: DateTime<Utc>) -> Vec<Entry> {
 /// A disk's metrics, each with a series for every mount point.
 pub const DISK_DESCRIPTIONS: [Description; 18] = [
     Description::new("disk.usage", "Disk usage", Unit::Percent)
+        .always_charted()
         .labels(&["mount"])
         .described("How full it is"),
     Description::new("disk.inodes", "Inode usage", Unit::Percent)
@@ -654,10 +685,12 @@ fn network_entries(interfaces: &[InterfaceReading], time: DateTime<Utc>) -> Vec<
 /// An interface's metrics, each with a series for every interface.
 pub const NETWORK_DESCRIPTIONS: [Description; 9] = [
     Description::new("network.received", "Network received", Unit::Bytes)
+        .always_charted()
         .labels(&["interface"])
         .total()
         .described("Received, counted since the interface appeared"),
     Description::new("network.transmitted", "Network sent", Unit::Bytes)
+        .always_charted()
         .labels(&["interface"])
         .total()
         .described("Sent, counted since the interface appeared"),

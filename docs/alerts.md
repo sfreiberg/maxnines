@@ -68,7 +68,7 @@ Enter or Tab to pick one, and Escape to close them.
 | `series != '/boot' && disk.usage > 90` | The same, leaving out `/boot` |
 | `disk.usage > 90 && disk.inodes > 80` | A disk is full and short of inodes. Metrics with a series for each disk pair up by disk |
 | `cpu.load['5 minutes'] > facts.cpu.logical_cores` | The 5-minute load is more than the host has cores |
-| `check.up['www'] == 0` | One check is failing, picked out by name |
+| `!check.up['www']` | One check is failing, picked out by name |
 | `clock.difference > duration('30s')` | The clock is over 30 seconds out |
 | `process.memory > gib(2)` | A process uses over 2 GiB |
 | `!online` | The host's agent is gone |
@@ -79,7 +79,7 @@ Enter or Tab to pick one, and Escape to close them.
   `clock.difference`, is compared with `duration('30s')`, `duration('5m')` or
   `duration('2h')`. Sizes are in bytes, with `kib()`, `mib()`, `gib()` and `tib()` to
   write them. Metrics that say whether something works, such as `check.up` or
-  `service.running`, are 1 or 0.
+  `service.running`, are true or false, so `!service.running` is one that's stopped.
 - **A metric with a series for each disk, interface, service or such** is checked for
   each one, and each has its own alert. Two such metrics in one condition pair up when
   their series are of the same things, such as disks; metrics with series of different

@@ -23,7 +23,7 @@ use crate::calculations::Calculation;
 use crate::catalog::Catalog;
 use crate::condition_builder::Builder;
 use crate::dashboards::grouping_fields;
-use crate::metrics::{METRICS, Unit};
+use crate::metrics::{self, Unit};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -127,7 +127,7 @@ impl AlertRuleForm {
             channels: BTreeSet::new(),
             all_channels: false,
             calculation: String::new(),
-            metric: METRICS[0].name.to_string(),
+            metric: metrics::built_in()[0].name.clone(),
             group_by: "nothing".to_string(),
             fact: String::new(),
             filter: String::new(),

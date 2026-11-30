@@ -92,6 +92,7 @@ pub const DESCRIPTIONS: [Description; 11] = [
     Description::new("server.memory", "Server memory", Unit::Bytes),
     Description::new("server.cpu", "Server CPU", Unit::Percent),
     Description::new("server.samples", "Samples per second", Unit::Number)
+        .series(&["Saved", "Failed"])
         .labels(&["result"])
         .total()
         .described("Samples stored, and those that couldn't be"),
@@ -99,9 +100,13 @@ pub const DESCRIPTIONS: [Description; 11] = [
         .described("Samples waiting to be stored"),
     Description::new("server.write_time", "Slowest write", Unit::Seconds),
     Description::new("server.series", "Series stored", Unit::Number),
-    Description::new("server.hosts", "Hosts", Unit::Number).labels(&["state"]),
+    Description::new("server.hosts", "Hosts", Unit::Number)
+        .series(&["Online", "Approved", "Waiting"])
+        .labels(&["state"]),
     Description::new("server.alerts", "Open alerts", Unit::Number),
-    Description::new("server.database_size", "Database size", Unit::Bytes).labels(&["database"]),
+    Description::new("server.database_size", "Database size", Unit::Bytes)
+        .series(&["Metrics", "Write-ahead log", "Main"])
+        .labels(&["database"]),
     Description::new("server.open_files", "Server open files", Unit::Number),
 ];
 

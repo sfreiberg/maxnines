@@ -4,8 +4,9 @@
 use maxnines_protocol::entries::{self, Entry, EntryValue, Reading};
 
 use super::*;
-use crate::metrics::{Kind, Labelled, Metric, ShowChart, Source, Stored, StoredKind, Unit};
+use crate::metrics::{Kind, Metric, Stored, StoredKind, Unit};
 use crate::store::{Current, CurrentValue};
+use maxnines_protocol::descriptions::Chart;
 
 /// One metric's reading for one series, read at `time`.
 pub(super) fn entry(metric: &str, series: &[&str], time: Timestamp, reading: Reading) -> Entry {
@@ -73,7 +74,7 @@ pub(super) async fn wait_for_ack(client: &mut Client, time: Timestamp) {
 
 /// A metric as a store reads it from entries, with these parts to its series.
 pub(super) fn stored(name: &str, labels: &[&str], kind: StoredKind) -> Metric {
-    let (collector, field) = name.split_once('.').unwrap();
+    let (collector, _) = name.split_once('.').unwrap();
     let labels: Vec<String> = labels.iter().map(|label| label.to_string()).collect();
     Metric {
         name: name.to_string(),
@@ -83,19 +84,16 @@ pub(super) fn stored(name: &str, labels: &[&str], kind: StoredKind) -> Metric {
         description: None,
         template: None,
         kind: Kind::Number,
-        source: Source::Labelled(Labelled {
-            field: field.to_string(),
-            labels: labels.clone(),
-            total: false,
-        }),
-        chart: ShowChart::WithData,
-        stored: Some(Stored {
+        chart: Chart::WithData,
+        series: &[],
+        states: None,
+        stored: Stored {
             labels,
             total: false,
             kind: Some(kind),
             per_item: false,
             worked_out: None,
-        }),
+        },
     }
 }
 
@@ -396,7 +394,7 @@ async fn what_a_host_says_is_charted_whether_or_not_anything_describes_it() {
     };
 
     // A metric with one value has no series of its own to name, so it goes by
-    // its title, as it does when it's read from collectors' output.
+    // its title.
     let (unit, names, value) = series("cpu.usage").await;
     assert_eq!((unit.as_str(), value), ("percent", Some(12.5)));
     assert_eq!(names, ["CPU usage"]);

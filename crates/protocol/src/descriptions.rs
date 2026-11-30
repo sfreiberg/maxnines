@@ -24,6 +24,31 @@ pub enum Unit {
     Time,
 }
 
+/// Whether a host's page charts a metric.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Chart {
+    /// Even before anything is read, for what every agent reads.
+    Always,
+    /// Once something is read, as most hosts read most metrics not at all.
+    WithData,
+    /// Never, for what's good to alert on but not to look at, such as a line that
+    /// sits at 1 all day. A yes or no, or text, is what something is now, which a
+    /// chart says little of. It can still be read.
+    Never,
+}
+
+/// What a metric that says whether something works calls each of its series,
+/// and the metric that holds the word for the state each is in, which says far
+/// more than that it isn't working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct States {
+    /// What each series is, such as `Service`.
+    pub noun: &'static str,
+    /// The metric that holds the word, as text, for each series this one has.
+    pub metric: &'static str,
+}
+
 /// One metric, as whoever reads it describes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Description {
@@ -52,10 +77,21 @@ pub struct Description {
     /// A line more about it, where the title doesn't say enough.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<&'static str>,
+    /// Whether a host's page charts it.
+    pub chart: Chart,
+    /// Its series, in the order they're shown, for a metric with a fixed set of
+    /// several, such as `["Memory", "Swap"]`. None for any other.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub series: &'static [&'static str],
+    /// For a metric that says whether each of its series works, what they are
+    /// and where the word for each one's state is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub states: Option<States>,
 }
 
 impl Description {
-    /// A metric with one series, which isn't a running total.
+    /// A metric with one series, which isn't a running total. It's charted once
+    /// something is read, unless it's a yes or no, or text.
     pub const fn new(name: &'static str, title: &'static str, unit: Unit) -> Self {
         Self {
             name,
@@ -65,6 +101,12 @@ impl Description {
             labels: &[],
             per_item: false,
             description: None,
+            chart: match unit {
+                Unit::YesOrNo | Unit::Text | Unit::Time => Chart::Never,
+                _ => Chart::WithData,
+            },
+            series: &[],
+            states: None,
         }
     }
 
@@ -89,6 +131,38 @@ impl Description {
     /// With a line more about it.
     pub const fn described(mut self, description: &'static str) -> Self {
         self.description = Some(description);
+        self
+    }
+
+    /// Charted even before anything is read.
+    pub const fn always_charted(mut self) -> Self {
+        self.chart = Chart::Always;
+        self
+    }
+
+    /// Charted once something is read, as a yes or no that's worth seeing over
+    /// time is.
+    pub const fn charted(mut self) -> Self {
+        self.chart = Chart::WithData;
+        self
+    }
+
+    /// Never charted.
+    pub const fn not_charted(mut self) -> Self {
+        self.chart = Chart::Never;
+        self
+    }
+
+    /// With a fixed set of series, in the order they're shown.
+    pub const fn series(mut self, series: &'static [&'static str]) -> Self {
+        self.series = series;
+        self
+    }
+
+    /// As saying whether each of its series, each a `noun`, works, with the word
+    /// for the state each is in held by `metric`.
+    pub const fn states(mut self, noun: &'static str, metric: &'static str) -> Self {
+        self.states = Some(States { noun, metric });
         self
     }
 }
@@ -164,6 +238,24 @@ mod tests {
     }
 
     #[test]
+    fn a_metric_is_charted_once_read_unless_it_says_or_is_a_state() {
+        assert_eq!(TABLE[0].chart, Chart::WithData);
+        assert_eq!(TABLE[1].chart, Chart::Never);
+        let flag = Description::new("check.up", "Checks passing", Unit::YesOrNo);
+        assert_eq!(flag.chart, Chart::Never);
+        assert_eq!(flag.charted().chart, Chart::WithData);
+        assert_eq!(TABLE[0].always_charted().chart, Chart::Always);
+        assert_eq!(TABLE[0].not_charted().chart, Chart::Never);
+        let usage = Description::new("memory.usage", "Memory usage", Unit::Percent)
+            .labels(&["kind"])
+            .series(&["Memory", "Swap"]);
+        assert_eq!(usage.series, ["Memory", "Swap"]);
+        assert!(TABLE[0].series.is_empty());
+        let running = flag.states("Check", "check.state").states.unwrap();
+        assert_eq!((running.noun, running.metric), ("Check", "check.state"));
+    }
+
+    #[test]
     fn a_description_is_sent_with_its_unit_in_words_and_no_empty_description() {
         assert_eq!(
             serde_json::to_value(TABLE).unwrap(),
@@ -172,10 +264,11 @@ mod tests {
                     "name": "disk.read", "title": "Disk reads", "unit": "bytes",
                     "total": true, "labels": ["mount"], "per_item": false,
                     "description": "What was read since the disk appeared.",
+                    "chart": "with_data",
                 },
                 {
                     "name": "host.booted_at", "title": "Booted at", "unit": "time",
-                    "total": false, "labels": [], "per_item": false,
+                    "total": false, "labels": [], "per_item": false, "chart": "never",
                 },
             ])
         );

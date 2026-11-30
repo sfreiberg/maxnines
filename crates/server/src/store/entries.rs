@@ -66,7 +66,7 @@ impl Kind {
 /// only the database knows, and what a metric that's worked out when it's read is
 /// described as is what it's worked out to be, not what's stored under its name.
 pub fn described_kind(catalog: &Catalog, metric: &str) -> Option<StoredKind> {
-    let stored = catalog.described(metric)?.stored.as_ref()?;
+    let stored = &catalog.described(metric)?.stored;
     match stored.worked_out {
         Some(_) => None,
         None => stored.kind,

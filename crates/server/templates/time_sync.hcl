@@ -14,7 +14,7 @@ template "time_sync" {
   # Set time and date automatically turned off has it unsynced.
   alert "time_not_synced" {
     name    = "Time not synced"
-    warning = "time_sync.synced < 1"
+    warning = "!time_sync.synced"
     for     = "30m"
     summary = "{{ hostname }}'s clock isn't being kept in sync by a time service"
   }
@@ -29,7 +29,7 @@ template "time_sync" {
   # half hour. A clock that's not synced at all is Time not synced's alone.
   alert "time_sync_stopped" {
     name    = "Time sync stopped"
-    warning = "time_sync.synced >= 1 && time_sync.max_error > duration('5s')"
+    warning = "time_sync.synced && time_sync.max_error > duration('5s')"
     for     = "30m"
     summary = "{{ hostname }}'s time service hasn't corrected its clock for hours, so it could be {{ time_sync.max_error }} out"
   }

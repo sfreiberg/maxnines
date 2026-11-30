@@ -37,13 +37,16 @@ pub const COLLECTOR: &str = "unifi";
 /// as nothing an agent has reads them.
 pub const DESCRIPTIONS: [Description; 10] = [
     Description::new("unifi.up", "UniFi device up", Unit::YesOrNo)
+        .charted()
         .described("Whether the console says the device is connected"),
     Description::new("unifi.state", "UniFi device state", Unit::Text)
         .described("What the console says the device is doing, such as ONLINE or UPDATING"),
     Description::new("unifi.uptime", "UniFi device uptime", Unit::Seconds),
     Description::new("unifi.cpu", "UniFi device CPU usage", Unit::Percent),
     Description::new("unifi.memory", "UniFi device memory usage", Unit::Percent),
-    Description::new("unifi.load", "UniFi device load average", Unit::Number).labels(&["period"]),
+    Description::new("unifi.load", "UniFi device load average", Unit::Number)
+        .series(&["1 minute", "5 minutes", "15 minutes"])
+        .labels(&["period"]),
     Description::new(
         "unifi.uplink_received",
         "UniFi uplink received",

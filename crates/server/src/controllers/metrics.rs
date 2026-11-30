@@ -6,6 +6,7 @@ use axum::routing::get;
 use axum_csrf::CsrfToken;
 use chrono::TimeDelta;
 use chrono_tz::Tz;
+use maxnines_protocol::descriptions::Chart as Charted;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::task::JoinSet;
@@ -17,7 +18,7 @@ use crate::events::TimelineEvent;
 use crate::metric_charts::{self, Chart, Frame, MAX_SERIES};
 use std::sync::Arc;
 
-use crate::metrics::{Metric, SeriesResult, ShowChart, TimeRange, Unit};
+use crate::metrics::{Metric, SeriesResult, TimeRange, Unit};
 use crate::readings::{FailedServices, Reader, Said, WatchedService};
 use crate::times::{self, Timestamp};
 
@@ -462,7 +463,7 @@ pub(super) async fn host_page(
         .catalog()
         .all()
         .iter()
-        .filter(|metric| metric.chart != ShowChart::Never)
+        .filter(|metric| metric.chart != Charted::Never)
         .cloned()
         .chain(
             undescribed
@@ -490,7 +491,7 @@ pub(super) async fn host_page(
             // What every agent reports is only worth an empty chart for a host that
             // has an agent.
             let has_agent = !host.is_local() && !host.is_agentless();
-            chart.has_data || (metric.chart == ShowChart::Always && has_agent)
+            chart.has_data || (metric.chart == Charted::Always && has_agent)
         })
         .map(|(mut chart, _)| {
             metric_charts::mark(&mut chart, &events, range, zone);

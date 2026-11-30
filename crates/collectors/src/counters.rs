@@ -251,6 +251,7 @@ pub const COUNTER_DESCRIPTIONS: [Description; 3] = [
         "Performance counter instances over the limit",
         Unit::Number,
     )
+    .not_charted()
     .labels(&["path"])
     .described("Instances past the most that are reported"),
 ];

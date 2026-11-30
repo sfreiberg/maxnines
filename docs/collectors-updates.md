@@ -71,8 +71,10 @@ security updates on Arch, has no series.
 | `updates.pending` | Number | The host | Updates waiting to be installed |
 | `updates.security` | Number | The host | How many of them fix security problems, where the system says |
 | `updates.vulnerable` | Number | The host, on FreeBSD | Installed packages with known vulnerabilities, from `pkg audit` |
-| `updates.reboot_required` | 1 or 0 | The host | Whether it needs a reboot to finish an update |
+| `updates.reboot_required` | Yes or no | The host | Whether it needs a reboot to finish an update |
 | `updates.lists_age` | Seconds | The host | How long ago its package lists were refreshed |
+| `updates.manager` | Text | One | What was asked |
+| `updates.note` | Text | One | What went wrong with part of asking |
 
 ## Built-in alerts
 

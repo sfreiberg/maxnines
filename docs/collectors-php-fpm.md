@@ -22,7 +22,7 @@ as `http://localhost/status`.
 
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
-| `php_fpm.up` | 1 or 0 | Each page | Whether the status page answered |
+| `php_fpm.up` | Yes or no | Each page | Whether the status page answered |
 | `php_fpm.requests` | A second | Each page | Requests the pool accepted |
 | `php_fpm.active_processes` | Number | Each page | Processes handling a request |
 | `php_fpm.idle_processes` | Number | Each page | Processes waiting for one |

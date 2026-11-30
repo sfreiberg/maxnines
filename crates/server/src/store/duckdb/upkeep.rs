@@ -215,8 +215,7 @@ fn totals(connection: &Connection, catalog: &Catalog) -> Result<Vec<i32>> {
     for row in rows {
         let (id, name) = row?;
         let described = catalog.described(&name);
-        if described.is_some_and(|metric| metric.stored.as_ref().is_some_and(|stored| stored.total))
-        {
+        if described.is_some_and(|metric| metric.stored.total) {
             totals.push(id);
         }
     }

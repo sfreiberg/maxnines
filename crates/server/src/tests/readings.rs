@@ -585,8 +585,8 @@ async fn an_alert_says_the_state_a_host_said_of_what_is_down() {
     let mut client = server.connect_approved(&host, "web-1").await;
     let database = &server.state.database;
     for (name, condition) in [
-        ("Service stopped", "service.running < 1"),
-        ("Container down", "container.up < 1"),
+        ("Service stopped", "!service.running"),
+        ("Container down", "!container.up"),
     ] {
         let rule = AlertRuleInput {
             hold: TimeDelta::seconds(60),

@@ -11,7 +11,9 @@ use crate::templates::entries::ACCOUNT_DESCRIPTIONS;
 /// A check's metrics, each with a series for every check. A check has the ones its
 /// kind reads.
 pub const CHECK: [Description; 41] = all_per_item([
-    Description::new("check.up", "Checks passing", Unit::YesOrNo).labels(&["check"]),
+    Description::new("check.up", "Checks passing", Unit::YesOrNo)
+        .charted()
+        .labels(&["check"]),
     Description::new("check.kind", "Check kind", Unit::Text)
         .labels(&["check"])
         .described("What kind of check it is, such as http or ping"),
@@ -56,7 +58,9 @@ pub const CHECK: [Description; 41] = all_per_item([
         .described("Whether the check's account could sign in"),
     Description::new("check.first_byte", "Time to first byte", Unit::Seconds).labels(&["check"]),
     Description::new("check.download", "Download time", Unit::Seconds).labels(&["check"]),
-    Description::new("check.status", "HTTP status", Unit::Number).labels(&["check"]),
+    Description::new("check.status", "HTTP status", Unit::Number)
+        .not_charted()
+        .labels(&["check"]),
     Description::new("check.protocol", "HTTP version", Unit::Text).labels(&["check"]),
     Description::new("check.size", "Page size", Unit::Bytes).labels(&["check"]),
     Description::new("check.compressed", "Page compressed", Unit::YesOrNo).labels(&["check"]),
@@ -68,7 +72,9 @@ pub const CHECK: [Description; 41] = all_per_item([
     .labels(&["check"]),
     Description::new("check.domain_days", "Domain days left", Unit::Number).labels(&["check"]),
     Description::new("check.domain_expires_at", "Domain expires", Unit::Time).labels(&["check"]),
-    Description::new("check.records", "DNS records returned", Unit::Number).labels(&["check"]),
+    Description::new("check.records", "DNS records returned", Unit::Number)
+        .not_charted()
+        .labels(&["check"]),
     Description::new("check.packet_loss", "Packet loss", Unit::Percent).labels(&["check"]),
     Description::new("check.rtt_min", "Fastest ping round trip", Unit::Seconds).labels(&["check"]),
     Description::new("check.rtt_max", "Slowest ping round trip", Unit::Seconds).labels(&["check"]),
@@ -88,6 +94,7 @@ pub const CHECK: [Description; 41] = all_per_item([
         "SSH offers password sign-in",
         Unit::YesOrNo,
     )
+    .charted()
     .labels(&["check"]),
     Description::new("check.hit_rate", "Cache hit rate", Unit::Percent).labels(&["check"]),
     Description::new("check.memory_used", "Cache memory used", Unit::Bytes).labels(&["check"]),

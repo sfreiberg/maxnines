@@ -27,6 +27,7 @@ use sqlparser::dialect::{
 };
 use sqlparser::parser::Parser;
 
+use maxnines_protocol::descriptions::Chart;
 use maxnines_protocol::entries::is_metric_name;
 use maxnines_protocol::templates::{
     Alert, Asked, Place, Problem, Problems, Target, Template, check_command, filled_sql, is_key,
@@ -36,9 +37,7 @@ use maxnines_protocol::templates::{
 use crate::alert_conditions::{Names, Variable};
 use crate::alerting::{AlertRuleInput, check_rule_in};
 use crate::catalog::Catalog;
-use crate::metrics::{
-    INSTANCE_LABEL, Kind, Labelled, Metric, ShowChart, Source, Stored, StoredKind, Unit, WorkedOut,
-};
+use crate::metrics::{INSTANCE_LABEL, Kind, Metric, Stored, StoredKind, Unit, WorkedOut};
 
 /// Something that can't be done to a template or one of its alert rules, such as
 /// changing a built-in template's HCL, which says why to whoever asked.
@@ -752,7 +751,7 @@ pub fn metrics_of(template: &Template) -> Vec<(Metric, bool)> {
         .map(|metric| {
             let name = format!("{}.{}", template.key, metric.key);
             let stored = Stored {
-                labels: metric.labels.clone(),
+                labels: metric.labels,
                 // For a counters block's metric with a `value`, this is of the
                 // counter's own reading, which is what's stored under its name.
                 total: metric.total,
@@ -775,13 +774,10 @@ pub fn metrics_of(template: &Template) -> Vec<(Metric, bool)> {
                 description: metric.description,
                 template: Some(template.key.clone()),
                 kind: metric.kind,
-                source: Source::Labelled(Labelled {
-                    field: metric.key,
-                    labels: metric.labels,
-                    total: metric.total,
-                }),
-                chart: ShowChart::WithData,
-                stored: Some(stored),
+                chart: Chart::WithData,
+                series: &[],
+                states: None,
+                stored,
             };
             (read, metric.on)
         })

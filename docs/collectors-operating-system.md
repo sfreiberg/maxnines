@@ -56,6 +56,11 @@ what the memory is being used for, and how much is being swapped.
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
 | `memory.usage` | % | `Memory`, `Swap` | How much is in use. Memory the system can give back at once, such as its file cache, doesn't count |
+| `memory.total` | Bytes | One | All the memory the host has |
+| `memory.used` | Bytes | One | Memory in use, without what the system can give back at once |
+| `memory.available` | Bytes | One | Memory a program could have now, with what the system can give back at once |
+| `memory.swap_total` | Bytes | One | All the swap the host has |
+| `memory.swap_used` | Bytes | One | Swap in use |
 | `memory.detail` | Bytes | What it's used for, as the system names it | Where the memory went |
 | `memory.swap_activity` | A second | `Pages in`, `Pages out` | Pages moved between memory and swap. Linux and FreeBSD |
 
@@ -99,6 +104,9 @@ Each metric has a series for each disk, named by its mount point, such as `/` or
 | --- | --- | --- | --- |
 | `disk.usage` | % | Each disk | How full it is |
 | `disk.inodes` | % | Each disk | How many of its inodes are used. Not on Windows, whose file systems have none |
+| `disk.total` | Bytes | Each disk | How much it holds |
+| `disk.used` | Bytes | Each disk | How much of it is used |
+| `disk.available` | Bytes | Each disk | How much of it is left to use |
 | `disk.read` | Bytes a second | Each disk | Read from it |
 | `disk.written` | Bytes a second | Each disk | Written to it |
 | `disk.busy` | % | Each disk | The share of the time it was doing something. Linux and Windows |
@@ -107,6 +115,11 @@ Each metric has a series for each disk, named by its mount point, such as `/` or
 | `disk.read_latency` | Seconds | Each disk | How long each read took, on average |
 | `disk.write_latency` | Seconds | Each disk | How long each write took, on average |
 | `disk.queue` | Number | Each disk | How many operations were waiting or under way, on average. Linux and Windows |
+| `disk.device` | Text | Each disk | The device it's on, as the system names it |
+| `disk.file_system` | Text | Each disk | The kind of file system on it |
+| `disk.kind` | Text | Each disk | Whether it's an SSD or a hard disk, where the system says |
+| `disk.removable` | Yes or no | Each disk | Whether it can be taken out |
+| `disk.read_only` | Yes or no | Each disk | Whether it's mounted so nothing can be written |
 
 The operations, latency, busy time and queue length show how hard a disk is working,
 which bytes alone can't: a disk doing small random reads is flat out long before it
@@ -147,7 +160,7 @@ it, such as `eth0` or `en0`.
 | `network.errors.transmitted` | A second | Each interface | Packets that failed to send |
 | `network.drops.received` | A second | Each interface | Packets that arrived with nowhere to wait, because the host wasn't keeping up |
 | `network.drops.transmitted` | A second | Each interface | Packets ready to go with nowhere to wait |
-| `network.link` | 1 or 0 | Each interface | Whether its link is up, where the system says |
+| `network.link` | Yes or no | Each interface | Whether its link is up, where the system says |
 | `system.tcp` | Number | `Established`, `Listening`, `Time wait`, `Close wait` | TCP connections by state |
 | `system.tcp_total` | Number | One | Every TCP connection, whatever its state |
 | `system.conntrack` | Number | `Tracked`, `Limit` | Connections Linux's firewall is tracking, and the size of its table |
@@ -194,6 +207,7 @@ twenty workers of one server are one line.
 | `process.memory` | Bytes | Each watched name | Their memory use, added together |
 | `top.cpu` | % | Each of the top five | The programs using the most CPU |
 | `top.memory` | Bytes | Each of the top five | The programs using the most memory |
+| `top.count` | Number | Each watched name | How many processes of the program are running |
 | `system.processes` | Number | `Running`, `Limit` | Every process, without threads, and the most the system allows |
 | `system.processes_used` | % | One | How close that is to the limit |
 | `system.threads` | Number | `Running`, `Limit` | Every thread, and the most allowed. Linux, which limits threads rather than processes |
@@ -241,8 +255,10 @@ both these and the watched services.
 
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
-| `service.running` | 1 or 0 | Each watched service | Whether it's running |
+| `service.running` | Yes or no | Each watched service | Whether it's running |
+| `service.state` | Text | Each watched service | The service manager's own word for its state |
 | `system.failed_services` | Number | One | Services that stopped with an error. Linux and Windows |
+| `system.failed_service_names` | Text | One | Which services stopped with an error. Linux and Windows |
 
 | Built-in alert | When |
 | --- | --- |
@@ -277,9 +293,11 @@ read, and the agent's user has to be allowed to see the path.
 
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
-| `file.exists` | 1 or 0 | Each path | Whether it's there |
+| `file.exists` | Yes or no | Each path | Whether it's there |
 | `file.size` | Bytes | Each path | A file's size, or what's directly in a folder added together |
 | `file.age` | Seconds | Each path | How long since it changed |
+| `file.folder` | Yes or no | Each path | Path is a folder |
+| `file.entries` | Number | Each path | How many files and folders are directly in a folder |
 
 A folder's size counts only the files directly in it, not what's in the folders inside
 it, and only its first 100,000 entries. A path that doesn't answer within 10 seconds,
@@ -336,6 +354,7 @@ How long each answer took is kept too, as `clock.round_trip`.
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
 | `clock.difference` | Seconds | One | How far the host's clock is from the server's, whichever is ahead |
+| `clock.round_trip` | Seconds | One | How long the host took to say what its clock read |
 
 | Built-in alert | When |
 | --- | --- |
@@ -353,6 +372,7 @@ agent also reports its own memory and CPU use, so you can see that it stays smal
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
 | `host.uptime` | Seconds | One | How long since the host started |
+| `host.booted_at` | Time | One | When the host started |
 | `agent.memory` | Bytes | One | The agent's own memory |
 | `agent.cpu` | % | One | The agent's own CPU use |
 | `agent.uptime` | Seconds | One | How long since the agent started |

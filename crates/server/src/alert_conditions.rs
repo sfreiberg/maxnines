@@ -800,16 +800,11 @@ pub struct Conditions {
 /// their series name the same things, such as mount points.
 #[derive(Debug, PartialEq, Eq)]
 enum SeriesKind<'a> {
-    /// One for each item a collector lists, by the field that names it.
-    Named(&'a str, &'a str),
-    /// One for each set of a template's labels.
+    /// One for each set of values of the labels a collector or template gives.
     Labelled(&'a str, &'a [String]),
 }
 
 fn series_kind(metric: &Metric) -> Option<SeriesKind<'_>> {
-    if let Some(name) = metric.item_name() {
-        return Some(SeriesKind::Named(&metric.collector, name));
-    }
     match metric.labels() {
         [] => None,
         labels => Some(SeriesKind::Labelled(&metric.collector, labels)),
@@ -1538,7 +1533,7 @@ mod tests {
                 "cpu.load has no series called \"1 min\"",
             ),
             (
-                "disk.usage > 90 && check.up == 0",
+                "disk.usage > 90 && !check.up",
                 "disk.usage and check.up have series of different things",
             ),
             (
@@ -1641,7 +1636,7 @@ mod tests {
         // One picked out with brackets doesn't need to pair.
         Conditions::compile(
             None,
-            Some("disk.usage > 90 && check.up['www'] == 0"),
+            Some("disk.usage > 90 && !check.up['www']"),
             Scope::Hosts,
             &Names::built_in(),
         )

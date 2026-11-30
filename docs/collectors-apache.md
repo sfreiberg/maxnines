@@ -25,12 +25,13 @@ as `http://localhost/server-status`.
 
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
-| `apache.up` | 1 or 0 | Each page | Whether the status page answered |
+| `apache.up` | Yes or no | Each page | Whether the status page answered |
 | `apache.requests` | A second | Each page | Requests served |
 | `apache.traffic` | Bytes a second | Each page | What it sent |
 | `apache.worker_usage` | % | Each page | Workers busy, of every worker it could start. Near 100% means requests are about to queue |
 | `apache.busy_workers` | Number | Each page | Workers handling a request |
 | `apache.idle_workers` | Number | Each page | Workers waiting for one |
+| `apache.worker_slots` | Number | Each page | Every worker it could start |
 | `apache.connections` | Number | Each page | Open connections. The event MPM only |
 | `apache.cpu_load` | % | Each page | The CPU Apache's processes are using |
 | `apache.uptime` | Seconds | Each page | How long since Apache started |

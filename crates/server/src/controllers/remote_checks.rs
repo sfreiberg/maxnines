@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, LazyLock};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -573,20 +573,9 @@ const PHASES: [(&str, &str); 8] = [
     ("check.round_trip", "Test message"),
 ];
 
-/// Whether a check of `kind` can report `metric`: whether it reads only what any
-/// kind reports, or what this kind reports of its own.
+/// Whether a check of `kind` can report `metric`.
 fn can_report(metric: &Metric, kind: CheckKind) -> bool {
-    // What only some kinds report, worked out once.
-    static SOME_KINDS_OWN: LazyLock<BTreeSet<&str>> = LazyLock::new(|| {
-        CheckKind::KNOWN
-            .iter()
-            .flat_map(|kind| kind.reports().iter().copied())
-            .collect()
-    });
-    metric
-        .fields()
-        .into_iter()
-        .all(|field| !SOME_KINDS_OWN.contains(field) || kind.reports().contains(&field))
+    maxnines_checks::entries::reads(&metric.name, kind)
 }
 
 /// A chart on a check's page.
@@ -1327,9 +1316,9 @@ async fn delete(State(state): State<AppState>, Path(id): Path<i64>, form: CsrfFo
 mod tests {
     use super::*;
 
-    /// Each field only some kinds report is read by a metric of the server's, so a
-    /// misspelt one can't leave a kind's chart out, and each kind is only asked for
-    /// the metrics it can report.
+    /// Every metric a check is described as having is one some kind reports, so
+    /// none is left off every check's page, and each kind is only asked for the
+    /// metrics it can report.
     #[test]
     fn only_a_kind_s_own_metrics_are_asked_for() {
         let checks: Vec<_> = metrics::built_in()
@@ -1337,17 +1326,11 @@ mod tests {
             .filter(|metric| metric.collector == "checks")
             .cloned()
             .collect();
-        for kind in CheckKind::KNOWN {
-            for field in kind.reports() {
-                let read = |metric: &&Arc<Metric>| metric.fields().contains(field);
-                // The ping's spread is only shown on its page, not charted.
-                if !field.starts_with("rtt_") {
-                    assert!(
-                        checks.iter().any(|metric| read(&metric)),
-                        "{kind:?} {field}"
-                    );
-                }
-            }
+        for metric in &checks {
+            let read = CheckKind::KNOWN
+                .iter()
+                .any(|kind| can_report(metric, *kind));
+            assert!(read, "{}", metric.name);
         }
         let metric = |name: &str| metrics::find(name).unwrap();
         assert!(can_report(&metric("check.search"), CheckKind::Ldap));

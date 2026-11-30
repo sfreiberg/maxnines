@@ -91,7 +91,7 @@ series for it.
 
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
-| `smart.healthy` | 1 or 0 | Each drive | Whether the drive passes its own SMART assessment. On Windows, a drive Windows calls Warning or Unhealthy doesn't |
+| `smart.healthy` | Yes or no | Each drive | Whether the drive passes its own SMART assessment. On Windows, a drive Windows calls Warning or Unhealthy doesn't |
 | `smart.temperature` | °C | Each drive | Its temperature |
 | `smart.power_on` | Seconds | Each drive | How long it has been powered on, in all |
 | `smart.power_cycles` | Number | Each drive | How many times it has been powered on |
@@ -105,6 +105,12 @@ series for it.
 | `smart.media_errors` | Number | Each NVMe drive | Errors it couldn't correct |
 | `smart.unsafe_shutdowns` | Number | Each NVMe drive | Times it lost power without being told first |
 | `smart.critical_warning` | Number | Each NVMe drive | The drive's critical warning, 0 when there's none |
+| `smart.device` | Text | Each drive | The device it's read as, which can change when the host restarts |
+| `smart.model` | Text | Each drive | Drive model |
+| `smart.serial` | Text | Each drive | Drive serial number |
+| `smart.protocol` | Text | Each drive | How it's attached, such as SATA or NVMe |
+| `smart.asleep` | Yes or no | Each drive | Whether it was spun down, and so left unread rather than woken |
+| `smart.note` | Text | Each drive | What the agent noticed about it, such as why smartctl couldn't read it: a USB bridge it doesn't know, say |
 
 The sector counts are as smartctl reads them, as some drives pack more into an
 attribute than the count, which smartctl knows to take apart.

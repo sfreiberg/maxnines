@@ -8,7 +8,7 @@ template "drives" {
 
   alert "drive_failing" {
     name     = "Drive failing"
-    critical = "smart.healthy < 1"
+    critical = "!smart.healthy"
     for      = "1m"
     summary  = "Drive {{ series }} on {{ hostname }} fails its own SMART assessment"
   }

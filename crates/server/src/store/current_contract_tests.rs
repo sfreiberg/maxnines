@@ -174,9 +174,9 @@ fn any_stored_metric_can_be_read_by_its_name() {
     );
     let mut metric = numbers("custom.odd", &[]);
     metric.name = odd.to_string();
-    metric.stored = None;
+    metric.stored.kind = None;
     let mut wordy = numbers("custom.words", &[]);
-    wordy.stored = None;
+    wordy.stored.kind = None;
 
     assert_eq!(
         current(&store, "a", &[&metric, &wordy]),

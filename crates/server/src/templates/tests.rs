@@ -538,7 +538,7 @@ fn the_host_template_keeps_the_built_in_alert_rules() {
                 300,
                 None
             ),
-            ("Container down", None, Some("container.up < 1"), 60, None),
+            ("Container down", None, Some("!container.up"), 60, None),
             (
                 "Disk will be full soon",
                 Some("forecast(disk.usage, duration('24h')) >= 100"),
@@ -560,13 +560,7 @@ fn the_host_template_keeps_the_built_in_alert_rules() {
                 60,
                 None
             ),
-            (
-                "Service stopped",
-                None,
-                Some("service.running < 1"),
-                60,
-                None
-            ),
+            ("Service stopped", None, Some("!service.running"), 60, None),
             (
                 "Host sending no metrics",
                 None,
@@ -576,7 +570,7 @@ fn the_host_template_keeps_the_built_in_alert_rules() {
             ),
             (
                 "Database account can do more than read",
-                Some("database_account.overprivileged > 0"),
+                Some("database_account.overprivileged"),
                 None,
                 60,
                 None
@@ -1116,7 +1110,7 @@ fn a_templates_metrics_say_how_they_are_stored() {
     use crate::metrics::{Input, StoredKind};
 
     let postgres = own(&parse(&postgres_as_pg()).unwrap());
-    let stored = |name: &str| postgres[name].stored.clone().unwrap();
+    let stored = |name: &str| postgres[name].stored.clone();
     // With the labels a series' values come in, a database at a time.
     assert_eq!(stored("slot_retained").labels, ["instance", "slot"]);
     assert!(stored("slot_retained").per_item && stored("up").per_item);
@@ -1144,7 +1138,7 @@ fn a_templates_metrics_say_how_they_are_stored() {
     // One that runs once on a host is read whole, and a counter's `value` is
     // worked out from the counter's own reading, stored under the metric's name.
     let iis = own(&parse(IIS).unwrap());
-    let running = iis["pool_running"].stored.clone().unwrap();
+    let running = iis["pool_running"].stored.clone();
     assert!(!running.per_item);
     assert_eq!(running.labels, ["pool"]);
     assert_eq!(running.kind, Some(StoredKind::Flag));
@@ -1173,7 +1167,7 @@ fn a_counters_worked_out_metric_says_whether_its_own_reading_is_a_total() {
     )
     .unwrap();
     let web = own(&template);
-    let megabytes = web["megabytes"].stored.clone().unwrap();
+    let megabytes = web["megabytes"].stored.clone();
     // What's stored under its name is the counter's running total, which is
     // rolled up as one, and which its CEL is given the change of.
     assert!(megabytes.total);
@@ -1181,7 +1175,7 @@ fn a_counters_worked_out_metric_says_whether_its_own_reading_is_a_total() {
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs[0].metric, "web.megabytes");
     assert!(inputs[0].total);
-    let busy = web["busy"].stored.clone().unwrap();
+    let busy = web["busy"].stored.clone();
     assert!(!busy.total && !busy.worked_out.unwrap().inputs[0].total);
 }
 
@@ -1194,7 +1188,7 @@ fn a_column_only_there_to_work_others_out_is_stored_and_never_listed() {
     // A store asks how it's stored, as it's a running total to roll up as one.
     let described = catalog.described(hidden).unwrap();
     assert!(described.is_hidden());
-    let stored = described.stored.as_ref().unwrap();
+    let stored = &described.stored;
     assert!(stored.total && stored.per_item);
     assert_eq!(stored.labels, ["instance"]);
     assert!(catalog.describes(hidden) && catalog.describes("mongodb._resident_mb"));
@@ -1203,8 +1197,6 @@ fn a_column_only_there_to_work_others_out_is_stored_and_never_listed() {
             .described("mongodb._resident_mb")
             .unwrap()
             .stored
-            .as_ref()
-            .unwrap()
             .total
     );
 
@@ -1223,13 +1215,7 @@ fn a_column_only_there_to_work_others_out_is_stored_and_never_listed() {
 
     // What's worked out from it names it as it's stored.
     let asserts = catalog.find("mongodb.asserts").unwrap();
-    let worked_out = asserts
-        .stored
-        .as_ref()
-        .unwrap()
-        .worked_out
-        .as_ref()
-        .unwrap();
+    let worked_out = asserts.stored.worked_out.as_ref().unwrap();
     let inputs: Vec<(&str, bool)> = worked_out
         .inputs
         .iter()

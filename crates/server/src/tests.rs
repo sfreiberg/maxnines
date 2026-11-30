@@ -4247,7 +4247,7 @@ async fn the_metrics_api_lists_what_can_be_asked_for() {
         .iter()
         .find(|metric| metric["name"] == "check.cert_valid");
     assert_eq!(valid.unwrap()["unit"], "yes_or_no");
-    // One that's built in has nothing a template says of it.
+    // One that's built in says what its collector says of it.
     assert_eq!(
         catalog[0],
         json!({
@@ -4255,7 +4255,7 @@ async fn the_metrics_api_lists_what_can_be_asked_for() {
             "title": "CPU usage",
             "unit": "percent",
             "collector": "cpu",
-            "description": null,
+            "description": "How busy the processors are, all cores together",
             "template": null,
         })
     );

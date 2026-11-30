@@ -40,7 +40,7 @@ Each metric has a series for each path, or each instance of a path with `(*)`.
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
 | `counter.value` | Number | Each counter | Its value |
-| `counter.ok` | 1 or 0 | Each path | Whether it could be read |
+| `counter.ok` | Yes or no | Each path | Whether it could be read |
 | `counter.dropped` | Number | Each path with `(*)` | Instances past the 64 reported |
 
 Each host's page charts the busiest counters together and lists the latest value of

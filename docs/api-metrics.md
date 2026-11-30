@@ -33,7 +33,7 @@ curl -H "Authorization: Bearer $MAXNINES_API_KEY" "$MAXNINES_URL/api/v1/metrics"
     "title": "CPU usage",
     "unit": "percent",
     "collector": "cpu",
-    "description": null,
+    "description": "How busy the processors are, all cores together",
     "template": null
   }
 ]

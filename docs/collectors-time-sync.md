@@ -70,10 +70,11 @@ how the service starts:
 
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
-| `time_sync.synced` | 1 or 0 | One | Whether a time service has the clock in sync |
+| `time_sync.synced` | Yes or no | One | Whether a time service has the clock in sync |
 | `time_sync.max_error` | Seconds | One | The most the clock could be out, by the kernel's reckoning, on Linux, FreeBSD and macOS |
 | `time_sync.offset` | Seconds | One | How far the clock is from its time source, on Windows, while it has one |
 | `time_sync.sources` | Number | One | How many time sources the Windows Time service is using |
+| `time_sync.problem` | Text | One | Why the Windows Time service isn't keeping the clock in sync, or why whether it is isn't known, while it isn't running |
 
 ## Built-in alerts
 

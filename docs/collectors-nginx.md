@@ -31,7 +31,7 @@ Each metric has a series for each page, named by its address, such as
 
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
-| `nginx.up` | 1 or 0 | Each page | Whether the status page answered |
+| `nginx.up` | Yes or no | Each page | Whether the status page answered |
 | `nginx.connections` | Number | Each page | Open client connections |
 | `nginx.requests` | A second | Each page | Requests served |
 | `nginx.accepted` | A second | Each page | Connections accepted |
