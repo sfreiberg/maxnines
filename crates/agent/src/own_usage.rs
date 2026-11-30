@@ -1,5 +1,6 @@
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
+use maxnines_collectors::Blocking;
 use maxnines_collectors::descriptions::AGENT;
 use maxnines_collectors::entries::Entries;
 use maxnines_protocol::descriptions::Description;
@@ -10,14 +11,23 @@ use crate::collector::Collector;
 
 /// What the agent itself is using. It's always on, because an agent is meant to stay
 /// small, and people need to be able to see that it does.
-pub struct OwnUsageCollector {
+/// The agent's own use of the host, read on the blocking pool.
+pub struct OwnUsageCollector(Blocking<Own>);
+
+impl OwnUsageCollector {
+    pub fn new() -> Result<Self> {
+        Ok(Self(Blocking::new(Own::new()?)))
+    }
+}
+
+struct Own {
     system: System,
     pid: Pid,
     cores: usize,
 }
 
-impl OwnUsageCollector {
-    pub fn new() -> Result<Self> {
+impl Own {
+    fn new() -> Result<Self> {
         let mut system = System::new()?;
         system.refresh_cpu_list(CpuRefreshKind::nothing());
         let cores = system.cpus().len().max(1);
@@ -148,8 +158,8 @@ impl Collector for OwnUsageCollector {
         &AGENT
     }
 
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(usage_entries(&self.measure()?, time))
+    fn read(&mut self, time: DateTime<Utc>) -> maxnines_collectors::Reading<'_> {
+        Box::pin(async move { Ok(usage_entries(&self.0.run(Own::measure).await??, time)) })
     }
 }
 
@@ -163,7 +173,7 @@ fn usage_entries(usage: &Usage, time: DateTime<Utc>) -> Vec<Entry> {
 
 #[cfg(test)]
 mod tests {
-    use maxnines_collectors::entries::testing::{every_metric_has_an_entry, said, time};
+    use maxnines_collectors::entries::testing::{every_metric_has_an_entry, read_now, said, time};
     use serde_json::{Value, json};
 
     use super::*;
@@ -208,17 +218,17 @@ mod tests {
     #[test]
     fn what_the_agent_really_uses_becomes_entries_for_its_metrics() {
         let mut collector = OwnUsageCollector::new().unwrap();
-        let entries = collector.read(time()).unwrap();
+        let entries = read_now(&mut collector, time());
         every_metric_has_an_entry(&collector, &entries);
         assert!(said(&entries).iter().all(|(_, value)| value.is_number()));
     }
 
     #[test]
     fn the_agent_reports_what_it_uses() {
-        let mut collector = OwnUsageCollector::new().unwrap();
+        let mut own = Own::new().unwrap();
         std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
 
-        let usage = collector.measure().unwrap();
+        let usage = own.measure().unwrap();
 
         assert!(usage.memory_bytes.unwrap() > 0, "{usage:?}");
         let cpu = usage.cpu_percent.unwrap();

@@ -23,12 +23,12 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use maxnines_checks::templates::reader::Reader;
 use maxnines_collectors::host_templates::HostTemplates;
-use maxnines_protocol::entries::Entry;
 use maxnines_protocol::templates::work::{Discovered, TemplateWork};
 
 use crate::background::runtime;
 use crate::collector::Collector;
 use crate::databases::DatabaseDefinitions;
+use maxnines_collectors::Schedule;
 
 pub struct TemplateCollector {
     reader: Reader,
@@ -99,20 +99,21 @@ impl Collector for TemplateCollector {
         metrics
     }
 
-    fn reads_on_its_own(&self) -> bool {
-        true
+    /// Not yet one collector per template and database: the reader still runs each
+    /// database on a task of its own, and this hands over what they've finished,
+    /// with the host's counters read now.
+    fn schedule(&self) -> Schedule {
+        Schedule::every(Duration::from_secs(5))
     }
 
-    /// Each run finished since this was last asked, with the time it was read:
-    /// databases' as their tasks read them, and the host's counters as they're
-    /// read now, at `time`. Nothing before anything's been read. What discovery
-    /// found is taken with them, for [`Collector::found`].
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        let (mut entries, found) = self.reader.read_with_found();
-        self.found.extend(found);
-        entries.extend(self.host.read(self.interval, time));
-        self.found.extend(self.host.found());
-        Ok(entries)
+    fn read(&mut self, time: DateTime<Utc>) -> maxnines_collectors::Reading<'_> {
+        Box::pin(async move {
+            let (mut entries, found) = self.reader.read_with_found();
+            self.found.extend(found);
+            entries.extend(self.host.read(self.interval, time));
+            self.found.extend(self.host.found());
+            Ok(entries)
+        })
     }
 
     fn found(&mut self) -> Vec<Discovered> {
@@ -122,7 +123,10 @@ impl Collector for TemplateCollector {
 
 #[cfg(test)]
 mod tests {
-    use maxnines_collectors::entries::testing::{every_entry_is_for_its_metrics, said, time};
+    use maxnines_collectors::entries::testing::{
+        every_entry_is_for_its_metrics, read_now, said, time,
+    };
+    use maxnines_protocol::entries::Entry;
     use maxnines_protocol::templates::work::QueryWork;
     use serde_json::json;
 
@@ -135,7 +139,7 @@ mod tests {
         let mut collector =
             TemplateCollector::new(&[], &DatabaseDefinitions::new(), Duration::from_secs(1))
                 .unwrap();
-        assert_eq!(collector.read(time()).unwrap(), []);
+        assert_eq!(read_now(&mut collector, time()), []);
         assert!(collector.metrics().is_empty());
     }
 
@@ -144,7 +148,7 @@ mod tests {
     fn read_soon(collector: &mut TemplateCollector) -> Vec<Entry> {
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
-            let read = collector.read(time()).unwrap();
+            let read = read_now(collector, time());
             if !read.is_empty() {
                 let at_test_time = |entry| Entry {
                     time: time(),
@@ -198,7 +202,7 @@ mod tests {
         assert_eq!(said(&entries), wanted);
         every_entry_is_for_its_metrics(&collector, &entries);
         // Not again until its interval comes round.
-        assert_eq!(collector.read(time()).unwrap(), []);
+        assert_eq!(read_now(&mut collector, time()), []);
         // Discovery found nothing, as there was nothing to look in.
         assert_eq!(collector.found(), []);
 

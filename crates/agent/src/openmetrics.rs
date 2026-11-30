@@ -9,22 +9,19 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use maxnines_checks::Login;
-use maxnines_checks::openmetrics::{MAX_SERIES, Page, TIMED_OUT, TIMEOUT, Totals};
+use maxnines_checks::openmetrics::{MAX_SERIES, Page, TIMEOUT, Totals};
 use maxnines_collectors::descriptions::OPENMETRICS;
 use maxnines_protocol::descriptions::Description;
-use maxnines_protocol::entries::Entry;
 use maxnines_protocol::{check_metrics_pages, is_page_name};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::background::{Background, FAILED_UNEXPECTEDLY, Missed};
 use crate::collector::Collector;
+use maxnines_collectors::{Reading, Schedule};
 
 /// How many pages the agent's config can define.
 const MAX_DEFINED: usize = 64;
@@ -112,75 +109,78 @@ pub fn check_page_definitions(pages: &PageDefinitions) -> Result<()> {
 
 /// Each page's rows, as reading pages gives them, which the server reads its own
 /// pages into too.
+/// One metrics page, read on the interval under its own name, or why one a rule
+/// asked for can't be.
 pub struct OpenMetricsCollector {
-    background: Background<Vec<Value>>,
+    page: Result<Page, Missing>,
+    /// The page's running totals, which reading it turns into changes.
+    totals: Totals,
+}
+
+/// A page a rule asked for that the agent's config doesn't have.
+struct Missing {
+    name: String,
 }
 
 impl OpenMetricsCollector {
-    /// `urls` come whole from the server, and never sign in. `local` picks from
-    /// the pages the agent's config defines.
-    pub fn new(
+    /// One for each page: `urls` come whole from the server, and never sign in.
+    /// `local` picks from the pages the agent's config defines.
+    pub fn each(
         urls: Vec<String>,
         local: &[String],
         wanted: &[String],
         definitions: &PageDefinitions,
-        interval: Duration,
-    ) -> Result<Self> {
-        let max_series = MAX_SERIES / (urls.len() + local.len()).max(1);
-        let mut pages: Vec<Arc<Page>> = urls
+    ) -> Result<Vec<Box<dyn Collector>>> {
+        let pages = Self::pages(urls, local, wanted, definitions)?;
+        Ok(pages
             .into_iter()
-            .map(|url| Arc::new(Page::new(url, wanted, max_series, None)))
+            .map(|page| Box::new(page) as Box<dyn Collector>)
+            .collect())
+    }
+
+    fn pages(
+        urls: Vec<String>,
+        local: &[String],
+        wanted: &[String],
+        definitions: &PageDefinitions,
+    ) -> Result<Vec<Self>> {
+        let max_series = MAX_SERIES / (urls.len() + local.len()).max(1);
+        let mut pages: Vec<Result<Page, Missing>> = urls
+            .into_iter()
+            .map(|url| Ok(Page::new(url, wanted, max_series, None)))
             .collect();
-        let mut background = Background::new();
-        let mut missing = Vec::new();
         for name in local {
             match definitions.get(name) {
                 Some(definition) => {
                     let login = definition.login(name)?;
                     let url = definition.url.clone();
                     let page = Page::named(name.clone(), url, wanted, max_series, Some(login));
-                    pages.push(Arc::new(page));
+                    pages.push(Ok(page));
                 }
-                None => missing.push(vec![json!({
-                    "name": name,
-                    "up": 0,
-                    "error": format!("the agent's config has no OpenMetrics page named {name:?}"),
-                })]),
+                None => pages.push(Err(Missing { name: name.clone() })),
             }
         }
-        for page in pages {
-            // Each page's running totals become changes as it's read, each with
-            // the total it was worked out from beside it.
-            let mut totals = Totals::default();
-            let read = page.clone();
-            // A page that couldn't be read is its own row alone, which is the same
-            // whatever was read of it before.
-            let panicked = page.failed(FAILED_UNEXPECTEDLY);
-            background.repeat_one(
-                interval,
-                Some(TIMEOUT),
-                move || {
-                    let page = read.clone();
-                    async move { page.read().await }
-                },
-                move |rows| {
-                    let rows = rows.unwrap_or_else(|missed| {
-                        page.failed(match missed {
-                            Missed::OutOfTime => TIMED_OUT,
-                            Missed::Panicked => FAILED_UNEXPECTEDLY,
-                        })
-                    });
-                    totals.settle_with_totals(rows)
-                },
-                panicked,
-            )?;
-        }
-        // Pages a rule asked for that the agent's config doesn't have, which say so
-        // every interval.
-        for row in missing {
-            background.constant(row, interval)?;
-        }
-        Ok(Self { background })
+        Ok(pages
+            .into_iter()
+            .map(|page| Self {
+                page,
+                totals: Totals::default(),
+            })
+            .collect())
+    }
+
+    /// One read of the page, as reading pages says it: a row for the page, and one
+    /// for each line kept, with running totals as their change since the last read
+    /// and the total it was worked out from beside it.
+    async fn rows(&mut self) -> Result<Vec<Value>> {
+        let page = match &self.page {
+            Ok(page) => page,
+            Err(missing) => bail!(
+                "the agent's config has no OpenMetrics page named {:?}",
+                missing.name
+            ),
+        };
+        Ok(self.totals.settle_with_totals(page.read().await))
     }
 }
 
@@ -193,16 +193,25 @@ impl Collector for OpenMetricsCollector {
         &OPENMETRICS
     }
 
-    fn reads_on_its_own(&self) -> bool {
-        true
+    fn series(&self) -> Vec<String> {
+        let name = match &self.page {
+            Ok(page) => page.name(),
+            Err(missing) => &missing.name,
+        };
+        vec![name.to_string()]
+    }
+
+    fn schedule(&self) -> Schedule {
+        Schedule::INTERVAL.limit(TIMEOUT)
     }
 
     /// Each read of a page, as reading pages says it, which the server says the
     /// same way of the pages it reads itself.
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(self
-            .background
-            .read(|rows, time| maxnines_checks::openmetrics::entries(rows, time)))
+    fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
+        Box::pin(async move {
+            let rows = self.rows().await?;
+            Ok(maxnines_checks::openmetrics::entries(&rows, time))
+        })
     }
 }
 
@@ -210,21 +219,17 @@ impl Collector for OpenMetricsCollector {
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
-    use std::time::Instant;
 
     use maxnines_checks::openmetrics::NO_METRICS;
     use serde_json::json;
 
-    use maxnines_collectors::entries::testing::{
-        every_entry_is_for_its_metrics, every_metric_has_an_entry, said, time,
-    };
+    use maxnines_collectors::entries::testing::{every_metric_has_an_entry, said, time};
 
     use super::*;
-    use crate::background::testing::{
-        each_is_for_a_series, error_of, read_after_breaking, read_once,
-    };
+    use crate::running::testing::each_is_for_a_series;
 
     /// A page that answers every request with the body the test has moved it on to.
     struct Served {
@@ -275,19 +280,29 @@ mod tests {
         Served { address, showing }
     }
 
-    /// Every page's newest rows together, once `done` says they're what's waited
-    /// for.
-    fn rows_until(collector: &OpenMetricsCollector, done: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let newest = collector.background.newest();
-            let output = Value::Array(newest.into_iter().flatten().flatten().collect());
-            if done(&output) && !output.as_array().is_some_and(Vec::is_empty) {
-                return output;
+    /// What one read of each of these pages gave, together, or why each couldn't.
+    fn rows_of(pages: &mut [OpenMetricsCollector]) -> Value {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut rows = Vec::new();
+        for page in pages {
+            match runtime.block_on(page.rows()) {
+                Ok(read) => rows.extend(read),
+                Err(error) => rows.push(json!({ "error": error.to_string() })),
             }
-            assert!(Instant::now() < deadline, "gave up waiting: {output}");
-            thread::sleep(Duration::from_millis(20));
         }
+        Value::Array(rows)
+    }
+
+    fn pages(
+        urls: Vec<String>,
+        local: &[&str],
+        definitions: &PageDefinitions,
+    ) -> Vec<OpenMetricsCollector> {
+        let local: Vec<String> = local.iter().map(|name| (*name).to_string()).collect();
+        OpenMetricsCollector::pages(urls, &local, &[], definitions).unwrap()
     }
 
     fn row<'a>(output: &'a Value, name: &str) -> Option<&'a Value> {
@@ -301,19 +316,10 @@ mod tests {
         let served = serve(vec![first, second]);
         let address = &served.address;
         let url = format!("http://{address}/metrics");
-        let collector = OpenMetricsCollector::new(
-            vec![url],
-            &[],
-            &[],
-            &PageDefinitions::new(),
-            Duration::from_millis(200),
-        )
-        .unwrap();
+        let mut collector = pages(vec![url], &[], &PageDefinitions::new());
         let named = |series: &str| format!("{address} {series}");
 
-        let output = rows_until(&collector, |output| {
-            row(output, &named("queue")).is_some_and(|queue| queue["value"] == 1.0)
-        });
+        let output = rows_of(&mut collector);
         assert_eq!(
             row(&output, address),
             Some(&json!({ "name": address, "up": 1, "dropped": 0 }))
@@ -325,9 +331,7 @@ mod tests {
         );
 
         served.showing.store(1, Ordering::Relaxed);
-        let output = rows_until(&collector, |output| {
-            row(output, &named("queue")).is_some_and(|queue| queue["value"] == 2.0)
-        });
+        let output = rows_of(&mut collector);
         assert_eq!(
             row(&output, &named("jobs_total")),
             Some(&json!({ "name": named("jobs_total"), "change": 30.0, "change_total": 130.0 }))
@@ -338,10 +342,9 @@ mod tests {
         assert_eq!(restarts["change_total"], 2.0);
     }
 
-    /// Reading nothing, so nothing is reached.
+    /// A page the config doesn't have, so nothing is reached.
     fn reading_nothing() -> OpenMetricsCollector {
-        let interval = Duration::from_secs(3600);
-        OpenMetricsCollector::new(Vec::new(), &[], &[], &PageDefinitions::new(), interval).unwrap()
+        pages(Vec::new(), &["nothing"], &PageDefinitions::new()).remove(0)
     }
 
     #[test]
@@ -440,84 +443,6 @@ mod tests {
     }
 
     #[test]
-    fn each_pages_read_is_its_own_and_handed_over_once() {
-        let mut collector = OpenMetricsCollector {
-            background: Background::holding([
-                vec![
-                    json!({ "name": "app:9100", "up": 1, "dropped": 0 }),
-                    json!({ "name": "app:9100 queue", "value": 1.5 }),
-                ],
-                // One the agent's config doesn't have is a row of its own.
-                vec![json!({ "name": "nowhere", "up": 0, "error": "no page named that" })],
-            ]),
-        };
-        let read = read_once(&mut collector);
-        assert_eq!(read.len(), 4 + 4);
-        each_is_for_a_series(&read);
-        every_entry_is_for_its_metrics(&collector, &read);
-    }
-
-    /// Nothing was published for it, so the page's rows are still the read
-    /// before's, which is handed over too if it hadn't been.
-    #[test]
-    fn a_read_that_panics_as_it_is_published_is_an_error_on_what_the_page_says() {
-        let known = vec![
-            json!({ "name": "app:9100", "up": 1, "dropped": 0 }),
-            json!({ "name": "app:9100 queue", "value": 1.5 }),
-        ];
-        let page = Page::new("http://app:9100/metrics".to_string(), &[], 10, None);
-        let broke = page.failed(FAILED_UNEXPECTEDLY);
-        assert_eq!(broke[0]["name"], "app:9100");
-        let mut collector = OpenMetricsCollector {
-            background: Background::unpublished_after(known.clone(), broke),
-        };
-        assert_eq!(collector.background.newest(), [Some(known.clone())]);
-        let broke = read_after_breaking(&mut collector, |time| {
-            maxnines_checks::openmetrics::entries(&known, time)
-        });
-        every_metric_has_an_entry(&collector, &broke);
-        assert_eq!(broke.len(), OPENMETRICS.len());
-        assert_eq!(
-            broke[0].reading,
-            maxnines_protocol::entries::Reading::Value(
-                maxnines_protocol::entries::EntryValue::Bool(false)
-            )
-        );
-        // Which the page's own series speaks for, the lines it gave before too.
-        for metric in [
-            "openmetrics.dropped",
-            "openmetrics.value",
-            "openmetrics.total",
-        ] {
-            assert_eq!(
-                error_of(&broke, metric, &["app:9100"]),
-                Some(FAILED_UNEXPECTEDLY),
-                "{metric}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_page_the_config_doesnt_have_says_so_once_an_interval() {
-        let local = ["nowhere".to_string()];
-        let interval = Duration::from_secs(3600);
-        let mut collector =
-            OpenMetricsCollector::new(Vec::new(), &local, &[], &PageDefinitions::new(), interval)
-                .unwrap();
-        let read = read_once(&mut collector);
-        assert!(!read.is_empty());
-        assert_eq!(read.len(), OPENMETRICS.len());
-        each_is_for_a_series(&read);
-        every_metric_has_an_entry(&collector, &read);
-    }
-
-    #[test]
-    fn reading_no_pages_says_nothing() {
-        let mut collector = reading_nothing();
-        assert_eq!(collector.read(time()).unwrap(), []);
-    }
-
-    #[test]
     fn a_page_that_cannot_be_read_says_why() {
         let address = serve(vec!["<html>It works!</html>"]).address;
         // Nothing can listen on port 0.
@@ -526,18 +451,7 @@ mod tests {
             format!("http://{address}/metrics"),
             format!("http://{closed}/metrics"),
         ];
-        let collector = OpenMetricsCollector::new(
-            urls,
-            &[],
-            &[],
-            &PageDefinitions::new(),
-            Duration::from_millis(200),
-        )
-        .unwrap();
-
-        let output = rows_until(&collector, |output| {
-            output.as_array().is_some_and(|rows| rows.len() == 2)
-        });
+        let output = rows_of(&mut pages(urls, &[], &PageDefinitions::new()));
 
         assert_eq!(
             output[0],
@@ -567,11 +481,7 @@ mod tests {
     }
 
     fn read(urls: Vec<String>, local: &[&str], definitions: &PageDefinitions) -> Value {
-        let local: Vec<String> = local.iter().map(|name| (*name).to_string()).collect();
-        let interval = Duration::from_millis(200);
-        let collector =
-            OpenMetricsCollector::new(urls, &local, &[], definitions, interval).unwrap();
-        rows_until(&collector, |_| true)
+        rows_of(&mut pages(urls, local, definitions))
     }
 
     #[test]
@@ -612,7 +522,7 @@ mod tests {
         let output = read(Vec::new(), &["nowhere"], &PageDefinitions::new());
         assert_eq!(
             output,
-            json!([{ "name": "nowhere", "up": 0, "error": "the agent's config has no OpenMetrics page named \"nowhere\"" }])
+            json!([{ "error": "the agent's config has no OpenMetrics page named \"nowhere\"" }])
         );
     }
 

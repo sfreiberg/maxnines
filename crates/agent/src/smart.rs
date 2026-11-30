@@ -26,9 +26,9 @@ use maxnines_protocol::entries::{Entry, EntryValue};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::background::{Background, Missed};
 use crate::collector::Collector;
 use crate::programs::Ran;
+use maxnines_collectors::{Reading, Schedule};
 
 /// SMART changes slowly, so drives are asked this often.
 const EVERY: Duration = Duration::from_secs(15 * 60);
@@ -53,18 +53,16 @@ const UNCORRECTABLE: u64 = 198;
 #[cfg_attr(windows, allow(dead_code))]
 const CRC_ERRORS: u64 = 199;
 
+/// Every drive's health, from `smartctl` or, on Windows, the system's own counters,
+/// every [`EVERY`].
+#[derive(Default)]
 pub struct SmartCollector {
-    background: Background<Look>,
+    drives: Drives,
 }
 
 impl SmartCollector {
     pub fn new() -> Result<Self> {
-        let mut background = Background::new();
-        let mut drives = Drives::default();
-        background.repeat_from(FIRST_WITHIN, EVERY, Some(ROUND_LIMIT), read, move |found| {
-            drives.publish(found)
-        })?;
-        Ok(Self { background })
+        Ok(Self::default())
     }
 }
 
@@ -77,17 +75,14 @@ impl Collector for SmartCollector {
         &SMART
     }
 
-    fn reads_on_its_own(&self) -> bool {
-        true
+    fn schedule(&self) -> Schedule {
+        Schedule::every(EVERY)
+            .first_within(FIRST_WITHIN)
+            .limit(ROUND_LIMIT)
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        // A look that didn't finish leaves what was known in place for the host's
-        // page, which isn't a reading: every metric says why there's none.
-        Ok(self.background.read_or(look_entries, |_, missed, time| {
-            let why = format!("Drives couldn't be read: {}", missed.why(ROUND_LIMIT));
-            failed(&SMART, &SMART_METRICS, time, &why)
-        }))
+    fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
+        Box::pin(async move { Ok(look_entries(&self.drives.publish(read().await), time)) })
     }
 }
 
@@ -257,15 +252,13 @@ struct Drives {
 }
 
 impl Drives {
-    fn publish(&mut self, found: Result<Round, Missed>) -> Look {
+    fn publish(&mut self, found: Round) -> Look {
         match found {
-            // Out of time, or panicked: what was known still stands.
-            Err(_) => {}
-            Ok(Round::Problem(problem)) => {
+            Round::Problem(problem) => {
                 self.known.clear();
                 return Look::Problem(problem);
             }
-            Ok(Round::Drives(drives)) => {
+            Round::Drives(drives) => {
                 let mut known = BTreeMap::new();
                 for drive in drives {
                     let (device, drive) = match drive {
@@ -709,11 +702,10 @@ fn parse_windows(json: &[u8]) -> std::result::Result<Vec<Drive>, String> {
 #[cfg(test)]
 mod tests {
     use maxnines_collectors::entries::testing::{every_metric_has_an_entry, said, time};
-    use maxnines_protocol::entries::Reading;
+
     use serde_json::json;
 
     use super::*;
-    use crate::background::testing::read_once;
 
     /// So none is described and never read, or read under a name nothing describes.
     #[test]
@@ -724,9 +716,7 @@ mod tests {
 
     /// A collector that never asks a drive anything.
     fn asking_nothing() -> SmartCollector {
-        SmartCollector {
-            background: Background::new(),
-        }
+        SmartCollector::default()
     }
 
     /// The drives a look published.
@@ -833,17 +823,17 @@ mod tests {
     fn a_drive_that_stops_answering_keeps_the_name_it_was_read_under() {
         let mut known = Drives::default();
         let nvme = "Samsung SSD 980 PRO 1TB S5GXNF0R654321B";
-        known.publish(Ok(Round::Drives(vec![parse_drive(
+        known.publish(Round::Drives(vec![parse_drive(
             "/dev/nvme0",
             NVME.as_bytes(),
-        )])));
+        )]));
         let unreadable = || Drive::Unreadable {
             device: "/dev/nvme0".into(),
             error: "it stopped answering".into(),
         };
         // And keeps it for as long as it can't be read.
         for _ in 0..2 {
-            let output = known.publish(Ok(Round::Drives(vec![unreadable()])));
+            let output = known.publish(Round::Drives(vec![unreadable()]));
             assert_eq!(
                 output,
                 Look::Drives(vec![Known {
@@ -870,18 +860,18 @@ mod tests {
         let collector = asking_nothing();
         let mut known = Drives::default();
         let nvme = "Samsung SSD 980 PRO 1TB S5GXNF0R654321B";
-        known.publish(Ok(Round::Drives(vec![parse_drive(
+        known.publish(Round::Drives(vec![parse_drive(
             "/dev/nvme0",
             NVME.as_bytes(),
-        )])));
+        )]));
         let moved = || {
-            Ok(Round::Drives(vec![
+            Round::Drives(vec![
                 Drive::Unreadable {
                     device: "/dev/nvme0".into(),
                     error: "it stopped answering".into(),
                 },
                 parse_drive("/dev/nvme1", NVME.as_bytes()),
-            ]))
+            ])
         };
         // And for as long as the old device is still listed.
         for _ in 0..2 {
@@ -906,10 +896,10 @@ mod tests {
 
         // Once the drive itself stops answering, the series it was read as is the
         // one that has nothing, as before.
-        let output = known.publish(Ok(Round::Drives(vec![Drive::Unreadable {
+        let output = known.publish(Round::Drives(vec![Drive::Unreadable {
             device: "/dev/nvme1".into(),
             error: "it stopped answering".into(),
-        }])));
+        }]));
         let said = said(&look_entries(&output, time()));
         assert_eq!(said.len(), SMART_METRICS.len());
         assert!(said.contains(&(
@@ -930,18 +920,18 @@ mod tests {
             device: device.into(),
             error: format!("{device} stopped answering"),
         };
-        known.publish(Ok(Round::Drives(vec![parse_drive(
+        known.publish(Round::Drives(vec![parse_drive(
             "/dev/nvme0",
             NVME.as_bytes(),
-        )])));
-        known.publish(Ok(Round::Drives(vec![
+        )]));
+        known.publish(Round::Drives(vec![
             unreadable("/dev/nvme0"),
             parse_drive("/dev/nvme1", NVME.as_bytes()),
-        ])));
-        let output = known.publish(Ok(Round::Drives(vec![
+        ]));
+        let output = known.publish(Round::Drives(vec![
             unreadable("/dev/nvme0"),
             unreadable("/dev/nvme1"),
-        ])));
+        ]));
         assert_eq!(drives(&output)[0].series, nvme);
         assert_eq!(drives(&output)[1].series, nvme);
 
@@ -965,58 +955,14 @@ mod tests {
         }
     }
 
-    /// What was known stays for the host's page, but it isn't a reading of the
-    /// drives now, and one that stopped answering may be why the look didn't end.
-    #[test]
-    fn a_look_that_did_not_finish_is_an_error_and_not_what_was_known() {
-        let mut known = Drives::default();
-        known.publish(Ok(Round::Drives(vec![parse_drive(
-            "/dev/nvme0",
-            NVME.as_bytes(),
-        )])));
-        let published = known.publish(Err(Missed::OutOfTime));
-        assert_eq!(drives(&published).len(), 1);
-        let mut collector = SmartCollector {
-            background: Background::missing(published, Missed::OutOfTime),
-        };
-        let read = read_once(&mut collector);
-        let why = format!(
-            "Drives couldn't be read: it didn't finish within {} seconds",
-            ROUND_LIMIT.as_secs()
-        );
-        for entry in &read {
-            assert!(entry.series.is_empty(), "{}", entry.metric);
-            assert_eq!(
-                entry.reading,
-                Reading::Error(why.clone()),
-                "{}",
-                entry.metric
-            );
-        }
-        every_metric_has_an_entry(&collector, &read);
-    }
-
-    #[test]
-    fn a_look_at_the_drives_is_handed_over_once() {
-        let mut known = Drives::default();
-        let look = known.publish(Ok(Round::Drives(vec![parse_drive(
-            "/dev/nvme0",
-            NVME.as_bytes(),
-        )])));
-        let mut collector = SmartCollector {
-            background: Background::holding([look]),
-        };
-        assert_eq!(read_once(&mut collector).len(), SMART_METRICS.len());
-    }
-
     #[test]
     fn why_a_drive_could_not_be_read_is_the_error_of_what_it_has_nothing_for() {
         let collector = asking_nothing();
         let mut known = Drives::default();
-        let output = known.publish(Ok(Round::Drives(vec![
+        let output = known.publish(Round::Drives(vec![
             parse_drive("/dev/nvme0", NVME.as_bytes()),
             parse_drive("/dev/sdd", UNREADABLE.as_bytes()),
-        ])));
+        ]));
         let entries = look_entries(&output, time());
         every_metric_has_an_entry(&collector, &entries);
         let said = said(&entries);
@@ -1060,7 +1006,7 @@ mod tests {
     fn why_no_drive_could_be_asked_is_the_error_of_every_metric() {
         let collector = asking_nothing();
         let mut known = Drives::default();
-        let output = known.publish(Ok(Round::Problem("smartctl isn't installed".into())));
+        let output = known.publish(Round::Problem("smartctl isn't installed".into()));
         let entries = look_entries(&output, time());
         let said = said(&entries);
         assert_eq!(said.len(), SMART_METRICS.len());
@@ -1069,12 +1015,6 @@ mod tests {
             assert_eq!(value, json!({ "error": "smartctl isn't installed" }));
         }
         every_metric_has_an_entry(&collector, &entries);
-    }
-
-    #[test]
-    fn a_collector_that_has_not_looked_yet_has_no_entries() {
-        let mut collector = SmartCollector::new().unwrap();
-        assert_eq!(collector.read(time()).unwrap(), []);
     }
 
     /// A SATA SSD in good health, as smartctl 7.4 prints it.
@@ -1266,13 +1206,13 @@ mod tests {
         );
         let mut known = Drives::default();
         let awake = row(parse_drive("/dev/sdc", SATA.as_bytes()));
-        known.publish(Ok(Round::Drives(vec![Drive::Read {
+        known.publish(Round::Drives(vec![Drive::Read {
             device: "/dev/sdc".into(),
             said: Box::new(awake.clone()),
-        }])));
-        let published = known.publish(Ok(Round::Drives(vec![Drive::Asleep {
+        }]));
+        let published = known.publish(Round::Drives(vec![Drive::Asleep {
             device: "/dev/sdc".into(),
-        }])));
+        }]));
         let asleep = Known {
             said: awake,
             asleep: true,
@@ -1282,9 +1222,9 @@ mod tests {
         // Never seen awake, it's listed with nothing to say.
         let mut fresh = Drives::default();
         assert_eq!(
-            fresh.publish(Ok(Round::Drives(vec![Drive::Asleep {
+            fresh.publish(Round::Drives(vec![Drive::Asleep {
                 device: "/dev/sdc".into()
-            }]))),
+            }])),
             Look::Drives(vec![Known {
                 said: Said::of_device("/dev/sdc"),
                 asleep: true,
@@ -1309,7 +1249,7 @@ mod tests {
     }
 
     #[test]
-    fn a_problem_replaces_every_drive_and_running_out_of_time_keeps_them() {
+    fn a_problem_replaces_every_drive() {
         let mut known = Drives::default();
         let said = Said {
             name: "a".into(),
@@ -1323,14 +1263,13 @@ mod tests {
             said,
             ..Known::default()
         }]);
-        assert_eq!(known.publish(Ok(Round::Drives(vec![drive]))), read);
-        assert_eq!(known.publish(Err(Missed::OutOfTime)), read);
+        assert_eq!(known.publish(Round::Drives(vec![drive])), read);
         let unreadable = Drive::Unreadable {
             device: "/dev/sdd".into(),
             error: "Unknown USB bridge".into(),
         };
         assert_eq!(
-            known.publish(Ok(Round::Drives(vec![unreadable]))),
+            known.publish(Round::Drives(vec![unreadable])),
             // Never read as anything but its device, it has no other series.
             Look::Drives(vec![Known {
                 said: Said::of_device("/dev/sdd"),
@@ -1341,12 +1280,8 @@ mod tests {
         );
         let problem = Round::Problem("smartctl isn't installed".into());
         assert_eq!(
-            known.publish(Ok(problem)),
+            known.publish(problem),
             Look::Problem("smartctl isn't installed".into())
-        );
-        assert_eq!(
-            known.publish(Err(Missed::OutOfTime)),
-            Look::Drives(Vec::new())
         );
     }
 

@@ -15,13 +15,13 @@ use std::collections::BTreeMap;
 use std::process::ExitStatus;
 use std::time::Duration;
 
-use crate::background::{Background, FAILED_UNEXPECTEDLY};
 use crate::collector::Collector;
-use crate::custom::{Failure, run_command};
-use anyhow::{Result, ensure};
+use crate::custom::run_command;
+use anyhow::{Result, anyhow, ensure};
 use chrono::{DateTime, Utc};
 use maxnines_collectors::descriptions::COMMAND;
 use maxnines_collectors::entries::Entries;
+use maxnines_collectors::{Reading, Schedule};
 use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::is_custom_metric_name;
@@ -103,51 +103,23 @@ pub fn check_commands(commands: &CheckCommands) -> Result<()> {
     Ok(())
 }
 
+/// One plugin, run on the interval under its own name.
 pub struct CommandCollector {
-    background: Background<Ran>,
-}
-
-/// How a plugin's run went, by the name it's run under.
-#[derive(Debug, Clone, PartialEq)]
-struct Ran {
     name: String,
-    outcome: Outcome,
+    /// None for a name the agent's config doesn't define.
+    command: Option<CheckCommand>,
 }
 
 impl CommandCollector {
-    pub fn new(names: Vec<String>, commands: &CheckCommands, interval: Duration) -> Result<Self> {
-        let mut background = Background::new();
-        for name in names {
-            let ran = |outcome| Ran {
-                name: name.clone(),
-                outcome,
-            };
-            let Some(command) = commands.get(&name).cloned() else {
-                background.constant(ran(Outcome::problem(NOT_DEFINED)), interval)?;
-                continue;
-            };
-            let late = ran(Outcome::problem(&Failure::TimedOut.to_string()));
-            let broke = ran(Outcome::problem(FAILED_UNEXPECTEDLY));
-            let limit = command.limit();
-            let panicked = broke.clone();
-            background.repeat_one(
-                interval,
-                Some(limit + GRACE),
-                move || {
-                    let command = command.command.clone();
-                    async move { run(&command, limit).await }
-                },
-                move |found| match found {
-                    Ok(outcome) => Ran {
-                        name: name.clone(),
-                        outcome,
-                    },
-                    Err(missed) => missed.pick(&late, &broke),
-                },
-                panicked,
-            )?;
-        }
-        Ok(Self { background })
+    /// One for each name, whether or not the config defines it.
+    pub fn each(names: Vec<String>, commands: &CheckCommands) -> Vec<Box<dyn Collector>> {
+        names
+            .into_iter()
+            .map(|name| {
+                let command = commands.get(&name).cloned();
+                Box::new(Self { name, command }) as Box<dyn Collector>
+            })
+            .collect()
     }
 }
 
@@ -160,21 +132,32 @@ impl Collector for CommandCollector {
         &COMMAND
     }
 
-    fn reads_on_its_own(&self) -> bool {
-        true
+    fn series(&self) -> Vec<String> {
+        vec![self.name.clone()]
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(self.background.read(ran_entries))
+    fn schedule(&self) -> Schedule {
+        match &self.command {
+            // It stops the plugin at its own limit, and says so.
+            Some(command) => Schedule::INTERVAL.limit(command.limit() + GRACE),
+            None => Schedule::INTERVAL,
+        }
+    }
+
+    fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
+        Box::pin(async move {
+            let command = self.command.as_ref().ok_or_else(|| anyhow!(NOT_DEFINED))?;
+            let outcome = run(&command.command, command.limit()).await;
+            Ok(ran(&self.name, &outcome, time))
+        })
     }
 }
 
 /// One plugin's run, under the plugin's own name only, as each runs apart from
 /// the others: its status, and each of its values as a series under the plugin's,
 /// the plugin then the value's label.
-fn ran_entries(ran: &Ran, time: DateTime<Utc>) -> Vec<Entry> {
+fn ran(name: &str, outcome: &Outcome, time: DateTime<Utc>) -> Vec<Entry> {
     let mut entries = Entries::at(time, &COMMAND);
-    let (name, outcome) = (ran.name.as_str(), &ran.outcome);
     // One that couldn't be run is unknown, which is a status like any other, and
     // its message says why.
     entries.count("command.status", &[name], Some(outcome.status));
@@ -370,41 +353,42 @@ fn reading_value(reading: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use crate::custom::Failure;
     use maxnines_collectors::entries::testing::{
-        every_entry_is_for_its_metrics, every_metric_has_an_entry, said, time,
+        every_metric_has_an_entry, said, time, try_read_now,
     };
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::background::testing::{
-        each_is_for_a_series, error_of, read_after_breaking, read_once,
-    };
+    use crate::running::testing::each_is_for_a_series;
 
-    /// Running nothing, so no program is started.
+    /// One that runs nothing, as the config defines no plugin.
     fn running_nothing() -> CommandCollector {
-        CommandCollector::new(Vec::new(), &CheckCommands::new(), Duration::from_secs(3600)).unwrap()
-    }
-
-    /// A plugin's run, under its name.
-    fn ran(name: &str, status: u8, message: &str, values: &[(&str, f64)]) -> Ran {
-        Ran {
-            name: name.to_string(),
-            outcome: Outcome {
-                status,
-                message: message.to_string(),
-                values: values
-                    .iter()
-                    .map(|(label, value)| (label.to_string(), *value))
-                    .collect(),
-                failed: false,
-            },
+        CommandCollector {
+            name: "load".to_string(),
+            command: None,
         }
     }
 
+    /// A plugin's run, under its name.
+    fn plugin(name: &str, status: u8, message: &str, values: &[(&str, f64)]) -> (String, Outcome) {
+        let outcome = Outcome {
+            status,
+            message: message.to_string(),
+            values: values
+                .iter()
+                .map(|(label, value)| (label.to_string(), *value))
+                .collect(),
+            failed: false,
+        };
+        (name.to_string(), outcome)
+    }
+
     /// What each of these runs says.
-    fn entries_of(runs: &[Ran]) -> Vec<Entry> {
+    fn entries_of(runs: &[(String, Outcome)]) -> Vec<Entry> {
         runs.iter()
-            .flat_map(|run| ran_entries(run, time()))
+            .flat_map(|(name, outcome)| ran(name, outcome, time()))
             .collect()
     }
 
@@ -412,18 +396,15 @@ mod tests {
     fn command_entries_have_a_series_for_each_plugin_and_each_of_its_values() {
         let collector = running_nothing();
         let runs = [
-            ran("load", WARNING, "LOAD WARNING", &[("load1", 4.5)]),
+            plugin("load", WARNING, "LOAD WARNING", &[("load1", 4.5)]),
             // It printed nothing to say why.
-            ran("raid", OK, "", &[]),
+            plugin("raid", OK, "", &[]),
             // One that couldn't be run is unknown, and says why.
-            Ran {
-                name: "backup".to_string(),
-                outcome: Outcome::problem("timed out"),
-            },
+            ("backup".to_string(), Outcome::problem("timed out")),
             // One that ran and said it doesn't know did its job.
-            ran("ups", UNKNOWN, "UPS UNKNOWN", &[]),
+            plugin("ups", UNKNOWN, "UPS UNKNOWN", &[]),
             // A name can hold dots, and so can a label.
-            ran("app.v2", OK, "OK", &[("jobs.waiting", 3.0)]),
+            plugin("app.v2", OK, "OK", &[("jobs.waiting", 3.0)]),
         ];
         let entries = entries_of(&runs);
         let of = |name: &str| name.to_string();
@@ -459,111 +440,23 @@ mod tests {
         each_is_for_a_series(&entries);
     }
 
+    /// Each name is read on its own, under its own series, so one plugin's failure
+    /// speaks for it alone.
     #[test]
-    fn each_plugins_run_is_its_own_and_handed_over_once() {
-        let worked = Outcome {
-            status: WARNING,
-            message: "LOAD WARNING".to_string(),
-            values: BTreeMap::from([("load1".to_string(), 4.5)]),
-            failed: false,
-        };
-        let gone = Ran {
-            name: "gone".to_string(),
-            outcome: Outcome::problem(NOT_DEFINED),
-        };
-        let mut collector = CommandCollector {
-            background: Background::holding([
-                Ran {
-                    name: "load".to_string(),
-                    outcome: worked,
-                },
-                gone,
-            ]),
-        };
-        let read = read_once(&mut collector);
-        assert_eq!(read.len(), 4 + 4);
-        each_is_for_a_series(&read);
-        every_entry_is_for_its_metrics(&collector, &read);
+    fn each_plugin_is_a_collector_of_its_own() {
+        let names = vec!["load".to_string(), "gone".to_string()];
+        let collectors = CommandCollector::each(names, &CheckCommands::new());
+        let series: Vec<Vec<String>> = collectors.iter().map(|one| one.series()).collect();
+        assert_eq!(series, [["load"], ["gone"]]);
     }
 
-    /// Nothing was published for it, so the plugin's items are still the run
-    /// before's, which is handed over too if it hadn't been.
+    /// Which is an error on everything it would have read, under its own name.
     #[test]
-    fn a_run_that_panics_as_it_is_published_is_an_error_on_the_plugins_values() {
-        let worked = Outcome {
-            status: OK,
-            message: "LOAD OK".to_string(),
-            values: BTreeMap::from([("load1".to_string(), 0.5)]),
-            failed: false,
-        };
-        let known = Ran {
-            name: "load".to_string(),
-            outcome: worked,
-        };
-        let broke = Ran {
-            name: "load".to_string(),
-            outcome: Outcome::problem(FAILED_UNEXPECTEDLY),
-        };
-        let mut collector = CommandCollector {
-            background: Background::unpublished_after(known.clone(), broke),
-        };
-        assert_eq!(collector.background.newest(), [Some(known.clone())]);
-        let broke = read_after_breaking(&mut collector, |time| ran_entries(&known, time));
-        every_metric_has_an_entry(&collector, &broke);
-        // Which the plugin's own series speaks for, the value it gave before too.
-        assert_eq!(
-            error_of(&broke, "command.value", &["load"]),
-            Some(FAILED_UNEXPECTEDLY)
-        );
-        let of = |name: &str| name.to_string();
-        assert_eq!(
-            read_values(&broke)[..3],
-            [
-                (of("command.status"), json!(UNKNOWN)),
-                (of("command.ok"), json!(false)),
-                (of("command.message"), json!(FAILED_UNEXPECTEDLY)),
-            ]
-        );
-    }
-
-    /// Each entry's metric and what it says, whenever it was read.
-    fn read_values(read: &[Entry]) -> Vec<(String, Value)> {
-        read.iter()
-            .map(|entry| {
-                let value = match &entry.reading {
-                    maxnines_protocol::entries::Reading::Value(value) => json!(value),
-                    _ => Value::Null,
-                };
-                (entry.metric.clone(), value)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_plugin_the_config_does_not_define_says_so_once_an_interval() {
-        let names = vec!["gone".to_string()];
-        let interval = Duration::from_secs(3600);
-        let mut collector = CommandCollector::new(names, &CheckCommands::new(), interval).unwrap();
-        let read = read_once(&mut collector);
-        assert!(!read.is_empty());
-        let said: Vec<(&str, &[String])> = read
-            .iter()
-            .map(|entry| (entry.metric.as_str(), entry.series.as_slice()))
-            .collect();
-        let gone = ["gone".to_string()];
-        assert_eq!(
-            said,
-            [
-                ("command.status", &gone[..]),
-                ("command.ok", &gone[..]),
-                ("command.message", &gone[..]),
-                ("command.value", &gone[..]),
-            ]
-        );
-        assert_eq!(
-            read[3].reading,
-            maxnines_protocol::entries::Reading::Error(NOT_DEFINED.to_string())
-        );
+    fn a_plugin_the_config_does_not_define_cannot_be_read() {
+        let mut collector = running_nothing();
+        let error = try_read_now(&mut collector, time()).unwrap_err();
+        assert_eq!(error.to_string(), NOT_DEFINED);
+        assert_eq!(collector.series(), ["load"]);
     }
 
     #[test]
@@ -575,15 +468,7 @@ mod tests {
             values: BTreeMap::from([("/".to_string(), 2048.0)]),
             failed: false,
         };
-        let gone = Ran {
-            name: "gone".to_string(),
-            outcome: Outcome::problem(NOT_DEFINED),
-        };
-        let disk = Ran {
-            name: "disk".to_string(),
-            outcome: worked,
-        };
-        let entries = entries_of(&[disk, gone]);
+        let entries = entries_of(&[("disk".to_string(), worked)]);
         let of = |name: &str| name.to_string();
         assert_eq!(
             said(&entries),
@@ -592,10 +477,6 @@ mod tests {
                 (of("command.ok[disk]"), json!(true)),
                 (of("command.message[disk]"), json!("DISK OK")),
                 (of("command.value[disk, /]"), json!(2048.0)),
-                (of("command.status[gone]"), json!(3)),
-                (of("command.ok[gone]"), json!(false)),
-                (of("command.message[gone]"), json!(NOT_DEFINED)),
-                (of("command.value[gone]"), json!({ "error": NOT_DEFINED })),
             ]
         );
         every_metric_has_an_entry(&collector, &entries);
@@ -610,17 +491,14 @@ mod tests {
         let of = |name: &str| name.to_string();
         let (_, values) = parse_output("LOAD OK | ' '=1");
         assert_eq!(values, BTreeMap::from([(" ".to_string(), 1.0)]));
-        let worked = |values| Ran {
-            name: "load".to_string(),
-            outcome: Outcome {
-                status: OK,
-                message: "LOAD OK".to_string(),
-                values,
-                failed: false,
-            },
+        let worked = |values| Outcome {
+            status: OK,
+            message: "LOAD OK".to_string(),
+            values,
+            failed: false,
         };
         assert_eq!(
-            said(&ran_entries(&worked(values), time())),
+            said(&ran("load", &worked(values), time())),
             [
                 (of("command.status[load]"), json!(0)),
                 (of("command.ok[load]"), json!(true)),
@@ -631,15 +509,9 @@ mod tests {
         // Beside one that can, the plugin says nothing of its values itself.
         let values = BTreeMap::from([(" ".to_string(), 1.0), ("load1".to_string(), 0.5)]);
         assert_eq!(
-            said(&ran_entries(&worked(values), time()))[3..],
+            said(&ran("load", &worked(values), time()))[3..],
             [(of("command.value[load, load1]"), json!(0.5))]
         );
-    }
-
-    #[test]
-    fn running_no_plugins_says_nothing() {
-        let mut collector = running_nothing();
-        assert_eq!(collector.read(time()).unwrap(), []);
     }
 
     fn command(command: &[&str]) -> CheckCommand {

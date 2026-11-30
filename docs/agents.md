@@ -79,8 +79,8 @@ When what an agent's sent changes, it changes only what's different: a collector
 whose settings are the same carries on with what it holds, such as connections and
 running totals, and each database a template reads keeps its connection, what
 discovery found, and the totals of each query that's the same. A changed interval
-starts again only the collectors that run on it, such as checks, services, files and
-metrics pages, and reading keeps to its schedule while collectors come and go.
+changes when each collector reads, and only checks are built again, as a check never
+runs more often than the interval.
 
 ### Built-in rules
 
@@ -115,11 +115,13 @@ the [operating system](collectors-operating-system.md), [containers](collectors-
 [Apache](collectors-apache.md), [nginx](collectors-nginx.md) and [PHP-FPM](collectors-php-fpm.md).
 
 Every 5 seconds, an agent sends the server what it has read since it last sent, and
-nothing when it has read nothing. Collectors such as CPU, memory and disk read each
-time the interval the host's config rules set comes round. Those that run things on their
-own schedules, such as checks, services, metrics pages and templates' queries, hand
-over whatever they've finished. Each reading says when it was read, and each is sent
-once. A metric that couldn't be read is sent with why, in place of a value.
+nothing when it has read nothing. Each collector reads on its own, so a slow one
+never holds up the others: most each time the interval the host's config rules set
+comes round, and some less often, such as SMART, RAID and updates. Each item a
+collector watches, such as one check, service, file or metrics page, reads apart from
+the others. Each reading says when it was read, and each is sent once. A metric that
+couldn't be read, because reading failed or took too long, is sent with why, in place
+of a value.
 
 The server says when it has kept what was sent. Whatever it hasn't said it has after
 a minute is sent again, and whatever's waiting when the connection goes is sent once

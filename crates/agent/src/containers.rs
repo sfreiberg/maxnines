@@ -28,8 +28,8 @@ use maxnines_protocol::descriptions::{Description, names_of};
 use maxnines_protocol::entries::Entry;
 use tracing::warn;
 
-use crate::background::{Background, Missed};
 use crate::collector::Collector;
+use maxnines_collectors::{Reading, Schedule};
 
 /// No host needs more than this many charted, and each one is its own series.
 const MAX_CONTAINERS: usize = 64;
@@ -46,9 +46,14 @@ const ROUND_LIMIT: Duration = Duration::from_secs(3 * TIMEOUT_SECS);
 /// first when it names a socket.
 const SOCKETS: [&str; 2] = ["/var/run/docker.sock", "/run/podman/podman.sock"];
 
+/// Every container Docker or Podman runs, read on the interval.
 pub struct ContainerCollector {
-    /// What each round read, or why it couldn't.
-    background: Background<Round>,
+    socket: Option<String>,
+    /// What was last logged of why containers couldn't be read, so it's said once.
+    complained: Arc<Mutex<Option<String>>>,
+    /// Each container's CPU time and the host's when last read, to measure use
+    /// from one read to the next.
+    cpu: HashMap<String, (u64, u64)>,
 }
 
 /// What one round read: each container, or why none could be read.
@@ -82,62 +87,43 @@ struct Container {
 }
 
 impl ContainerCollector {
-    pub fn new(interval: Duration) -> Result<Self> {
-        let socket = find_socket(std::env::var("DOCKER_HOST").ok().as_deref());
-        let complained = Arc::new(Mutex::new(None::<String>));
-        // Each container's CPU time and the host's when last read, to measure use
-        // from one read to the next.
-        let mut cpu = HashMap::new();
-        let mut background = Background::new();
-        let told = complained.clone();
-        let round = move || {
-            let socket = socket.clone();
-            let complained = complained.clone();
-            async move {
-                let read = match &socket {
-                    Some(socket) => read_all(socket).await,
-                    None => Err(anyhow!(
-                        "found no Docker or Podman socket at {}",
-                        SOCKETS.join(" or ")
-                    )),
-                };
-                match read {
-                    Ok(containers) => {
-                        *complained.lock().unwrap_or_else(PoisonError::into_inner) = None;
-                        Ok(containers)
-                    }
-                    Err(error) => {
-                        let error = format!("{error:#}");
-                        complain(&complained, error.clone());
-                        Err(error)
-                    }
-                }
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            socket: find_socket(std::env::var("DOCKER_HOST").ok().as_deref()),
+            complained: Arc::default(),
+            cpu: HashMap::new(),
+        })
+    }
+
+    /// Each container as it is now, with its CPU use since the last read.
+    async fn round(&mut self) -> Round {
+        let read = match &self.socket {
+            Some(socket) => read_all(socket).await,
+            None => Err(anyhow!(
+                "found no Docker or Podman socket at {}",
+                SOCKETS.join(" or ")
+            )),
+        };
+        let mut containers = match read {
+            Ok(containers) => {
+                *self
+                    .complained
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
+                containers
+            }
+            Err(error) => {
+                let error = format!("{error:#}");
+                complain(&self.complained, error.clone());
+                return Err(unreadable(&error));
             }
         };
-        let settle = move |read: Result<Round, Missed>| {
-            let read = read.unwrap_or_else(|missed| {
-                let error = missed.why(ROUND_LIMIT);
-                // A panic is in the log already.
-                if missed == Missed::OutOfTime {
-                    complain(&told, error.clone());
-                }
-                Err(error)
-            });
-            let mut seen = HashMap::new();
-            let settled = match read {
-                Ok(mut containers) => {
-                    for container in &mut containers {
-                        settle_cpu(container, &cpu, &mut seen);
-                    }
-                    Ok(containers)
-                }
-                Err(error) => Err(unreadable(&error)),
-            };
-            cpu = seen;
-            settled
-        };
-        background.repeat(interval, Some(ROUND_LIMIT), round, settle)?;
-        Ok(Self { background })
+        let mut seen = HashMap::new();
+        for container in &mut containers {
+            settle_cpu(container, &self.cpu, &mut seen);
+        }
+        self.cpu = seen;
+        Ok(containers)
     }
 }
 
@@ -150,19 +136,12 @@ impl Collector for ContainerCollector {
         &CONTAINER
     }
 
-    fn reads_on_its_own(&self) -> bool {
-        true
+    fn schedule(&self) -> Schedule {
+        Schedule::INTERVAL.limit(ROUND_LIMIT)
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        // A round that ran out of time or panicked is published as why, which is
-        // also what's said of one that panicked as it was settled, when nothing
-        // was published.
-        Ok(self
-            .background
-            .read_or(container_entries, |_, missed, time| {
-                container_entries(&Err(unreadable(&missed.why(ROUND_LIMIT))), time)
-            }))
+    fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
+        Box::pin(async move { Ok(container_entries(&self.round().await, time)) })
     }
 }
 
@@ -404,12 +383,10 @@ mod tests {
         ContainerMemoryStats, ContainerNetworkStats, ContainerState, Health,
     };
 
-    use maxnines_collectors::entries::testing::{every_metric_has_an_entry, said, time};
+    use maxnines_collectors::entries::testing::{every_metric_has_an_entry, read_now, said, time};
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::background::FAILED_UNEXPECTEDLY;
-    use crate::background::testing::read_once;
 
     /// So none is described and never read, or read under a name nothing describes.
     #[test]
@@ -606,8 +583,8 @@ mod tests {
             &CONTAINER
         }
 
-        fn read(&mut self, _: DateTime<Utc>) -> Result<Vec<Entry>> {
-            Ok(Vec::new())
+        fn read(&mut self, _: DateTime<Utc>) -> Reading<'_> {
+            Box::pin(async { Ok(Vec::new()) })
         }
     }
 
@@ -701,52 +678,6 @@ mod tests {
             assert!(!name.contains('['), "{name}");
             assert_eq!(value, json!({ "error": why }), "{name}");
         }
-
-        // Which is handed over once.
-        let mut collector = ContainerCollector {
-            background: Background::holding([round]),
-        };
-        assert_eq!(read_once(&mut collector).len(), CONTAINER_METRICS.len());
-    }
-
-    /// Nothing was published for it, so what's kept is the round before's, which
-    /// isn't said again as if it had been read.
-    #[test]
-    fn a_round_that_panicked_as_it_was_settled_is_the_error_of_every_metric() {
-        let before = Ok(vec![Container {
-            name: "web".to_string(),
-            up: Some(true),
-            ..Container::default()
-        }]);
-        let mut collector = ContainerCollector {
-            background: Background::unpublished(before.clone()),
-        };
-        assert_eq!(collector.background.newest(), [Some(before)]);
-        let read = read_once(&mut collector);
-        every_metric_has_an_entry(&collector, &read);
-        let why = format!("Containers couldn't be read: {FAILED_UNEXPECTEDLY}");
-        for entry in &read {
-            assert_eq!(entry.series, [""; 0], "{}", entry.metric);
-            assert_eq!(
-                entry.reading,
-                maxnines_protocol::entries::Reading::Error(why.clone()),
-                "{}",
-                entry.metric
-            );
-        }
-    }
-
-    #[test]
-    fn a_round_of_containers_is_handed_over_once() {
-        let round = Ok(vec![Container {
-            name: "web".to_string(),
-            up: Some(true),
-            ..Container::default()
-        }]);
-        let mut collector = ContainerCollector {
-            background: Background::holding([round]),
-        };
-        assert_eq!(read_once(&mut collector).len(), CONTAINER_METRICS.len());
     }
 
     #[test]
@@ -795,11 +726,22 @@ mod tests {
         }
     }
 
+    /// With no Docker or Podman, every metric says so.
     #[test]
-    fn nothing_is_reported_until_containers_have_been_read() {
-        let mut collector = ContainerCollector::new(Duration::from_secs(3600)).unwrap();
-        assert_eq!(collector.name(), "containers");
-        assert_eq!(collector.read(time()).unwrap(), []);
+    fn a_host_without_docker_says_why_on_every_metric() {
+        let mut collector = ContainerCollector {
+            socket: None,
+            complained: Arc::default(),
+            cpu: HashMap::new(),
+        };
+        let read = read_now(&mut collector, time());
+        every_metric_has_an_entry(&collector, &read);
+        assert!(
+            read.iter().all(|entry| matches!(
+                entry.reading,
+                maxnines_protocol::entries::Reading::Error(_)
+            ))
+        );
     }
 
     #[test]

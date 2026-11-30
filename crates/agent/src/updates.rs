@@ -23,10 +23,10 @@ use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 use serde_json::Value;
 
-use crate::background::Background;
 use crate::collector::Collector;
 #[cfg(unix)]
 use crate::programs::Ran;
+use maxnines_collectors::{Reading, Schedule};
 
 /// Updates arrive a few times a day at most, and asking is slow.
 const EVERY: Duration = Duration::from_secs(60 * 60);
@@ -37,23 +37,12 @@ const ROUND_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// How long one program run gets.
 const RUN_LIMIT: Duration = Duration::from_secs(5 * 60);
 
-pub struct UpdatesCollector {
-    /// What the newest look that finished found, kept through looks that didn't.
-    background: Background<Option<Found>>,
-}
+/// What updates are waiting, from the system's package manager, every [`EVERY`].
+pub struct UpdatesCollector;
 
 impl UpdatesCollector {
     pub fn new() -> Result<Self> {
-        let mut background = Background::new();
-        let mut last = None;
-        background.repeat_from(FIRST_WITHIN, EVERY, Some(ROUND_LIMIT), read, move |found| {
-            // Out of time, or panicked: what was known still stands.
-            if let Ok(found) = found {
-                last = Some(found);
-            }
-            last.clone()
-        })?;
-        Ok(Self { background })
+        Ok(Self)
     }
 }
 
@@ -66,27 +55,17 @@ impl Collector for UpdatesCollector {
         &UPDATES
     }
 
-    fn reads_on_its_own(&self) -> bool {
-        true
+    fn schedule(&self) -> Schedule {
+        Schedule::every(EVERY)
+            .first_within(FIRST_WITHIN)
+            .limit(ROUND_LIMIT)
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        // A look that didn't finish leaves what was known in place for the host's
-        // page, which isn't a reading: the numbers say why there are none.
-        Ok(self.background.read_or(
-            |found, time| {
-                let Some(found) = found else {
-                    return Vec::new();
-                };
-                look_entries(found, Some(found.manager), time)
-            },
-            |known, missed, time| {
-                let why = format!("Updates couldn't be counted: {}", missed.why(ROUND_LIMIT));
-                let asked = known.and_then(Option::as_ref).map(|known| known.manager);
-                let unfinished = Found::problem(asked.unwrap_or_default(), why);
-                look_entries(&unfinished, asked, time)
-            },
-        ))
+    fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
+        Box::pin(async move {
+            let found = read().await;
+            Ok(look_entries(&found, Some(found.manager), time))
+        })
     }
 }
 
@@ -950,17 +929,12 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::background::testing::read_once;
-    use crate::background::{FAILED_UNEXPECTEDLY, Missed};
-    use maxnines_protocol::entries::Reading;
 
     const UPDATES_METRICS: [&str; 7] = maxnines_protocol::descriptions::names_of(&UPDATES);
 
     /// A collector that never asks a package manager anything.
     fn asking_nothing() -> UpdatesCollector {
-        UpdatesCollector {
-            background: Background::new(),
-        }
+        UpdatesCollector
     }
 
     /// What a look that found this says.
@@ -1061,46 +1035,6 @@ mod tests {
         assert_eq!(Found::problem("", "no").manager, "");
     }
 
-    /// The look before said this system's package manager isn't known, which is
-    /// still so, where a first look that never finished has said nothing.
-    #[test]
-    fn a_look_that_did_not_finish_where_the_manager_is_not_known_is_one_error() {
-        let known = Found::problem("", "Updates aren't read on this system");
-        let mut collector = UpdatesCollector {
-            background: Background::missing(Some(known), Missed::OutOfTime),
-        };
-        let read = read_once(&mut collector);
-        every_metric_has_an_entry(&collector, &read);
-        let failed: Vec<&str> = read
-            .iter()
-            .filter(|entry| matches!(entry.reading, Reading::Error(_)))
-            .map(|entry| entry.metric.as_str())
-            .collect();
-        assert_eq!(failed, ["updates.pending"]);
-    }
-
-    /// Nothing is known yet, not even what would be asked, so no number can be
-    /// said not to be this system's.
-    #[test]
-    fn a_first_look_that_did_not_finish_is_an_error_on_every_number() {
-        let mut collector = UpdatesCollector {
-            background: Background::missing(None, Missed::OutOfTime),
-        };
-        let read = read_once(&mut collector);
-        every_metric_has_an_entry(&collector, &read);
-        let why = format!(
-            "Updates couldn't be counted: it didn't finish within {} seconds",
-            ROUND_LIMIT.as_secs()
-        );
-        for entry in &read {
-            let expected = match UPDATES_NUMBERS.contains(&entry.metric.as_str()) {
-                true => Reading::Error(why.clone()),
-                false => Reading::Nothing,
-            };
-            assert_eq!(entry.reading, expected, "{}", entry.metric);
-        }
-    }
-
     /// So none is described and never read, or read under a name nothing describes.
     #[test]
     fn every_metric_a_look_says_is_one_it_describes() {
@@ -1121,47 +1055,6 @@ mod tests {
             .filter(|metric| !UPDATES_NUMBERS.contains(metric))
             .collect();
         assert_eq!(text, ["updates.manager", "updates.note"]);
-    }
-
-    #[test]
-    fn a_look_at_the_updates_is_handed_over_once() {
-        let look = Found::problem("apt", "apt-get couldn't be run");
-        let mut collector = UpdatesCollector {
-            background: Background::holding([Some(look)]),
-        };
-        assert_eq!(read_once(&mut collector).len(), UPDATES_METRICS.len());
-    }
-
-    /// What was known stays for the host's page, but it isn't a count of the
-    /// updates there are now.
-    #[test]
-    fn a_look_that_did_not_finish_is_an_error_on_the_numbers_and_not_what_was_known() {
-        let known = Found {
-            manager: "pacman",
-            pending: Some(4),
-            ..Found::default()
-        };
-        let mut collector = UpdatesCollector {
-            background: Background::missing(Some(known), Missed::Panicked),
-        };
-        let read = read_once(&mut collector);
-        let why = format!("Updates couldn't be counted: {FAILED_UNEXPECTEDLY}");
-        for entry in &read {
-            // pacman has no count of security updates or vulnerable packages.
-            let said = numbers_of(Some("pacman")).contains(&entry.metric.as_str());
-            assert_eq!(numbers_of(Some("pacman")).len(), 3);
-            let failed = entry.reading == Reading::Error(why.clone());
-            assert_eq!(failed, said, "{}", entry.metric);
-            // What was known isn't said again as if it were read now.
-            if entry.metric != "updates.manager" {
-                assert!(
-                    !matches!(entry.reading, Reading::Value(_)),
-                    "{}",
-                    entry.metric
-                );
-            }
-        }
-        every_metric_has_an_entry(&collector, &read);
     }
 
     #[test]
@@ -1220,12 +1113,6 @@ mod tests {
             ]
         );
         every_metric_has_an_entry(&collector, &entries);
-    }
-
-    #[test]
-    fn a_collector_that_has_not_looked_yet_has_no_entries() {
-        let mut collector = UpdatesCollector::new().unwrap();
-        assert_eq!(collector.read(time()).unwrap(), []);
     }
 
     /// What a package manager printed, as captured on a real system by

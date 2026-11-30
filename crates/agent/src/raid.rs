@@ -21,8 +21,8 @@ use maxnines_protocol::descriptions::{Description, names_of};
 use maxnines_protocol::entries::{Entry, EntryValue};
 use serde::Deserialize;
 
-use crate::background::{Background, Missed};
 use crate::collector::Collector;
+use maxnines_collectors::{Reading, Schedule};
 
 /// An array going wrong is worth knowing about within a minute or two.
 #[cfg(not(windows))]
@@ -43,17 +43,12 @@ const RUN_LIMIT: Duration = Duration::from_secs(60);
 const ROUND_LIMIT: Duration = Duration::from_secs(3 * 60);
 const _: () = assert!(ROUND_LIMIT.as_secs() > 2 * RUN_LIMIT.as_secs());
 
-pub struct RaidCollector {
-    background: Background<Found>,
-}
+/// Every RAID array and ZFS pool, every [`EVERY`].
+pub struct RaidCollector;
 
 impl RaidCollector {
     pub fn new() -> Result<Self> {
-        let mut background = Background::new();
-        background.repeat_from(FIRST_WITHIN, EVERY, Some(ROUND_LIMIT), read, |found| {
-            found.unwrap_or_else(Found::unfinished)
-        })?;
-        Ok(Self { background })
+        Ok(Self)
     }
 }
 
@@ -66,16 +61,14 @@ impl Collector for RaidCollector {
         &RAID
     }
 
-    fn reads_on_its_own(&self) -> bool {
-        true
+    fn schedule(&self) -> Schedule {
+        Schedule::every(EVERY)
+            .first_within(FIRST_WITHIN)
+            .limit(ROUND_LIMIT)
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        // A look that didn't finish is published as that problem, which is also
-        // what's said of one that panicked as it was published, when nothing was.
-        Ok(self.background.read_or(found_entries, |_, missed, time| {
-            found_entries(&Found::unfinished(missed), time)
-        }))
+    fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
+        Box::pin(async move { Ok(found_entries(&read().await, time)) })
     }
 }
 
@@ -162,8 +155,6 @@ enum Unread {
     Arrays,
     /// What only ZFS says: zpool couldn't be asked.
     Pools,
-    /// Both, as nothing says which.
-    Everything,
 }
 
 /// What one look found: each array, and what couldn't be read, by what it was
@@ -178,23 +169,6 @@ enum Unread {
 struct Found {
     arrays: Vec<Array>,
     problems: Vec<(&'static str, Unread, String)>,
-}
-
-impl Found {
-    /// A look that ran out of time or panicked. What an earlier look found isn't
-    /// repeated: an array whose state can't be read now may be the one failing, as
-    /// a pool whose devices stopped answering holds zpool up, and repeating how it
-    /// last was would hide that.
-    fn unfinished(missed: Missed) -> Self {
-        let problem = format!(
-            "RAID arrays and ZFS pools couldn't be looked at: {}",
-            missed.why(ROUND_LIMIT)
-        );
-        Self {
-            arrays: Vec::new(),
-            problems: vec![("raid", Unread::Everything, problem)],
-        }
-    }
 }
 
 /// One md array, ZFS pool, Storage Spaces virtual disk or AppleRAID set.
@@ -1285,7 +1259,6 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::background::testing::read_once;
 
     /// So none is described and never read, or read under a name nothing describes.
     #[test]
@@ -1296,9 +1269,7 @@ mod tests {
 
     /// A collector that never looks at anything.
     fn looking_at_nothing() -> RaidCollector {
-        RaidCollector {
-            background: Background::new(),
-        }
+        RaidCollector
     }
 
     #[test]
@@ -1399,36 +1370,6 @@ mod tests {
                 .all(|(name, value)| !name.contains('[') && value.is_null())
         );
         every_metric_has_an_entry(&collector, &none);
-    }
-
-    #[test]
-    fn a_look_at_the_arrays_is_handed_over_once() {
-        let mut collector = RaidCollector {
-            background: Background::holding([Found::default()]),
-        };
-        assert_eq!(read_once(&mut collector).len(), RAID_METRICS.len());
-
-        let mut waiting = RaidCollector::new().unwrap();
-        assert_eq!(waiting.read(time()).unwrap(), []);
-    }
-
-    /// Nothing was published for it, so what's kept is the look before's, which
-    /// isn't said again as if it had been read.
-    #[test]
-    fn a_look_that_panicked_as_it_was_published_is_the_error_of_every_metric() {
-        let mut collector = RaidCollector {
-            background: Background::unpublished(Found::default()),
-        };
-        let read = read_once(&mut collector);
-        every_metric_has_an_entry(&collector, &read);
-        assert_eq!(read.len(), RAID_METRICS.len());
-        for entry in &read {
-            assert_eq!(entry.series, [""; 0], "{}", entry.metric);
-            let maxnines_protocol::entries::Reading::Error(why) = &entry.reading else {
-                panic!("{}: {:?}", entry.metric, entry.reading);
-            };
-            assert!(why.contains("failed unexpectedly"), "{why}");
-        }
     }
 
     #[test]
@@ -1535,15 +1476,6 @@ mod tests {
             };
             assert_eq!(value, expected, "{name}");
             assert!(!name.contains('['), "{name}");
-        }
-
-        // A look that didn't finish could have read anything.
-        let entries = found_entries(&Found::unfinished(Missed::Panicked), time());
-        every_metric_has_an_entry(&collector, &entries);
-        assert_eq!(entries.len(), RAID_METRICS.len());
-        for (name, value) in said(&entries) {
-            assert!(!name.contains('['), "{name}");
-            assert!(value["error"].is_string(), "{name}: {value}");
         }
     }
 
@@ -2548,22 +2480,5 @@ Device Node:          disk4
         let pools = parse_zpool(suspended, "", after_capture());
         assert!(pools[0].failed && !pools[0].degraded);
         assert_eq!(pools[0].state, "SUSPENDED");
-    }
-
-    /// Repeating how arrays were before a look that didn't finish would hide one
-    /// failing, so it's a problem instead.
-    #[test]
-    fn a_look_that_doesnt_finish_is_a_problem_and_no_arrays() {
-        let found = Found::unfinished(Missed::OutOfTime);
-        assert_eq!(found.arrays, []);
-        assert_eq!(found.problems.len(), 1);
-        let (asked, _, problem) = &found.problems[0];
-        assert_eq!(*asked, "raid");
-        assert!(problem.contains("didn't finish within 180 seconds"));
-        // One that panicked says so instead, rather than blaming the time.
-        let found = Found::unfinished(Missed::Panicked);
-        let problem = &found.problems[0].2;
-        assert!(problem.contains("failed unexpectedly"), "{problem}");
-        assert!(!problem.contains("seconds"), "{problem}");
     }
 }

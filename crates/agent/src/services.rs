@@ -5,15 +5,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
 use chrono::{DateTime, Utc};
 use maxnines_collectors::descriptions::SERVICE;
 use maxnines_collectors::entries::Entries;
 use maxnines_protocol::descriptions::{Description, names_of};
 use maxnines_protocol::entries::Entry;
 
-use crate::background::{Background, FAILED_UNEXPECTEDLY};
 use crate::collector::Collector;
+use maxnines_collectors::{Reading, Schedule};
 
 /// A service manager can stall, but it answers quickly when it's healthy.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -24,50 +23,21 @@ const UNKNOWN: &str = "unknown";
 #[cfg(any(unix, windows))]
 const NOT_ASKED: &str = "couldn't ask the service manager";
 
+/// One watched service, asked about on the interval under its own name.
 pub struct ServiceCollector {
-    background: Background<Answer>,
-}
-
-/// What was said of one service, by its name.
-#[derive(Debug, Clone, PartialEq)]
-struct Answer {
-    name: String,
-    status: Status,
+    watched: Arc<Watched>,
 }
 
 impl ServiceCollector {
-    pub fn new(names: Vec<String>, interval: Duration) -> Result<Self> {
-        let mut background = Background::new();
-        for name in names {
-            let answer = |status| Answer {
-                name: name.clone(),
-                status,
-            };
-            let late = answer(Status::unknown("timed out"));
-            let broke = answer(Status::unknown(FAILED_UNEXPECTEDLY));
-            let watched = Arc::new(Watched::new(name));
-            let reported = watched.clone();
-            let panicked = broke.clone();
-            background.repeat_one(
-                interval,
-                Some(TIMEOUT),
-                move || {
-                    let watched = watched.clone();
-                    async move { query(&watched).await }
-                },
-                move |found| {
-                    found.map_or_else(
-                        |missed| missed.pick(&late, &broke),
-                        |status| Answer {
-                            name: reported.name.clone(),
-                            status,
-                        },
-                    )
-                },
-                panicked,
-            )?;
-        }
-        Ok(Self { background })
+    /// One for each name.
+    pub fn each(names: Vec<String>) -> Vec<Box<dyn Collector>> {
+        names
+            .into_iter()
+            .map(|name| {
+                let watched = Arc::new(Watched::new(name));
+                Box::new(Self { watched }) as Box<dyn Collector>
+            })
+            .collect()
     }
 }
 
@@ -80,20 +50,27 @@ impl Collector for ServiceCollector {
         &SERVICE
     }
 
-    fn reads_on_its_own(&self) -> bool {
-        true
+    fn series(&self) -> Vec<String> {
+        vec![self.watched.name.clone()]
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(self.background.read(answer_entries))
+    fn schedule(&self) -> Schedule {
+        Schedule::INTERVAL.limit(TIMEOUT)
+    }
+
+    fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
+        Box::pin(async move {
+            let status = query(&self.watched).await;
+            Ok(answer_entries(&self.watched.name, &status, time))
+        })
     }
 }
 
 /// What was said of one service, under its own name only, as each is asked about
 /// apart from the others.
-fn answer_entries(answer: &Answer, time: DateTime<Utc>) -> Vec<Entry> {
+fn answer_entries(name: &str, status: &Status, time: DateTime<Utc>) -> Vec<Entry> {
     let mut entries = Entries::at(time, &SERVICE);
-    let (name, status) = ([answer.name.as_str()], &answer.status);
+    let name = [name];
     // One that couldn't be asked about has why as its state, which is the error
     // of both. It says nothing about whether it's running, so an alert on it
     // holds its state.
@@ -332,33 +309,28 @@ async fn query(_watched: &Watched) -> Status {
 
 #[cfg(test)]
 mod tests {
-    use maxnines_collectors::entries::testing::{
-        every_entry_is_for_its_metrics, every_metric_has_an_entry, said, time,
-    };
+    use maxnines_collectors::entries::testing::{every_metric_has_an_entry, said, time};
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::background::testing::{
-        each_is_for_a_series, error_of, read_after_breaking, read_once,
-    };
+    use crate::running::testing::each_is_for_a_series;
 
-    /// Watching nothing, so nothing is asked of the service manager.
+    /// Watching one service, which nothing here asks about.
     fn watching_nothing() -> ServiceCollector {
-        ServiceCollector::new(Vec::new(), Duration::from_secs(3600)).unwrap()
-    }
-
-    fn report(name: &str, status: Status) -> Answer {
-        Answer {
-            name: name.to_string(),
-            status,
+        ServiceCollector {
+            watched: Arc::new(Watched::new("nginx".to_string())),
         }
     }
 
+    fn report(name: &str, status: Status) -> (String, Status) {
+        (name.to_string(), status)
+    }
+
     /// What each of these answers says.
-    fn entries_of(answers: &[Answer]) -> Vec<Entry> {
+    fn entries_of(answers: &[(String, Status)]) -> Vec<Entry> {
         answers
             .iter()
-            .flat_map(|answer| answer_entries(answer, time()))
+            .flat_map(|(name, status)| answer_entries(name, status, time()))
             .collect()
     }
 
@@ -398,44 +370,6 @@ mod tests {
     }
 
     #[test]
-    fn each_services_answer_is_its_own_and_handed_over_once() {
-        let mut collector = ServiceCollector {
-            background: Background::holding([
-                report("nginx", Status::running("active")),
-                report("sshd", Status::unknown(NOT_ASKED)),
-            ]),
-        };
-        let read = read_once(&mut collector);
-        assert_eq!(read.len(), 4);
-        each_is_for_a_series(&read);
-        every_entry_is_for_its_metrics(&collector, &read);
-        let series: Vec<&str> = read.iter().map(|entry| entry.series[0].as_str()).collect();
-        assert_eq!(series, ["nginx", "nginx", "sshd", "sshd"]);
-    }
-
-    /// Nothing was published for it, so the service's row is still the answer
-    /// before's, which is handed over too if it hadn't been.
-    #[test]
-    fn an_answer_that_panics_as_it_is_published_is_an_error_on_the_services_metrics() {
-        let known = report("nginx", Status::running("active"));
-        let broke = report("nginx", Status::unknown(FAILED_UNEXPECTEDLY));
-        let mut collector = ServiceCollector {
-            background: Background::unpublished_after(known.clone(), broke),
-        };
-        assert_eq!(collector.background.newest(), [Some(known.clone())]);
-        let broke = read_after_breaking(&mut collector, |time| answer_entries(&known, time));
-        every_entry_is_for_its_metrics(&collector, &broke);
-        assert_eq!(broke.len(), SERVICE_METRICS.len());
-        for metric in SERVICE_METRICS {
-            assert_eq!(
-                error_of(&broke, metric, &["nginx"]),
-                Some(FAILED_UNEXPECTEDLY),
-                "{metric}"
-            );
-        }
-    }
-
-    #[test]
     fn what_a_report_says_becomes_entries() {
         let entries = entries_of(&[
             report("nginx", Status::running("active")),
@@ -456,12 +390,6 @@ mod tests {
                 ),
             ]
         );
-    }
-
-    #[test]
-    fn watching_no_services_says_nothing() {
-        let mut collector = watching_nothing();
-        assert_eq!(collector.read(time()).unwrap(), []);
     }
 
     async fn query_named(name: &str) -> Status {

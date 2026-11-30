@@ -20,14 +20,13 @@
 //! has published since Windows 10 1607 and Server 2016: how many time sources it's
 //! using, and how far the clock is from them.
 
-use anyhow::Result;
 use chrono::{DateTime, Utc};
 use maxnines_protocol::descriptions::{Description, Unit};
 use maxnines_protocol::entries::{Entry, EntryValue, Reading as Said};
 use serde_json::Number;
 
-use crate::Collector;
 use crate::entries::Entries;
+use crate::{Blocking, Collector};
 
 /// One reading of the clock's sync. A number left out isn't known on this system.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -150,19 +149,24 @@ fn from_windows(service: Service, sources: Option<f64>, offset_micros: Option<f6
     }
 }
 
-pub struct TimeSyncCollector {
+/// What the system's clock says of how well it's kept, read on the blocking pool.
+pub struct TimeSyncCollector(Blocking<Clock>);
+
+impl TimeSyncCollector {
+    pub fn new() -> Self {
+        Self(Blocking::new(Clock {
+            #[cfg(windows)]
+            counters: windows::Counters::new(),
+        }))
+    }
+}
+
+struct Clock {
     #[cfg(windows)]
     counters: windows::Counters,
 }
 
-impl TimeSyncCollector {
-    pub fn new() -> Self {
-        Self {
-            #[cfg(windows)]
-            counters: windows::Counters::new(),
-        }
-    }
-
+impl Clock {
     fn look(&mut self) -> Reading {
         #[cfg(unix)]
         {
@@ -195,8 +199,14 @@ impl Collector for TimeSyncCollector {
         METRICS.iter().map(|metric| metric.to_string()).collect()
     }
 
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(clock_entries(&self.look(), time, &METRICS))
+    fn read(&mut self, time: DateTime<Utc>) -> crate::Reading<'_> {
+        Box::pin(async move {
+            Ok(clock_entries(
+                &self.0.run(Clock::look).await?,
+                time,
+                &METRICS,
+            ))
+        })
     }
 }
 
@@ -370,7 +380,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::entries::testing::{every_metric_has_an_entry, said, time};
+    use crate::entries::testing::{every_metric_has_an_entry, read_now, said, time};
 
     fn synced(value: Value) -> (String, Value) {
         ("time_sync.synced".to_string(), value)
@@ -494,7 +504,7 @@ mod tests {
     #[test]
     fn what_this_hosts_clock_really_says_becomes_entries_for_its_metrics() {
         let mut collector = TimeSyncCollector::new();
-        let entries = collector.read(time()).unwrap();
+        let entries = read_now(&mut collector, time());
         every_metric_has_an_entry(&collector, &entries);
     }
 
@@ -676,7 +686,11 @@ mod tests {
 
     #[test]
     fn this_host_says_how_its_clock_is_kept() {
-        let reading = TimeSyncCollector::new().look();
+        let mut clock = Clock {
+            #[cfg(windows)]
+            counters: windows::Counters::new(),
+        };
+        let reading = clock.look();
         #[cfg(unix)]
         {
             assert_eq!(reading.problem, None);

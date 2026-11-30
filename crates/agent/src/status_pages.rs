@@ -20,14 +20,13 @@ use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::{Entry, EntryValue};
 use serde_json::{Map, Value};
 
-use crate::background::{Background, FAILED_UNEXPECTEDLY, Missed};
 use crate::collector::Collector;
+use maxnines_collectors::Schedule;
 
 /// A status page is a few lines served by the host itself, so anything slower
 /// than this is a server in trouble.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-const TIMED_OUT: &str = "timed out";
 const NOT_APACHE: &str = "the page isn't Apache's machine-readable status page";
 const NOT_NGINX: &str = "the page isn't nginx's stub_status page";
 const NOT_PHP_FPM: &str = "the page isn't PHP-FPM's status page";
@@ -107,12 +106,17 @@ impl Software {
     /// One read of a page, as entries under the page's own name only, as each is
     /// read apart from the others: whether it's up, then each of its metrics, in
     /// the order they're described. A running total is said as the page gave it.
-    fn entries(self, read: &PageRead, time: DateTime<Utc>) -> Vec<Entry> {
+    fn entries(
+        self,
+        label: &str,
+        read: &Result<Reading, String>,
+        time: DateTime<Utc>,
+    ) -> Vec<Entry> {
         let mut entries = Entries::at(time, self.descriptions());
-        let series = [read.label.as_str()];
+        let series = [label];
         // A page that didn't answer is a value of whether it's up, and why is the
         // error of everything it would have said.
-        let (reading, why) = match &read.read {
+        let (reading, why) = match read {
             Ok(reading) => (Some(reading), None),
             Err(why) => (
                 None,
@@ -310,28 +314,14 @@ async fn read_page(page: Arc<Page>) -> Result<Reading, String> {
     }
 }
 
-/// One read of a page, by what it's called on charts: what it said, or why it
-/// said nothing.
-#[derive(Debug, Clone, PartialEq)]
-struct PageRead {
-    label: String,
-    read: Result<Reading, String>,
-}
-
-fn failed(label: &str, error: &str) -> PageRead {
-    PageRead {
-        label: label.to_string(),
-        read: Err(error.to_string()),
-    }
-}
-
+/// One status page, read on the interval under its own label.
 pub struct StatusPageCollector {
-    software: Software,
-    background: Background<PageRead>,
+    page: Arc<Page>,
 }
 
 impl StatusPageCollector {
-    pub fn new(software: Software, urls: Vec<String>, interval: Duration) -> Result<Self> {
+    /// One for each address, or for the usual one when there are none.
+    pub fn each(software: Software, urls: Vec<String>) -> Vec<Box<dyn Collector>> {
         let urls = if urls.is_empty() {
             default_status_page(software.collector())
                 .map(str::to_string)
@@ -340,97 +330,88 @@ impl StatusPageCollector {
         } else {
             urls
         };
-        let mut background = Background::new();
-        for url in urls {
-            let page = Arc::new(Page {
-                software,
-                label: label(&url),
-                url,
-            });
-            let label = page.label.clone();
-            let panicked = failed(&label, FAILED_UNEXPECTEDLY);
-            background.repeat_one(
-                interval,
-                Some(TIMEOUT),
-                move || read_page(page.clone()),
-                move |read| {
-                    let missed = |missed: Missed| missed.pick(&TIMED_OUT, &FAILED_UNEXPECTEDLY);
-                    PageRead {
-                        label: label.clone(),
-                        read: read.unwrap_or_else(|why| Err(missed(why).to_string())),
-                    }
-                },
-                panicked,
-            )?;
-        }
-        Ok(Self {
-            software,
-            background,
-        })
+        urls.into_iter()
+            .map(|url| {
+                let page = Arc::new(Page {
+                    software,
+                    label: label(&url),
+                    url,
+                });
+                Box::new(Self { page }) as Box<dyn Collector>
+            })
+            .collect()
     }
 }
 
 impl Collector for StatusPageCollector {
     fn name(&self) -> &'static str {
-        self.software.collector()
+        self.page.software.collector()
     }
 
     fn descriptions(&self) -> &'static [Description] {
-        self.software.descriptions()
+        self.page.software.descriptions()
     }
 
-    fn reads_on_its_own(&self) -> bool {
-        true
+    fn series(&self) -> Vec<String> {
+        vec![self.page.label.clone()]
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        let software = self.software;
-        Ok(self
-            .background
-            .read(|read, time| software.entries(read, time)))
+    fn schedule(&self) -> Schedule {
+        Schedule::INTERVAL.limit(TIMEOUT)
+    }
+
+    fn read(&mut self, time: DateTime<Utc>) -> maxnines_collectors::Reading<'_> {
+        Box::pin(async move {
+            let read = read_page(self.page.clone()).await;
+            Ok(self.page.software.entries(&self.page.label, &read, time))
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// Why a page that didn't answer in time has nothing, as reading it says.
+    const TIMED_OUT: &str = "timed out";
+
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
-    use std::time::Instant;
 
-    use maxnines_collectors::entries::testing::{
-        every_entry_is_for_its_metrics, every_metric_has_an_entry, said, time,
-    };
+    use maxnines_collectors::entries::testing::{every_metric_has_an_entry, said, time};
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::background::testing::{
-        each_is_for_a_series, error_of, read_after_breaking, read_once,
-    };
 
     /// A collector of one software's pages that reads none, so nothing is asked
     /// for. Made with no addresses, it would ask for the usual one.
     fn reading_nothing(software: Software) -> StatusPageCollector {
         StatusPageCollector {
-            software,
-            background: Background::new(),
+            page: Arc::new(Page {
+                software,
+                url: "http://127.0.0.1:0/".to_string(),
+                label: "nothing".to_string(),
+            }),
         }
     }
 
-    /// What a page said, or why it said nothing.
+    /// What a page said, or why it said nothing, by its label.
+    type PageRead = (String, Result<Reading, String>);
+
     fn page(label: &str, read: Result<Reading, &str>) -> PageRead {
-        PageRead {
-            label: label.to_string(),
-            read: read.map_err(str::to_string),
-        }
+        (label.to_string(), read.map_err(str::to_string))
+    }
+
+    /// What one read of a page says.
+    fn entries_one(software: Software, (label, read): &PageRead) -> Vec<Entry> {
+        software.entries(label, read, time())
     }
 
     /// What each of these reads of one software's pages says.
     fn entries_of(software: Software, reads: &[PageRead]) -> Vec<Entry> {
         reads
             .iter()
-            .flat_map(|read| software.entries(read, time()))
+            .flat_map(|read| entries_one(software, read))
             .collect()
     }
 
@@ -664,64 +645,10 @@ mod tests {
     }
 
     #[test]
-    fn with_no_pages_or_none_read_yet_nothing_is_said() {
-        for software in [Software::Apache, Software::Nginx, Software::PhpFpm] {
-            let mut collector = reading_nothing(software);
-            assert_eq!(collector.read(time()).unwrap(), []);
-        }
-    }
-
-    #[test]
-    fn each_pages_read_is_its_own_and_handed_over_once() {
-        let up = page("a", read_nginx(NGINX));
-        let down = page("b", Err(TIMED_OUT));
-        let mut collector = StatusPageCollector {
-            software: Software::Nginx,
-            background: Background::holding([up, down]),
-        };
-        let read = read_once(&mut collector);
-        assert_eq!(read.len(), 2 * Software::Nginx.descriptions().len());
-        each_is_for_a_series(&read);
-        every_entry_is_for_its_metrics(&collector, &read);
-    }
-
-    /// Nothing was published for it, so the page's row is still the read before's,
-    /// which is handed over too if it hadn't been.
-    #[test]
-    fn a_read_that_panics_as_it_is_published_is_an_error_on_what_the_page_says() {
-        let known = page("a", read_nginx(NGINX));
-        let mut collector = StatusPageCollector {
-            software: Software::Nginx,
-            background: Background::unpublished_after(
-                known.clone(),
-                failed("a", FAILED_UNEXPECTEDLY),
-            ),
-        };
-        assert_eq!(collector.background.newest(), [Some(known.clone())]);
-        let broke =
-            read_after_breaking(&mut collector, |time| Software::Nginx.entries(&known, time));
-        every_metric_has_an_entry(&collector, &broke);
-        assert_eq!(
-            broke[0].reading,
-            maxnines_protocol::entries::Reading::Value(
-                maxnines_protocol::entries::EntryValue::Bool(false)
-            )
-        );
-        for description in &Software::Nginx.descriptions()[1..] {
-            let metric = description.name;
-            assert_eq!(
-                error_of(&broke, metric, &["a"]),
-                Some(FAILED_UNEXPECTEDLY),
-                "{metric}"
-            );
-        }
-    }
-
-    #[test]
     fn what_a_page_says_becomes_entries_of_its_running_totals() {
         let collector = reading_nothing(Software::Nginx);
         // The first read has its totals, as the page gave them.
-        let entries = Software::Nginx.entries(&page("p", read_nginx(NGINX)), time());
+        let entries = entries_one(Software::Nginx, &page("p", read_nginx(NGINX)));
         let of = |name: &str| name.to_string();
         assert_eq!(
             said(&entries),
@@ -737,7 +664,7 @@ mod tests {
             ]
         );
 
-        let entries = Software::Nginx.entries(&page("p", Err(TIMED_OUT)), time());
+        let entries = entries_one(Software::Nginx, &page("p", Err(TIMED_OUT)));
         assert_eq!(said(&entries)[0], (of("nginx.up[p]"), json!(false)));
         assert_eq!(
             said(&entries)[1],
@@ -747,7 +674,7 @@ mod tests {
 
         for (software, page) in [(Software::Apache, APACHE), (Software::PhpFpm, PHP_FPM)] {
             let collector = reading_nothing(software);
-            let entries = software.entries(&self::page("p", software.read(page)), time());
+            let entries = entries_one(software, &self::page("p", software.read(page)));
             every_metric_has_an_entry(&collector, &entries);
             // Everything these pages say is there, so every metric has a value.
             assert!(
@@ -982,23 +909,23 @@ slow requests:        7
         Served { address, showing }
     }
 
-    /// What the collector's one page last said, once `done` says it's what's
-    /// waited for.
-    fn read_until(collector: &StatusPageCollector, done: impl Fn(&PageRead) -> bool) -> PageRead {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let newest = collector.background.newest();
-            if let Some(read) = newest[0].as_ref().filter(|read| done(read)) {
-                return read.clone();
-            }
-            assert!(Instant::now() < deadline, "gave up waiting: {newest:?}");
-            thread::sleep(Duration::from_millis(20));
-        }
+    /// One read of the page at this address.
+    fn read_once(software: Software, url: &str) -> Result<Reading, String> {
+        let page = Arc::new(Page {
+            software,
+            label: label(url),
+            url: url.to_string(),
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(read_page(page))
     }
 
-    /// What a page's newest read said of a metric.
-    fn said_of(read: &PageRead, metric: &str) -> Option<EntryValue> {
-        read.read.as_ref().ok()?.value(metric)
+    /// What a page's read said of a metric.
+    fn said_of(read: &Result<Reading, String>, metric: &str) -> Option<EntryValue> {
+        read.as_ref().ok()?.value(metric)
     }
 
     #[test]
@@ -1006,24 +933,24 @@ slow requests:        7
         let first = "Active connections: 1\nserver accepts handled requests\n 10 10 100\nReading: 0 Writing: 1 Waiting: 0\n";
         let second = "Active connections: 2\nserver accepts handled requests\n 15 14 130\nReading: 0 Writing: 1 Waiting: 1\n";
         let served = serve(vec![first, second]);
-        let address = &served.address;
-        let url = format!("http://{address}/nginx_status");
-        let collector =
-            StatusPageCollector::new(Software::Nginx, vec![url], Duration::from_millis(200))
-                .unwrap();
-        let connections = |count: f64| {
-            move |read: &PageRead| said_of(read, "nginx.connections") == values::number(Some(count))
-        };
+        let url = format!("http://{}/nginx_status", served.address);
 
-        let read = read_until(&collector, connections(1.0));
-        assert_eq!(read.label, format!("http://{address}/nginx_status"));
+        let read = read_once(Software::Nginx, &url);
+        assert_eq!(
+            said_of(&read, "nginx.connections"),
+            values::number(Some(1.0))
+        );
         assert_eq!(
             said_of(&read, "nginx.requests"),
             values::count(Some(100u64))
         );
 
         served.show(1);
-        let read = read_until(&collector, connections(2.0));
+        let read = read_once(Software::Nginx, &url);
+        assert_eq!(
+            said_of(&read, "nginx.connections"),
+            values::number(Some(2.0))
+        );
         assert_eq!(
             said_of(&read, "nginx.requests"),
             values::count(Some(130u64))
@@ -1036,10 +963,9 @@ slow requests:        7
     fn a_page_that_cannot_be_read_says_why() {
         let address = serve(vec!["<html>It works!</html>"]).address;
         let url = format!("http://{address}/server-status");
-        let collector =
-            StatusPageCollector::new(Software::Apache, vec![url], Duration::from_millis(200))
-                .unwrap();
-        let read = read_until(&collector, |_| true);
-        assert_eq!(read.read, Err(NOT_APACHE.to_string()));
+        assert_eq!(
+            read_once(Software::Apache, &url),
+            Err(NOT_APACHE.to_string())
+        );
     }
 }

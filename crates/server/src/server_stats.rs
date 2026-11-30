@@ -1,6 +1,6 @@
 //! How the server itself is doing: what the Server page and admin API report.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -160,38 +160,36 @@ impl Recorded {
 /// rather than saying why.
 pub const BROKE: &str = "it failed unexpectedly, which the server's log says more about";
 
-/// Reads the host at `time`, off the async threads as it can be slow. One that
-/// fails says why on each metric it would have read, and costs the others nothing.
+/// Reads the host at `time`. What blocks goes to the blocking pool, as collectors
+/// do it. One that fails says why on each metric it would have read, and costs the
+/// others nothing.
 async fn read_host(recorded: &mut Recorded, time: Timestamp) -> Vec<Entry> {
-    let mut collectors = std::mem::take(&mut recorded.collectors);
-    let read = tokio::task::spawn_blocking(move || {
-        let mut entries = Vec::new();
-        for collector in &mut collectors {
-            let why = match catch_unwind(AssertUnwindSafe(|| collector.read(time))) {
-                Ok(Ok(read)) => {
-                    entries.extend(read);
-                    continue;
-                }
-                Ok(Err(error)) => {
-                    let error = format!("{error:#}");
-                    warn!(
-                        collector = collector.name(),
-                        error, "reading the server's own host failed"
-                    );
-                    error
-                }
-                Err(_) => {
-                    error!(collector = collector.name(), "collector panicked");
-                    BROKE.to_string()
-                }
-            };
-            let metrics = collector.metrics();
-            entries.extend(failed(collector.descriptions(), &metrics, time, &why));
-        }
-        (collectors, entries)
-    });
-    let (collectors, entries) = read.await.unwrap_or_default();
-    recorded.collectors = collectors;
+    use futures_util::FutureExt;
+
+    let mut entries = Vec::new();
+    for collector in &mut recorded.collectors {
+        let reading = AssertUnwindSafe(async { collector.read(time).await }).catch_unwind();
+        let why = match reading.await {
+            Ok(Ok(read)) => {
+                entries.extend(read);
+                continue;
+            }
+            Ok(Err(error)) => {
+                let error = format!("{error:#}");
+                warn!(
+                    collector = collector.name(),
+                    error, "reading the server's own host failed"
+                );
+                error
+            }
+            Err(_) => {
+                error!(collector = collector.name(), "collector panicked");
+                BROKE.to_string()
+            }
+        };
+        let metrics = collector.metrics();
+        entries.extend(failed(collector.descriptions(), &metrics, time, &why));
+    }
     entries
 }
 

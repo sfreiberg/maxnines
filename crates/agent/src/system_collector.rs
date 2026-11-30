@@ -1,24 +1,21 @@
-use std::time::Duration;
-
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use maxnines_collectors::descriptions::SYSTEM;
-use maxnines_collectors::entries::{Entries, failed, share};
+use maxnines_collectors::entries::{Entries, share};
 use maxnines_collectors::failed_services::{Failed, failed_services};
 use maxnines_collectors::system::{Limits, limits, login_sessions};
 use maxnines_collectors::tcp::{TcpStates, tcp_states};
-use maxnines_protocol::descriptions::{Description, names_of};
+use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 
-use crate::background::{Background, FAILED_UNEXPECTEDLY};
 use crate::collector::Collector;
+use maxnines_collectors::Reading;
 
 /// How close the host is to its limits, how many people are on it, its TCP
 /// connections and services that failed. Updates and a restart waiting are the
 /// `updates` collector's.
-pub struct SystemCollector {
-    background: Background<Look>,
-}
+/// Limits, sessions, TCP states and failed services, read on the interval.
+pub struct SystemCollector;
 
 /// One look at the host. Whatever a system can't say is none.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -31,30 +28,8 @@ struct Look {
 }
 
 impl SystemCollector {
-    pub fn new(interval: Duration) -> Result<Self> {
-        let mut background = Background::new();
-        background.repeat(
-            interval,
-            None,
-            || async {
-                // Each is asked at once, and reading limits blocks, so it's done
-                // away from the other collectors' tasks.
-                let (limits, sessions, tcp, failed) = tokio::join!(
-                    tokio::task::spawn_blocking(limits),
-                    login_sessions(),
-                    tcp_states(),
-                    failed_services(),
-                );
-                Look {
-                    limits: limits.unwrap_or_default(),
-                    sessions,
-                    tcp,
-                    failed,
-                }
-            },
-            Result::unwrap_or_default,
-        )?;
-        Ok(Self { background })
+    pub fn new() -> Result<Self> {
+        Ok(Self)
     }
 }
 
@@ -67,16 +42,24 @@ impl Collector for SystemCollector {
         &SYSTEM
     }
 
-    fn reads_on_its_own(&self) -> bool {
-        true
-    }
-
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        // A look has no limit, so one that found nothing panicked.
-        Ok(self.background.read_or(look_entries, |_, _, time| {
-            let why = format!("The host couldn't be looked at: {FAILED_UNEXPECTEDLY}");
-            failed(&SYSTEM, &SYSTEM_METRICS, time, &why)
-        }))
+    fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
+        Box::pin(async move {
+            // Each is asked at once, and reading limits blocks, so it's done on the
+            // blocking pool.
+            let (limits, sessions, tcp, failed) = tokio::join!(
+                tokio::task::spawn_blocking(limits),
+                login_sessions(),
+                tcp_states(),
+                failed_services(),
+            );
+            let look = Look {
+                limits: limits.unwrap_or_default(),
+                sessions,
+                tcp,
+                failed,
+            };
+            Ok(look_entries(&look, time))
+        })
     }
 }
 
@@ -103,8 +86,6 @@ fn look_entries(look: &Look, time: DateTime<Utc>) -> Vec<Entry> {
     entries.text("system.failed_service_names", &[], names.as_deref());
     entries.done()
 }
-
-const SYSTEM_METRICS: [&str; 13] = names_of(&SYSTEM);
 
 /// How much of one limit is used, and the limit, where the system has it.
 type Count = fn(&Limits) -> (Option<u64>, Option<u64>);
@@ -155,16 +136,12 @@ const TCP_STATES: [(&str, InState); 4] = [
 mod tests {
     use serde_json::{Value, json};
 
-    use maxnines_collectors::entries::testing::{every_metric_has_an_entry, said, time};
+    use maxnines_collectors::entries::testing::{every_metric_has_an_entry, read_now, said, time};
 
     use super::*;
-    use crate::background::Missed;
-    use crate::background::testing::read_once;
-    use maxnines_protocol::entries::Reading;
 
-    /// On so long an interval that what it asks the host is never waited for.
     fn collector() -> SystemCollector {
-        SystemCollector::new(Duration::from_secs(3600)).unwrap()
+        SystemCollector::new().unwrap()
     }
 
     #[test]
@@ -237,39 +214,11 @@ mod tests {
         every_metric_has_an_entry(&collector, &entries);
     }
 
+    /// What this host says of itself is an entry for every metric.
     #[test]
-    fn a_look_at_the_system_is_handed_over_once() {
-        let look = Look {
-            sessions: Some(2),
-            ..Look::default()
-        };
-        let mut collector = SystemCollector {
-            background: Background::holding([look]),
-        };
-        let read = read_once(&mut collector);
-        assert_eq!(read.len(), 20);
-        every_metric_has_an_entry(&collector, &read);
-
-        // Before the first look there's nothing to hand over.
-        let mut waiting = self::collector();
-        assert_eq!(waiting.read(time()).unwrap(), []);
-    }
-
-    #[test]
-    fn a_look_that_panicked_is_an_error_on_every_metric() {
-        let mut collector = SystemCollector {
-            background: Background::missing(Look::default(), Missed::Panicked),
-        };
-        let read = read_once(&mut collector);
-        let why = format!("The host couldn't be looked at: {FAILED_UNEXPECTEDLY}");
-        for entry in &read {
-            assert_eq!(
-                entry.reading,
-                Reading::Error(why.clone()),
-                "{}",
-                entry.metric
-            );
-        }
+    fn this_host_can_be_looked_at() {
+        let mut collector = collector();
+        let read = read_now(&mut collector, time());
         every_metric_has_an_entry(&collector, &read);
     }
 }

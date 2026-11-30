@@ -408,9 +408,23 @@ pub fn failed<Metric: AsRef<str>>(
     time: DateTime<Utc>,
     error: &str,
 ) -> Vec<Entry> {
+    failed_under::<Metric, &str>(described, metrics, &[], time, error)
+}
+
+/// Why a reading has nothing, as the error of every metric it reads, under the
+/// series it reads them all under: none for what reads the whole host, and the
+/// item's own for one item among others, so it speaks for that item alone.
+pub fn failed_under<Metric: AsRef<str>, Part: AsRef<str>>(
+    described: &'static [Description],
+    metrics: &[Metric],
+    series: &[Part],
+    time: DateTime<Utc>,
+    error: &str,
+) -> Vec<Entry> {
+    let series: Vec<&str> = series.iter().map(AsRef::as_ref).collect();
     let mut entries = Entries::at(time, described);
     for metric in metrics {
-        entries.error(metric.as_ref(), &[], error);
+        entries.error(metric.as_ref(), &series, error);
     }
     entries.done()
 }
@@ -425,6 +439,23 @@ pub mod testing {
 
     pub fn time() -> DateTime<Utc> {
         "2026-11-28T09:00:00Z".parse().unwrap()
+    }
+
+    /// One reading, made as the agent would make it, with a blocking pool.
+    pub fn read_now(collector: &mut dyn crate::Collector, time: DateTime<Utc>) -> Vec<Entry> {
+        try_read_now(collector, time).unwrap()
+    }
+
+    /// One reading, or why it failed.
+    pub fn try_read_now(
+        collector: &mut dyn crate::Collector,
+        time: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<Entry>> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(collector.read(time))
     }
 
     /// Entries as `metric[series, ...]` and what they say, to compare whole.
@@ -655,8 +686,8 @@ mod tests {
             &DESCRIBED
         }
 
-        fn read(&mut self, _: DateTime<Utc>) -> anyhow::Result<Vec<Entry>> {
-            Ok(self.0.clone())
+        fn read(&mut self, _: DateTime<Utc>) -> crate::Reading<'_> {
+            Box::pin(async move { Ok(self.0.clone()) })
         }
     }
 

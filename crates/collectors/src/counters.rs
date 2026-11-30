@@ -13,13 +13,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use anyhow::Result;
 use chrono::{DateTime, Utc};
 use maxnines_protocol::descriptions::{Description, Unit, names_of};
 use maxnines_protocol::entries::Entry;
 
-use crate::Collector;
 use crate::entries::Entries;
+use crate::{Blocking, Collector};
 
 /// The most instances one wildcard path reports, as `\Process(*)` has one for every
 /// program running and each is a series on the server.
@@ -154,16 +153,12 @@ fn items(readings: &[(String, Reading)]) -> Vec<(String, Item)> {
     items.into_iter().collect()
 }
 
-/// Reads the counters it's given, and only those.
-pub struct CounterCollector {
-    counters: pdh::Counters,
-}
+/// Reads the counters it's given, and only those, on the blocking pool.
+pub struct CounterCollector(Blocking<pdh::Counters>);
 
 impl CounterCollector {
     pub fn new(paths: Vec<String>) -> Self {
-        Self {
-            counters: pdh::Counters::new(paths),
-        }
+        Self(Blocking::new(pdh::Counters::new(paths)))
     }
 }
 
@@ -176,8 +171,11 @@ impl Collector for CounterCollector {
         &COUNTER_DESCRIPTIONS
     }
 
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(counter_entries(&items(&self.counters.read()), time))
+    fn read(&mut self, time: DateTime<Utc>) -> crate::Reading<'_> {
+        Box::pin(async move {
+            let read = self.0.run(pdh::Counters::read).await?;
+            Ok(counter_entries(&items(&read), time))
+        })
     }
 }
 
@@ -476,7 +474,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::entries::testing::{every_metric_has_an_entry, said, time};
+    use crate::entries::testing::{every_metric_has_an_entry, read_now, said, time};
 
     /// Items by name, as a look at the counters finds them.
     fn found(items: &[(&str, Item)]) -> Vec<(String, Item)> {
@@ -709,9 +707,9 @@ mod tests {
 
     #[test]
     fn reading_no_counters_really_reads_nothing_for_each_metric() {
+        assert_eq!(items(&pdh::Counters::new(Vec::new()).read()), []);
         let mut collector = CounterCollector::new(Vec::new());
-        assert_eq!(items(&collector.counters.read()), []);
-        let entries = collector.read(time()).unwrap();
+        let entries = read_now(&mut collector, time());
         every_metric_has_an_entry(&collector, &entries);
     }
 
@@ -845,21 +843,21 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn elsewhere_every_path_says_counters_are_only_on_windows() {
-        let mut collector = CounterCollector::new(vec![r"\Memory\Available MBytes".into()]);
-        let read = items(&collector.counters.read());
+        let mut counters = pdh::Counters::new(vec![r"\Memory\Available MBytes".into()]);
+        let read = items(&counters.read());
         assert_eq!(read[0].1.error, Some(NOT_WINDOWS));
     }
 
     #[cfg(windows)]
     #[test]
     fn this_host_reports_its_counters() {
-        let mut collector = CounterCollector::new(vec![
+        let mut counters = pdh::Counters::new(vec![
             r"\Memory\Available MBytes".into(),
             r"\Processor(*)\% Processor Time".into(),
             r"\No Such Object\Nothing".into(),
         ]);
         std::thread::sleep(std::time::Duration::from_millis(250));
-        let read = items(&collector.counters.read());
+        let read = items(&counters.read());
         let item = |name: &str| {
             read.iter()
                 .find(|(found, _)| found == name)

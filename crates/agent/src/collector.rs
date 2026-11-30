@@ -8,6 +8,7 @@ use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use maxnines_collectors::descriptions;
 use maxnines_collectors::entries::Entries;
+use maxnines_collectors::{Blocking, Reading};
 use maxnines_protocol::descriptions::{Description, names_of};
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::{AgentConfig, COLLECTORS, CollectorSettings};
@@ -16,11 +17,11 @@ use sysinfo::{
     System, UpdateKind,
 };
 
+pub use maxnines_collectors::Collector;
 use maxnines_collectors::counters::CounterCollector;
 use maxnines_collectors::host::{
     CpuCollector, DiskCollector, HostCollector, MemoryCollector, NetworkCollector,
 };
-pub use maxnines_collectors::{Collector, WARMUP};
 
 use crate::checks::{CheckCollector, CheckDefinitions};
 use crate::commands::{CheckCommands, CommandCollector};
@@ -120,32 +121,20 @@ impl Made {
 /// The collectors that share the process list, which are made again together.
 const SHARE_PROCESSES: [&str; 2] = ["processes", "top_processes"];
 
-/// Whether a collector is built with the sample interval, such as one that runs
-/// something on a schedule of its own or works out rates per interval. The rest
-/// carry on when only the interval changes. [`build`] is given the interval only
-/// for these, so one missing from here can't be built at all.
+/// Whether a collector is built with the config's interval. Every other one is read
+/// on it by the agent without knowing it, and carries on when only the interval
+/// changes. [`build`] is given the interval only for these, so one missing from here
+/// can't be built at all.
 fn runs_on_interval(name: &str) -> bool {
-    matches!(
-        name,
-        "system"
-            | "checks"
-            | "custom"
-            | "commands"
-            | "services"
-            | "containers"
-            | "files"
-            | "apache"
-            | "nginx"
-            | "php_fpm"
-            | "openmetrics"
-    )
+    // A check never runs more often than the interval.
+    name == "checks"
 }
 
 /// Everything a config turns on, in order, each with what it's made from, and
 /// built only if `keeping`, what the collectors running now were made from, has
 /// nothing made the same: one that does is kept, so it's `None` here. Templates are
 /// kept whenever they're running, as they take new work in place.
-pub type Plan = Vec<(Made, Option<Box<dyn Collector + Send>>)>;
+pub type Plan = Vec<(Made, Option<Vec<Box<dyn Collector>>>)>;
 
 /// Builds what a config turns on that isn't running already. See [`Plan`].
 pub fn build_all(config: &AgentConfig, local: Local<'_>, keeping: &[Made]) -> Result<Plan> {
@@ -195,13 +184,13 @@ pub fn build_all(config: &AgentConfig, local: Local<'_>, keeping: &[Made]) -> Re
         plan.push((made, built));
     }
     if !config.templates.is_empty() {
-        let built: Option<Box<dyn Collector + Send>> = match keeping.contains(&Made::Templates) {
+        let built: Option<Vec<Box<dyn Collector>>> = match keeping.contains(&Made::Templates) {
             true => None,
-            false => Some(Box::new(TemplateCollector::new(
+            false => Some(vec![Box::new(TemplateCollector::new(
                 &config.templates,
                 local.databases,
                 interval,
-            )?)),
+            )?)]),
         };
         plan.push((Made::Templates, built));
     }
@@ -234,88 +223,76 @@ fn build(
     local: Local<'_>,
     interval: Option<Duration>,
     processes: &mut Processes,
-) -> Result<Box<dyn Collector + Send>> {
+) -> Result<Vec<Box<dyn Collector>>> {
     let every = || {
         interval.ok_or_else(|| anyhow::anyhow!("{name} runs on the interval but wasn't given it"))
     };
     Ok(match name {
-        "host" => Box::new(HostCollector),
-        "cpu" => Box::new(CpuCollector::new()?),
-        "memory" => Box::new(MemoryCollector::new()?),
-        "disk" => Box::new(DiskCollector::new(config.mount_points.clone())?),
-        "network" => Box::new(NetworkCollector::new()?),
-        "processes" => Box::new(ProcessCollector::new(
+        "host" => one(HostCollector),
+        "cpu" => one(CpuCollector::new()?),
+        "memory" => one(MemoryCollector::new()?),
+        "disk" => one(DiskCollector::new(config.mount_points.clone())?),
+        "network" => one(NetworkCollector::new()?),
+        "processes" => one(ProcessCollector::new(
             config.names.clone().unwrap_or_default(),
             processes.table()?,
         )),
-        "top_processes" => Box::new(TopProcessCollector::new(processes.table()?)),
-        "counters" => Box::new(CounterCollector::new(
+        "top_processes" => one(TopProcessCollector::new(processes.table()?)),
+        "counters" => one(CounterCollector::new(
             config.names.clone().unwrap_or_default(),
         )),
-        "sensors" => Box::new(SensorCollector::new()?),
-        "smart" => Box::new(crate::smart::SmartCollector::new()?),
-        "raid" => Box::new(crate::raid::RaidCollector::new()?),
-        "updates" => Box::new(crate::updates::UpdatesCollector::new()?),
-        "time_sync" => Box::new(maxnines_collectors::time_sync::TimeSyncCollector::new()),
+        "sensors" => one(SensorCollector::new()?),
+        "smart" => one(crate::smart::SmartCollector::new()?),
+        "raid" => one(crate::raid::RaidCollector::new()?),
+        "updates" => one(crate::updates::UpdatesCollector::new()?),
+        "time_sync" => one(maxnines_collectors::time_sync::TimeSyncCollector::new()),
         #[cfg(target_os = "macos")]
-        "gpu" => Box::new(maxnines_collectors::gpu::GpuCollector),
-        "system" => Box::new(SystemCollector::new(every()?)?),
+        "gpu" => one(maxnines_collectors::gpu::GpuCollector),
+        "system" => one(SystemCollector::new()?),
         "checks" => {
             let checks = config.checks.clone().unwrap_or_default();
             let chosen = config.local_checks.as_deref().unwrap_or_default();
-            Box::new(CheckCollector::new(checks, chosen, local.checks, every()?)?)
+            CheckCollector::each(checks, chosen, local.checks, every()?)
         }
         "custom" => {
             let names = config.names.clone().unwrap_or_default();
-            Box::new(CustomCollector::new(names, local.custom_metrics, every()?)?)
+            CustomCollector::each(names, local.custom_metrics)
         }
         "commands" => {
             let names = config.names.clone().unwrap_or_default();
-            Box::new(CommandCollector::new(
-                names,
-                local.check_commands,
-                every()?,
-            )?)
+            CommandCollector::each(names, local.check_commands)
         }
         "services" => {
             let names = config.names.clone().unwrap_or_default();
-            Box::new(ServiceCollector::new(names, every()?)?)
+            ServiceCollector::each(names)
         }
         #[cfg(target_os = "linux")]
-        "containers" => Box::new(crate::containers::ContainerCollector::new(every()?)?),
+        "containers" => one(crate::containers::ContainerCollector::new()?),
         "files" => {
             let paths = config.paths.clone().unwrap_or_default();
-            Box::new(FileCollector::new(paths, every()?)?)
+            FileCollector::each(paths)
         }
-        "apache" => status_pages(Software::Apache, config, every()?)?,
-        "nginx" => status_pages(Software::Nginx, config, every()?)?,
-        "php_fpm" => status_pages(Software::PhpFpm, config, every()?)?,
+        "apache" => status_pages(Software::Apache, config),
+        "nginx" => status_pages(Software::Nginx, config),
+        "php_fpm" => status_pages(Software::PhpFpm, config),
         "openmetrics" => {
             let urls = config.urls.clone().unwrap_or_default();
             let chosen = config.local_pages.as_deref().unwrap_or_default();
             let wanted = config.names.as_deref().unwrap_or_default();
             let pages = local.metrics_pages;
-            Box::new(OpenMetricsCollector::new(
-                urls,
-                chosen,
-                wanted,
-                pages,
-                every()?,
-            )?)
+            OpenMetricsCollector::each(urls, chosen, wanted, pages)?
         }
         other => bail!("unknown collector {other:?}"),
     })
 }
 
-fn status_pages(
-    software: Software,
-    config: &CollectorSettings,
-    interval: Duration,
-) -> Result<Box<dyn Collector + Send>> {
-    let urls = config.urls.clone().unwrap_or_default();
-    Ok(Box::new(StatusPageCollector::new(
-        software, urls, interval,
-    )?))
+/// Just this one, for a collector that reads everything it reads together.
+fn one(collector: impl Collector + 'static) -> Vec<Box<dyn Collector>> {
+    vec![Box::new(collector)]
+}
+
+fn status_pages(software: Software, config: &CollectorSettings) -> Vec<Box<dyn Collector>> {
+    StatusPageCollector::each(software, config.urls.clone().unwrap_or_default())
 }
 
 /// Some sensors report raw values that aren't temperatures, such as -9200 on
@@ -326,15 +303,17 @@ fn is_plausible(celsius: f32) -> bool {
 
 /// Reads temperatures. What's available depends heavily on the host: virtual
 /// hosts usually have none, and some readings need extra rights.
-struct SensorCollector {
+struct SensorCollector(Blocking<Sensors>);
+
+struct Sensors {
     components: Components,
 }
 
 impl SensorCollector {
     fn new() -> Result<Self> {
-        Ok(Self {
+        Ok(Self(Blocking::new(Sensors {
             components: Components::new_with_refreshed_list()?,
-        })
+        })))
     }
 }
 
@@ -347,12 +326,12 @@ impl Collector for SensorCollector {
         &descriptions::SENSOR
     }
 
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(sensor_entries(&self.measure(), time))
+    fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
+        Box::pin(async move { Ok(sensor_entries(&self.0.run(Sensors::measure).await?, time)) })
     }
 }
 
-impl SensorCollector {
+impl Sensors {
     /// Each sensor's label and temperature, in Celsius, where it's one a host could
     /// have.
     fn measure(&mut self) -> Vec<(String, f32)> {
@@ -379,15 +358,19 @@ fn sensor_entries(sensors: &[(String, f32)], time: DateTime<Utc>) -> Vec<Entry> 
     entries.done()
 }
 
-/// The process list, read once a sample however many collectors use it. CPU usage
-/// is measured between two reads, like the CPU collector's, so it's read once now.
+/// The process list, shared by the collectors that use it, and read again only
+/// when it's older than [`REREAD_AFTER`], so two reading at once read it once.
+/// CPU usage is measured between two reads, like the CPU collector's, so it's
+/// read once now.
 pub struct ProcessTable {
     system: System,
     /// Whether each program's file is wanted too.
     files: bool,
-    /// The sample it was last read for, counted by the collectors that use it.
-    read_for: u64,
+    read_at: std::time::Instant,
 }
+
+/// How old the process list can be and still be what's running now.
+const REREAD_AFTER: Duration = Duration::from_secs(1);
 
 type SharedProcesses = Arc<Mutex<ProcessTable>>;
 
@@ -398,13 +381,14 @@ impl ProcessTable {
         let mut table = Self {
             system,
             files,
-            read_for: 0,
+            read_at: std::time::Instant::now(),
         };
         table.read();
         Ok(Arc::new(Mutex::new(table)))
     }
 
     fn read(&mut self) {
+        self.read_at = std::time::Instant::now();
         let kind = ProcessRefreshKind::nothing()
             .with_cpu()
             .with_memory()
@@ -418,14 +402,11 @@ impl ProcessTable {
             .refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
     }
 
-    /// What's running for a collector's `sample`th sample. The collectors that share
-    /// the list are built together and asked for every sample, so they count alike,
-    /// and the first to ask reads it.
-    fn running_for(table: &SharedProcesses, sample: u64) -> Vec<RunningProcess> {
+    /// What's running now, reading the list again unless it was just read.
+    fn running_now(table: &SharedProcesses) -> Vec<RunningProcess> {
         let mut table = table.lock().unwrap_or_else(PoisonError::into_inner);
-        if table.read_for < sample {
+        if table.read_at.elapsed() >= REREAD_AFTER {
             table.read();
-            table.read_for = sample;
         }
         running(&table.system)
     }
@@ -517,8 +498,7 @@ fn running(system: &System) -> Vec<RunningProcess> {
 /// Reports on the processes it's told to watch, and only those. A name with
 /// nothing running reports a count of 0, which is how a stopped service shows up.
 struct ProcessCollector {
-    table: SharedProcesses,
-    samples: u64,
+    table: Blocking<SharedProcesses>,
     /// Each name as it's reported, and as it's matched.
     names: Vec<(String, String)>,
 }
@@ -533,8 +513,7 @@ impl ProcessCollector {
             })
             .collect();
         Self {
-            table,
-            samples: 0,
+            table: Blocking::new(table),
             names,
         }
     }
@@ -549,10 +528,14 @@ impl Collector for ProcessCollector {
         &descriptions::PROCESS
     }
 
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        self.samples += 1;
-        let running = ProcessTable::running_for(&self.table, self.samples);
-        Ok(process_entries(&tally(&self.names, &running), time))
+    fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
+        Box::pin(async move {
+            let running = self
+                .table
+                .run(|table| ProcessTable::running_now(table))
+                .await?;
+            Ok(process_entries(&tally(&self.names, &running), time))
+        })
     }
 }
 
@@ -577,14 +560,11 @@ const TOP: usize = 5;
 /// never what a program was started with, which can hold secrets. It's off unless a
 /// config rule turns it on, as it says what's running where the processes collector
 /// only answers about names it's given.
-struct TopProcessCollector {
-    table: SharedProcesses,
-    samples: u64,
-}
+struct TopProcessCollector(Blocking<SharedProcesses>);
 
 impl TopProcessCollector {
     fn new(table: SharedProcesses) -> Self {
-        Self { table, samples: 0 }
+        Self(Blocking::new(table))
     }
 }
 
@@ -597,10 +577,11 @@ impl Collector for TopProcessCollector {
         &descriptions::TOP
     }
 
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        self.samples += 1;
-        let running = ProcessTable::running_for(&self.table, self.samples);
-        Ok(top_entries(&top(running), time))
+    fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
+        Box::pin(async move {
+            let running = self.0.run(|table| ProcessTable::running_now(table)).await?;
+            Ok(top_entries(&top(running), time))
+        })
     }
 }
 
@@ -657,7 +638,7 @@ fn top(processes: Vec<RunningProcess>) -> Vec<Tally> {
 mod tests {
     use serde_json::{Value, json};
 
-    use maxnines_collectors::entries::testing::{every_metric_has_an_entry, said, time};
+    use maxnines_collectors::entries::testing::{every_metric_has_an_entry, read_now, said, time};
 
     use super::*;
 
@@ -684,24 +665,26 @@ mod tests {
 
     /// What runs something on the interval does so on a schedule of its own, as
     /// do the slow looks at drives, arrays and updates. The rest read when asked.
+    /// Each item a collector watches is a collector of its own, under its own
+    /// series, exactly when its metrics say they're read an item at a time.
     #[test]
-    fn collectors_say_whether_they_read_on_their_own() {
+    fn a_collector_is_one_item_among_others_when_its_metrics_say_so() {
+        let settings = json!({
+            "names": ["x"], "paths": ["/x"], "urls": ["http://127.0.0.1:0/"],
+            "local_checks": [{ "name": "x" }], "local_pages": ["x"],
+        });
         let collectors = Value::Object(
             supported()
                 .into_iter()
-                .map(|name| (name.to_string(), json!({})))
+                .map(|name| (name.to_string(), settings.clone()))
                 .collect(),
         );
         for (made, built) in build_all(&config(collectors), Local::none(), &[]).unwrap() {
-            let name = made.name().to_string();
-            let own = runs_on_interval(&name) || ["smart", "raid", "updates"].contains(&&*name);
-            assert_eq!(built.unwrap().reads_on_its_own(), own, "{name}");
+            for collector in built.unwrap() {
+                let per_item = collector.descriptions().iter().any(|one| one.per_item);
+                assert_eq!(!collector.series().is_empty(), per_item, "{}", made.name());
+            }
         }
-        let work = Vec::new();
-        let templates =
-            TemplateCollector::new(&work, Local::none().databases, Duration::from_secs(15))
-                .unwrap();
-        assert!(templates.reads_on_its_own());
     }
 
     #[test]
@@ -710,7 +693,7 @@ mod tests {
         let built = build_all(&config(collectors), Local::none(), &[]).unwrap();
 
         assert_eq!(built.len(), 1);
-        assert_eq!(built[0].1.as_ref().unwrap().name(), "cpu");
+        assert_eq!(built[0].1.as_ref().unwrap()[0].name(), "cpu");
     }
 
     #[test]
@@ -759,9 +742,10 @@ mod tests {
         );
     }
 
+    /// The rest are read on the new interval by the agent, and carry on.
     #[test]
     fn a_new_interval_builds_again_only_what_runs_on_it() {
-        let before = config(json!({ "cpu": {}, "files": {}, "services": {} }));
+        let before = config(json!({ "cpu": {}, "files": {}, "checks": {} }));
         let keeping: Vec<Made> = build_all(&before, Local::none(), &[])
             .unwrap()
             .into_iter()
@@ -779,7 +763,7 @@ mod tests {
             })
             .collect();
 
-        assert_eq!(rebuilt, ["files", "services"]);
+        assert_eq!(rebuilt, ["checks"]);
     }
 
     #[test]
@@ -902,7 +886,7 @@ mod tests {
         rustix::process::waitid(rustix::process::WaitId::Pid(pid), options).unwrap();
 
         let mut collector = processes_watching(&["true"]);
-        let read = collector.read(time()).unwrap();
+        let read = read_now(&mut collector, time());
         child.wait().unwrap();
 
         assert_eq!(
@@ -917,27 +901,25 @@ mod tests {
         let name = exe.file_name().unwrap().to_string_lossy().to_string();
         let mut collector = processes_watching(&[&name, "no-such-process"]);
 
-        let read = said(&collector.read(time()).unwrap());
+        let read = said(&read_now(&mut collector, time()));
         assert!(read[0].1.as_u64().unwrap() >= 1, "{read:?}");
         assert!(read[2].1.as_u64().unwrap() > 0, "{read:?}");
         assert_eq!(read[3].1, json!(0), "{read:?}");
     }
 
+    /// Two reading at once read it once, and one reading later reads it again.
     #[test]
-    fn both_process_collectors_read_the_list_once_a_sample() {
+    fn both_process_collectors_read_the_list_once_when_they_read_together() {
         let table = ProcessTable::shared(true).unwrap();
         let mut watched = ProcessCollector::new(Vec::new(), table.clone());
         let mut top = TopProcessCollector::new(table.clone());
-        let read_for = || table.lock().unwrap().read_for;
+        let read_at = || table.lock().unwrap().read_at;
 
-        watched.read(time()).unwrap();
-        assert_eq!(read_for(), 1);
-        top.read(time()).unwrap();
-        assert_eq!(read_for(), 1, "the second collector reads it again");
-        top.read(time()).unwrap();
-        assert_eq!(read_for(), 2);
-        watched.read(time()).unwrap();
-        assert_eq!(read_for(), 2);
+        let first = read_at();
+        read_now(&mut watched, time());
+        read_now(&mut top, time());
+        // Shared with the first read, made when the list was.
+        assert_eq!(read_at(), first);
     }
 
     fn using(name: &str, cpu_percent: f64, memory_bytes: u64) -> RunningProcess {
@@ -990,7 +972,7 @@ mod tests {
     #[test]
     fn the_top_processes_are_this_hosts_own() {
         let table = ProcessTable::shared(false).unwrap();
-        let top = top(ProcessTable::running_for(&table, 1));
+        let top = top(ProcessTable::running_now(&table));
         assert!(!top.is_empty() && top.len() <= 2 * TOP, "{top:?}");
     }
 
@@ -1005,8 +987,10 @@ mod tests {
 
     #[test]
     fn sensors_give_only_temperatures_a_host_could_have() {
-        let mut collector = SensorCollector::new().unwrap();
-        let sensors = collector.measure();
+        let mut sensors = Sensors {
+            components: Components::new_with_refreshed_list().unwrap(),
+        };
+        let sensors = sensors.measure();
         assert!(sensors.iter().all(|(_, celsius)| is_plausible(*celsius)));
     }
 
@@ -1143,20 +1127,20 @@ mod tests {
     #[test]
     fn what_sensors_and_processes_really_say_becomes_entries_for_their_metrics() {
         let mut sensors = SensorCollector::new().unwrap();
-        let entries = sensors.read(time()).unwrap();
+        let entries = read_now(&mut sensors, time());
         every_metric_has_an_entry(&sensors, &entries);
 
         let exe = std::env::current_exe().unwrap();
         let name = exe.file_name().unwrap().to_string_lossy().to_string();
         let mut watched = processes_watching(&[&name]);
-        let entries = watched.read(time()).unwrap();
+        let entries = read_now(&mut watched, time());
         every_metric_has_an_entry(&watched, &entries);
         let count = &said(&entries)[0];
         assert_eq!(count.0, format!("process.count[{name}]"));
         assert!(count.1.as_u64() >= Some(1), "{count:?}");
 
         let mut top = TopProcessCollector::new(ProcessTable::shared(false).unwrap());
-        let entries = top.read(time()).unwrap();
+        let entries = read_now(&mut top, time());
         every_metric_has_an_entry(&top, &entries);
         assert!(
             said(&entries)

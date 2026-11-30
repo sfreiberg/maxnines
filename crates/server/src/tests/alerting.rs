@@ -10078,23 +10078,23 @@ mod server_page {
             vec!["cpu.usage".to_string(), "cpu.load".to_string()]
         }
 
-        fn read(
-            &mut self,
-            time: Timestamp,
-        ) -> anyhow::Result<Vec<maxnines_protocol::entries::Entry>> {
-            let usage = match self.0 {
-                Ok(usage) => json!(usage).to_string(),
-                Err(why) => anyhow::bail!(why),
-            };
-            Ok(vec![
-                super::entries::entry("cpu.usage", &[], time, super::entries::number(&usage)),
-                super::entries::entry(
-                    "cpu.load",
-                    &["1 minute"],
-                    time,
-                    maxnines_protocol::entries::Reading::Nothing,
-                ),
-            ])
+        fn read(&mut self, time: Timestamp) -> maxnines_collectors::Reading<'_> {
+            let said = self.0;
+            Box::pin(async move {
+                let usage = match said {
+                    Ok(usage) => json!(usage).to_string(),
+                    Err(why) => anyhow::bail!(why),
+                };
+                Ok(vec![
+                    super::entries::entry("cpu.usage", &[], time, super::entries::number(&usage)),
+                    super::entries::entry(
+                        "cpu.load",
+                        &["1 minute"],
+                        time,
+                        maxnines_protocol::entries::Reading::Nothing,
+                    ),
+                ])
+            })
         }
     }
 

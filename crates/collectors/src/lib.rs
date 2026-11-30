@@ -17,27 +17,89 @@ pub mod time_sync;
 #[cfg(windows)]
 mod windows_text;
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
 use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::templates::work::Discovered;
 
-/// How long to wait after building collectors before the first sample.
+/// How long to wait after building collectors before the first reading.
 /// CPU usage is measured between two refreshes, so it needs this gap.
 pub const WARMUP: Duration = sysinfo::MINIMUM_CPU_UPDATE_INTERVAL;
 
-/// A source of metrics. Implementations keep state between calls because CPU
-/// usage, and the other rates they measure, are measured against the reading
-/// before.
-pub trait Collector {
+/// What's said of a reading that panicked, as the error of whatever it reads.
+pub const FAILED_UNEXPECTEDLY: &str =
+    "it failed unexpectedly, which the agent's log says more about";
+
+/// One reading, as it's made: the entries it read, each with its own time.
+pub type Reading<'a> = Pin<Box<dyn Future<Output = Result<Vec<Entry>>> + Send + 'a>>;
+
+/// When a collector reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Schedule {
+    /// How often. None for the config's interval.
+    pub every: Option<Duration>,
+    /// The first reading comes at a random point in this long. None for one
+    /// interval.
+    pub first_within: Option<Duration>,
+    /// How long a reading may take before it's given up on, which is an error on
+    /// everything it reads. None for one interval.
+    pub limit: Option<Duration>,
+}
+
+impl Schedule {
+    /// On the config's interval, which is how most collectors read.
+    pub const INTERVAL: Self = Self {
+        every: None,
+        first_within: None,
+        limit: None,
+    };
+
+    /// Every `every`, whatever the config's interval, for what's slow to change or
+    /// costly to read.
+    pub const fn every(every: Duration) -> Self {
+        Self {
+            every: Some(every),
+            ..Self::INTERVAL
+        }
+    }
+
+    /// The first reading at a random point in `first_within` rather than in the
+    /// first interval, for what's read so seldom that a new agent would otherwise
+    /// have nothing to show for too long.
+    pub const fn first_within(self, first_within: Duration) -> Self {
+        Self {
+            first_within: Some(first_within),
+            ..self
+        }
+    }
+
+    /// Given up on after `limit`.
+    pub const fn limit(self, limit: Duration) -> Self {
+        Self {
+            limit: Some(limit),
+            ..self
+        }
+    }
+}
+
+/// Anything that reads: a collector of the whole host, such as CPU, or one item a
+/// collector watches, such as one check. Each is read on its own schedule, apart
+/// from the rest, so a slow one never holds up the others. Implementations keep
+/// state between readings because CPU usage, and the other rates they measure,
+/// are measured against the reading before.
+pub trait Collector: Send {
+    /// The collector it is, or belongs to, such as `checks` for one check.
     fn name(&self) -> &'static str;
 
-    /// What it says of each metric it can read, on any system: its own table, kept
-    /// beside what it reads them from. None for templates, whose metrics their
-    /// templates describe.
+    /// What it says of each metric it can read, on any system: its collector's own
+    /// table, kept beside what it reads them from. None for templates, whose
+    /// metrics their templates describe.
     fn descriptions(&self) -> &'static [Description] {
         &[]
     }
@@ -54,32 +116,69 @@ pub trait Collector {
             .collect()
     }
 
-    /// What it has read since it was last asked, each entry with the time it was
-    /// read, and none twice. A collector that reads when asked reads now, at
-    /// `time`. One that reads on its own schedule hands over what it has finished
-    /// since, with the time each was finished, and nothing when that's nothing. A
-    /// metric a reading looked for and found nothing for has an entry saying so.
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>>;
-
-    /// What templates' discovery found for what the last [`Collector::read`]
-    /// handed over, and none twice. It isn't entries, as the server keeps it with
-    /// the host to work out what's read next, so it's handed over on its own,
-    /// right after what was read, to go with it. Only templates discover.
-    fn found(&mut self) -> Vec<Discovered> {
+    /// The series everything it reads is under: none for what reads the whole
+    /// host, and the item's own for one item among others, such as `["web"]` for
+    /// the check named web. A reading that fails is an error under it, so it
+    /// speaks for this item and no other.
+    fn series(&self) -> Vec<String> {
         Vec::new()
     }
 
-    /// Whether it reads on a schedule of its own, so [`Collector::read`] only
-    /// hands over what it has finished, and costs nothing when that's nothing. The
-    /// agent asks one of these every time it sends, and the rest, which read when
-    /// they're asked, only when the interval is due.
-    fn reads_on_its_own(&self) -> bool {
-        false
+    /// When it reads.
+    fn schedule(&self) -> Schedule {
+        Schedule::INTERVAL
+    }
+
+    /// One reading, at `time`: an entry for each metric and series it read, and
+    /// one saying so for each it looked for and found nothing for. What only
+    /// blocks goes to the blocking pool, with [`Blocking`], as every collector is
+    /// read on one thread.
+    fn read(&mut self, time: DateTime<Utc>) -> Reading<'_>;
+
+    /// What templates' discovery found in the last reading, and none twice. It
+    /// isn't entries, as the server keeps it with the host to work out what's read
+    /// next, so it's handed over on its own, with that reading. Only templates
+    /// discover.
+    fn found(&mut self) -> Vec<Discovered> {
+        Vec::new()
     }
 
     /// It, as what it is, for a collector a new config changes in place rather than
     /// building again.
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         None
+    }
+}
+
+/// What a collector reads with calls that block, such as the system's own or a
+/// program it runs, kept so each reading can run them on the blocking pool. A
+/// reading that's still stuck, on a hung drive say, keeps it, and the next one
+/// says so rather than waiting behind it.
+pub struct Blocking<S>(Arc<Mutex<S>>);
+
+impl<S: Send + 'static> Blocking<S> {
+    pub fn new(state: S) -> Self {
+        Self(Arc::new(Mutex::new(state)))
+    }
+
+    /// Runs `work` on the blocking pool, with the state.
+    pub async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut S) -> T + Send + 'static,
+    ) -> Result<T> {
+        let state = self.0.clone();
+        let ran = tokio::task::spawn_blocking(move || {
+            let mut state = match state.try_lock() {
+                Ok(state) => state,
+                // One that panicked left it as far as it got, which the next
+                // reading measures from as it would from any.
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    return Err(anyhow!("the reading before it hasn't finished yet"));
+                }
+            };
+            Ok(work(&mut state))
+        });
+        ran.await.map_err(|_| anyhow!(FAILED_UNEXPECTEDLY))?
     }
 }

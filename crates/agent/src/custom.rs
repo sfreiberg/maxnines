@@ -14,7 +14,7 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 use chrono::{DateTime, Utc};
 use maxnines_collectors::descriptions::CUSTOM;
 use maxnines_collectors::entries::{Entries, under};
@@ -27,8 +27,8 @@ use tokio::process::Command;
 use tokio::sync::{oneshot, watch};
 use tokio::time::timeout;
 
-use crate::background::{Background, FAILED_UNEXPECTEDLY};
 use crate::collector::Collector;
+use maxnines_collectors::Schedule;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TIMEOUT: Duration = Duration::from_secs(60);
@@ -101,53 +101,23 @@ pub fn check_definitions(definitions: &Definitions) -> Result<()> {
     Ok(())
 }
 
+/// One custom metric's command, run on the interval under its own name.
 pub struct CustomCollector {
-    background: Background<Measured>,
-}
-
-/// What a command's run gave, by the name it's run under, or why it gave nothing.
-#[derive(Debug, Clone, PartialEq)]
-struct Measured {
     name: String,
-    result: Result<Reading, String>,
+    /// None for a name the agent's config doesn't define.
+    metric: Option<CustomMetric>,
 }
 
 impl CustomCollector {
-    pub fn new(names: Vec<String>, definitions: &Definitions, interval: Duration) -> Result<Self> {
-        let mut background = Background::new();
-        for name in names {
-            let measured = |result| Measured {
-                name: name.clone(),
-                result,
-            };
-            let Some(metric) = definitions.get(&name).cloned() else {
-                background.constant(measured(Err(NOT_DEFINED.to_string())), interval)?;
-                continue;
-            };
-            let late = measured(Err(TIMED_OUT.to_string()));
-            let broke = measured(Err(FAILED_UNEXPECTEDLY.to_string()));
-            let limit = metric.limit();
-            let wanted = Arc::new((name, metric));
-            let reported = wanted.clone();
-            let panicked = broke.clone();
-            background.repeat_one(
-                interval,
-                Some(limit + GRACE),
-                move || {
-                    let wanted = wanted.clone();
-                    async move { measure(&wanted.0, &wanted.1, limit).await }
-                },
-                move |found| match found {
-                    Ok(result) => Measured {
-                        name: reported.0.clone(),
-                        result,
-                    },
-                    Err(missed) => missed.pick(&late, &broke),
-                },
-                panicked,
-            )?;
-        }
-        Ok(Self { background })
+    /// One for each name, whether or not the config defines it.
+    pub fn each(names: Vec<String>, definitions: &Definitions) -> Vec<Box<dyn Collector>> {
+        names
+            .into_iter()
+            .map(|name| {
+                let metric = definitions.get(&name).cloned();
+                Box::new(Self { name, metric }) as Box<dyn Collector>
+            })
+            .collect()
     }
 }
 
@@ -160,27 +130,42 @@ impl Collector for CustomCollector {
         &CUSTOM
     }
 
-    fn reads_on_its_own(&self) -> bool {
-        true
+    fn series(&self) -> Vec<String> {
+        vec![self.name.clone()]
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(self.background.read(measured_entries))
+    fn schedule(&self) -> Schedule {
+        match &self.metric {
+            // It stops the command at its own limit, and says so.
+            Some(metric) => Schedule::INTERVAL.limit(metric.limit() + GRACE),
+            None => Schedule::INTERVAL,
+        }
+    }
+
+    fn read(&mut self, time: DateTime<Utc>) -> maxnines_collectors::Reading<'_> {
+        Box::pin(async move {
+            let metric = self.metric.as_ref().ok_or_else(|| anyhow!(NOT_DEFINED))?;
+            let result = measure(&self.name, metric, metric.limit()).await;
+            Ok(measured_entries(&self.name, &result, time))
+        })
     }
 }
 
 /// One command's run, under the command's own name only, as each runs apart from
 /// the others: whether it worked, and its value, or each of several as a series
 /// under the command's, the command then the value's own name.
-fn measured_entries(measured: &Measured, time: DateTime<Utc>) -> Vec<Entry> {
+fn measured_entries(
+    name: &str,
+    result: &Result<Reading, String>,
+    time: DateTime<Utc>,
+) -> Vec<Entry> {
     let mut entries = Entries::at(time, &CUSTOM);
-    let name = measured.name.as_str();
     // A command that failed is a value of whether it worked, and why is the error
     // of the values it didn't give, which the command's own series speaks for. One
     // that worked says its value, or each of several, or that it has none, so the
     // error ends either way.
-    entries.flag("custom.ok", &[name], Some(measured.result.is_ok()));
-    match &measured.result {
+    entries.flag("custom.ok", &[name], Some(result.is_ok()));
+    match result {
         Ok(Reading::One(value)) => entries.number("custom.value", &[name], Some(*value)),
         Ok(Reading::Several(values)) => {
             // Each is named by its command and its own name, joined by a dot.
@@ -434,26 +419,27 @@ mod tests {
     #[cfg(unix)]
     use std::time::Instant;
 
-    use maxnines_collectors::entries::testing::{
-        every_entry_is_for_its_metrics, every_metric_has_an_entry, said, time,
-    };
+    use maxnines_collectors::entries::testing::{every_metric_has_an_entry, said, time};
+    #[cfg(unix)]
+    use maxnines_collectors::entries::testing::{read_now, try_read_now};
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::background::testing::{
-        each_is_for_a_series, error_of, read_after_breaking, read_once,
-    };
+    use crate::running::testing::each_is_for_a_series;
 
     /// Running nothing, so no program is started.
+    /// One the config doesn't define, so no program is started.
     fn running_nothing() -> CustomCollector {
-        CustomCollector::new(Vec::new(), &Definitions::new(), Duration::from_secs(3600)).unwrap()
+        CustomCollector {
+            name: "queue".to_string(),
+            metric: None,
+        }
     }
 
+    type Measured = (String, Result<Reading, String>);
+
     fn measured(name: &str, result: Result<Reading, String>) -> Measured {
-        Measured {
-            name: name.to_string(),
-            result,
-        }
+        (name.to_string(), result)
     }
 
     /// Several values, by their full names.
@@ -468,7 +454,7 @@ mod tests {
     /// What each of these runs says.
     fn entries_of(runs: &[Measured]) -> Vec<Entry> {
         runs.iter()
-            .flat_map(|run| measured_entries(run, time()))
+            .flat_map(|(name, result)| measured_entries(name, result, time()))
             .collect()
     }
 
@@ -510,67 +496,11 @@ mod tests {
     }
 
     #[test]
-    fn each_commands_run_is_its_own_and_handed_over_once() {
-        let mut collector = CustomCollector {
-            background: Background::holding([
-                measured("app", several(&[("app.jobs", 3.0)])),
-                measured("gone", Err(NOT_DEFINED.to_string())),
-            ]),
-        };
-        let read = read_once(&mut collector);
-        assert_eq!(read.len(), 2 + 2);
-        each_is_for_a_series(&read);
-        every_entry_is_for_its_metrics(&collector, &read);
-    }
-
-    /// Nothing was published for it, so the command's items are still the run
-    /// before's, which is handed over too if it hadn't been.
-    #[test]
-    fn a_run_that_panics_as_it_is_published_is_an_error_on_the_commands_values() {
-        let known = measured("app", several(&[("app.jobs", 3.0)]));
-        let broke = measured("app", Err(FAILED_UNEXPECTEDLY.to_string()));
-        let mut collector = CustomCollector {
-            background: Background::unpublished_after(known.clone(), broke),
-        };
-        assert_eq!(collector.background.newest(), [Some(known.clone())]);
-        let broke = read_after_breaking(&mut collector, |time| measured_entries(&known, time));
-        every_metric_has_an_entry(&collector, &broke);
-        assert_eq!(broke.len(), 2);
-        assert_eq!(
-            broke[0].reading,
-            maxnines_protocol::entries::Reading::Value(
-                maxnines_protocol::entries::EntryValue::Bool(false)
-            )
-        );
-        // Which the command's own series speaks for, the value it gave before too.
-        assert_eq!(
-            error_of(&broke, "custom.value", &["app"]),
-            Some(FAILED_UNEXPECTEDLY)
-        );
-    }
-
-    #[test]
-    fn a_command_the_config_does_not_define_says_so_once_an_interval() {
-        let names = vec!["gone".to_string()];
-        let interval = Duration::from_secs(3600);
-        let mut collector = CustomCollector::new(names, &Definitions::new(), interval).unwrap();
-        let read = read_once(&mut collector);
-        assert!(!read.is_empty());
-        assert_eq!(read.len(), 2);
-        each_is_for_a_series(&read);
-        assert_eq!(
-            read[1].reading,
-            maxnines_protocol::entries::Reading::Error(NOT_DEFINED.to_string())
-        );
-    }
-
-    #[test]
     fn what_a_command_reports_becomes_entries() {
         let collector = running_nothing();
         let entries = entries_of(&[
             measured("queue", Ok(Reading::One(12.0))),
             measured("app", several(&[("app.jobs", 3.0)])),
-            measured("gone", Err(NOT_DEFINED.to_string())),
         ]);
         let of = |name: &str| name.to_string();
         assert_eq!(
@@ -580,8 +510,6 @@ mod tests {
                 (of("custom.value[queue]"), json!(12.0)),
                 (of("custom.ok[app]"), json!(true)),
                 (of("custom.value[app, jobs]"), json!(3.0)),
-                (of("custom.ok[gone]"), json!(false)),
-                (of("custom.value[gone]"), json!({ "error": NOT_DEFINED })),
             ]
         );
         every_metric_has_an_entry(&collector, &entries);
@@ -595,7 +523,7 @@ mod tests {
         let of = |name: &str| name.to_string();
         let run = measured("app", several(&[("app. ", 1.0)]));
         assert_eq!(
-            said(&measured_entries(&run, time())),
+            said(&measured_entries(&run.0, &run.1, time())),
             [
                 (of("custom.ok[app]"), json!(true)),
                 (of("custom.value[app]"), Value::Null),
@@ -604,18 +532,12 @@ mod tests {
         // Beside one that can, the command says nothing of its values itself.
         let run = measured("app", several(&[("app. ", 1.0), ("app.jobs", 3.0)]));
         assert_eq!(
-            said(&measured_entries(&run, time())),
+            said(&measured_entries(&run.0, &run.1, time())),
             [
                 (of("custom.ok[app]"), json!(true)),
                 (of("custom.value[app, jobs]"), json!(3.0)),
             ]
         );
-    }
-
-    #[test]
-    fn running_no_commands_says_nothing() {
-        let mut collector = running_nothing();
-        assert_eq!(collector.read(time()).unwrap(), []);
     }
 
     fn metric(command: &[&str]) -> CustomMetric {
@@ -883,15 +805,7 @@ mod tests {
             assert_eq!(shell(&padded).await, Ok(Reading::One(5.0)));
         }
 
-        fn latest(collector: &CustomCollector, name: &str) -> Option<Result<Reading, String>> {
-            let results = collector.background.newest();
-            results
-                .into_iter()
-                .flatten()
-                .find(|measured| measured.name == name)
-                .map(|measured| measured.result)
-        }
-
+        /// Only the name asked for is a collector, so only its command runs.
         #[test]
         fn only_the_names_the_server_asks_for_are_run() {
             let folder = tempfile::tempdir().unwrap();
@@ -902,33 +816,23 @@ mod tests {
                 ("other", metric(&["/bin/sh", "-c", &touch])),
             ]);
 
-            let names = vec!["wanted".to_string()];
-            let collector =
-                CustomCollector::new(names, &defined, Duration::from_millis(20)).unwrap();
-            wait_until(|| collector.background_has_results());
-
-            assert_eq!(latest(&collector, "wanted"), Some(Ok(Reading::One(3.0))));
-            assert_eq!(latest(&collector, "other"), None);
+            let collectors = CustomCollector::each(vec!["wanted".to_string()], &defined);
+            assert_eq!(collectors.len(), 1);
+            let mut wanted = collectors.into_iter().next().unwrap();
+            let read = read_now(wanted.as_mut(), time());
+            assert_eq!(
+                said(&read)[1],
+                ("custom.value[wanted]".to_string(), json!(3.0))
+            );
             assert!(!marker.exists());
         }
 
         #[test]
         fn a_name_the_agent_does_not_define_is_never_run() {
             let names = vec!["/bin/sh".to_string()];
-            let collector =
-                CustomCollector::new(names, &Definitions::new(), Duration::from_millis(20))
-                    .unwrap();
-            wait_until(|| collector.background_has_results());
-            assert_eq!(
-                latest(&collector, "/bin/sh"),
-                Some(Err(NOT_DEFINED.to_string()))
-            );
-        }
-
-        impl CustomCollector {
-            fn background_has_results(&self) -> bool {
-                self.background.newest().iter().any(Option::is_some)
-            }
+            let mut collector = CustomCollector::each(names, &Definitions::new());
+            let error = try_read_now(collector[0].as_mut(), time()).unwrap_err();
+            assert_eq!(error.to_string(), NOT_DEFINED);
         }
     }
 }

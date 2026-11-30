@@ -11,12 +11,12 @@ use maxnines_protocol::entries::Entry;
 use sysinfo::{Disk, Disks, InterfaceOperationalState, Networks, System};
 use systemstat::Platform;
 
-use crate::Collector;
 use crate::disk_activity::{Activity, DiskActivity};
 use crate::entries::{Entries, share};
 use crate::file_systems;
 use crate::interface_drops;
 use crate::system::{self, CpuShares, CpuTime, MemoryDetail};
+use crate::{Blocking, Collector, Reading};
 
 pub struct HostCollector;
 
@@ -29,11 +29,13 @@ impl Collector for HostCollector {
         &HOST_DESCRIPTIONS
     }
 
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        let booted_at = System::boot_time()
-            .ok()
-            .and_then(|seconds| DateTime::from_timestamp(i64::try_from(seconds).ok()?, 0));
-        Ok(host_entries(System::uptime().ok(), booted_at, time))
+    fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
+        Box::pin(async move {
+            let booted_at = System::boot_time()
+                .ok()
+                .and_then(|seconds| DateTime::from_timestamp(i64::try_from(seconds).ok()?, 0));
+            Ok(host_entries(System::uptime().ok(), booted_at, time))
+        })
     }
 }
 
@@ -57,13 +59,13 @@ pub const HOST_DESCRIPTIONS: [Description; 2] = [
     Description::new("host.booted_at", "Booted at", Unit::Time).described("When the host started"),
 ];
 
-pub struct CpuCollector {
+struct Cpu {
     system: System,
     time: CpuTime,
 }
 
-impl CpuCollector {
-    pub fn new() -> Result<Self> {
+impl Cpu {
+    fn new() -> Result<Self> {
         let mut system = System::new()?;
         system.refresh_cpu_usage();
         Ok(Self {
@@ -109,6 +111,15 @@ struct CpuReading {
     interrupts: Option<u64>,
 }
 
+/// How busy the processors are, read on the blocking pool.
+pub struct CpuCollector(Blocking<Cpu>);
+
+impl CpuCollector {
+    pub fn new() -> Result<Self> {
+        Ok(Self(Blocking::new(Cpu::new()?)))
+    }
+}
+
 impl Collector for CpuCollector {
     fn name(&self) -> &'static str {
         "cpu"
@@ -118,8 +129,8 @@ impl Collector for CpuCollector {
         &CPU_DESCRIPTIONS
     }
 
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(cpu_entries(&self.measure(), time))
+    fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
+        Box::pin(async move { Ok(cpu_entries(&self.0.run(Cpu::measure).await?, time)) })
     }
 }
 
@@ -199,13 +210,13 @@ const CPU_TIMES: [(&str, Share); 7] = [
     ("Idle", |time| time.idle),
 ];
 
-pub struct MemoryCollector {
+struct Memory {
     system: System,
     stats: systemstat::System,
 }
 
-impl MemoryCollector {
-    pub fn new() -> Result<Self> {
+impl Memory {
+    fn new() -> Result<Self> {
         Ok(Self {
             system: System::new()?,
             stats: systemstat::System::new(),
@@ -242,6 +253,15 @@ struct MemoryReading {
     swap_out: Option<u64>,
 }
 
+/// How memory is used, read on the blocking pool.
+pub struct MemoryCollector(Blocking<Memory>);
+
+impl MemoryCollector {
+    pub fn new() -> Result<Self> {
+        Ok(Self(Blocking::new(Memory::new()?)))
+    }
+}
+
 impl Collector for MemoryCollector {
     fn name(&self) -> &'static str {
         "memory"
@@ -251,8 +271,8 @@ impl Collector for MemoryCollector {
         &MEMORY_DESCRIPTIONS
     }
 
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(memory_entries(&self.measure(), time))
+    fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
+        Box::pin(async move { Ok(memory_entries(&self.0.run(Memory::measure).await?, time)) })
     }
 }
 
@@ -348,14 +368,14 @@ const MEMORY_KINDS: [(&str, Used); 13] = [
     ("Free", |detail| detail.free),
 ];
 
-pub struct DiskCollector {
+struct FileSystems {
     disks: Disks,
     mount_points: Option<Vec<String>>,
     activity: DiskActivity,
 }
 
-impl DiskCollector {
-    pub fn new(mount_points: Option<Vec<String>>) -> Result<Self> {
+impl FileSystems {
+    fn new(mount_points: Option<Vec<String>>) -> Result<Self> {
         Ok(Self {
             disks: Disks::new_with_refreshed_list()?,
             mount_points,
@@ -435,6 +455,15 @@ struct DiskReading {
     activity: Option<Activity>,
 }
 
+/// How full and busy each disk is, read on the blocking pool.
+pub struct DiskCollector(Blocking<FileSystems>);
+
+impl DiskCollector {
+    pub fn new(mount_points: Option<Vec<String>>) -> Result<Self> {
+        Ok(Self(Blocking::new(FileSystems::new(mount_points)?)))
+    }
+}
+
 impl Collector for DiskCollector {
     fn name(&self) -> &'static str {
         "disk"
@@ -444,8 +473,8 @@ impl Collector for DiskCollector {
         &DISK_DESCRIPTIONS
     }
 
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(disk_entries(&self.measure(), time))
+    fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
+        Box::pin(async move { Ok(disk_entries(&self.0.run(FileSystems::measure).await?, time)) })
     }
 }
 
@@ -576,12 +605,12 @@ fn is_reported(addresses: &[IpAddr], macos: bool) -> bool {
     !(macos && !addresses.is_empty() && addresses.iter().all(link_local))
 }
 
-pub struct NetworkCollector {
+struct Network {
     networks: Networks,
 }
 
-impl NetworkCollector {
-    pub fn new() -> Result<Self> {
+impl Network {
+    fn new() -> Result<Self> {
         Ok(Self {
             networks: Networks::new_with_refreshed_list()?,
         })
@@ -639,6 +668,15 @@ struct InterfaceReading {
     link: Option<bool>,
 }
 
+/// What each network interface has sent and received, read on the blocking pool.
+pub struct NetworkCollector(Blocking<Network>);
+
+impl NetworkCollector {
+    pub fn new() -> Result<Self> {
+        Ok(Self(Blocking::new(Network::new()?)))
+    }
+}
+
 impl Collector for NetworkCollector {
     fn name(&self) -> &'static str {
         "network"
@@ -648,8 +686,8 @@ impl Collector for NetworkCollector {
         &NETWORK_DESCRIPTIONS
     }
 
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(network_entries(&self.measure(), time))
+    fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
+        Box::pin(async move { Ok(network_entries(&self.0.run(Network::measure).await?, time)) })
     }
 }
 
@@ -759,11 +797,11 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::entries::testing::{every_metric_has_an_entry, said, time};
+    use crate::entries::testing::{every_metric_has_an_entry, read_now, said, time};
 
     #[test]
     fn cpu_time_adds_up_to_the_whole_of_the_time_measured() {
-        let mut collector = CpuCollector::new().unwrap();
+        let mut collector = Cpu::new().unwrap();
         std::thread::sleep(Duration::from_millis(250));
         // Linux also reports iowait and steal, so every part counts.
         let time = collector.measure().time.unwrap();
@@ -791,7 +829,7 @@ mod tests {
 
     #[test]
     fn memory_reports_what_it_is_used_for() {
-        let detail = MemoryCollector::new().unwrap().measure().detail.unwrap();
+        let detail = Memory::new().unwrap().measure().detail.unwrap();
         // Windows has no figure for truly free memory, only for its page files.
         let reported = if cfg!(windows) {
             detail.page_file
@@ -897,13 +935,13 @@ mod tests {
     #[test]
     fn what_disks_interfaces_and_the_host_really_say_becomes_entries_for_their_metrics() {
         let mut disk = DiskCollector::new(None).unwrap();
-        let entries = disk.read(time()).unwrap();
+        let entries = read_now(&mut disk, time());
         every_metric_has_an_entry(&disk, &entries);
         let mut network = NetworkCollector::new().unwrap();
-        let entries = network.read(time()).unwrap();
+        let entries = read_now(&mut network, time());
         every_metric_has_an_entry(&network, &entries);
         let mut host = HostCollector;
-        let entries = host.read(time()).unwrap();
+        let entries = read_now(&mut host, time());
         every_metric_has_an_entry(&host, &entries);
         assert!(said(&entries)[0].1.is_number());
     }
@@ -1052,7 +1090,7 @@ mod tests {
     #[test]
     fn what_cpu_and_memory_really_collect_becomes_entries_for_their_metrics() {
         let mut cpu = CpuCollector::new().unwrap();
-        let entries = cpu.read(time()).unwrap();
+        let entries = read_now(&mut cpu, time());
         every_metric_has_an_entry(&cpu, &entries);
         assert!(
             said(&entries)
@@ -1061,7 +1099,7 @@ mod tests {
         );
 
         let mut memory = MemoryCollector::new().unwrap();
-        let entries = memory.read(time()).unwrap();
+        let entries = read_now(&mut memory, time());
         every_metric_has_an_entry(&memory, &entries);
         let said = said(&entries);
         assert!(
@@ -1084,7 +1122,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_mac_reports_its_start_up_disk_once_as_root() {
-        let disks = DiskCollector::new(None).unwrap().measure();
+        let disks = FileSystems::new(None).unwrap().measure();
         let mount_points: Vec<&str> = disks.iter().map(|disk| &*disk.mount_point).collect();
         assert!(mount_points.contains(&"/"), "{mount_points:?}");
         assert!(
@@ -1096,7 +1134,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn disks_say_how_hard_they_are_working_from_the_second_sample() {
-        let mut collector = DiskCollector::new(None).unwrap();
+        let mut collector = FileSystems::new(None).unwrap();
         let first = collector.measure();
         // Linux and macOS keep running totals, so the first sample has nothing to
         // compare with. Windows' counters take their first look when they're set up.
@@ -1116,7 +1154,7 @@ mod tests {
 
     #[test]
     fn disks_report_their_activity_and_inodes() {
-        let disks = DiskCollector::new(None).unwrap().measure();
+        let disks = FileSystems::new(None).unwrap().measure();
         assert!(!disks.is_empty());
         if cfg!(unix) {
             assert!(disks.iter().any(|disk| disk.inodes.is_some()), "{disks:?}");
@@ -1143,7 +1181,7 @@ mod tests {
 
     #[test]
     fn interfaces_report_packets_and_errors() {
-        let interfaces = NetworkCollector::new().unwrap().measure();
+        let interfaces = Network::new().unwrap().measure();
         assert!(!interfaces.is_empty());
         let names: Vec<&str> = interfaces.iter().map(|one| &*one.name).collect();
         assert!(!names.contains(&"lo") && !names.contains(&"lo0"));
@@ -1152,7 +1190,7 @@ mod tests {
     #[test]
     fn everything_on_a_host_can_be_read() {
         for mut collector in all().unwrap() {
-            collector.read(time()).unwrap();
+            read_now(collector.as_mut(), time());
         }
     }
 }

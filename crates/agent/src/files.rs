@@ -9,15 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
 use maxnines_collectors::descriptions::FILE;
 use maxnines_collectors::entries::{Entries, values};
 use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 
-use crate::background::{Background, Busy, FAILED_UNEXPECTEDLY};
+use crate::background::Busy;
 use crate::collector::Collector;
+use maxnines_collectors::{Reading, Schedule};
 
 /// Network drives can hang, which shows as this much delay and then a failure.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -26,8 +26,9 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// a thread. Past this, the count and size are lower limits.
 const MAX_ENTRIES: usize = 100_000;
 
+/// One watched path, looked at on the interval under its own path.
 pub struct FileCollector {
-    background: Background<Look>,
+    watched: Arc<WatchedPath>,
 }
 
 struct WatchedPath {
@@ -81,25 +82,18 @@ async fn check_path(watched: Arc<WatchedPath>) -> Look {
 }
 
 impl FileCollector {
-    pub fn new(paths: Vec<String>, interval: Duration) -> Result<Self> {
-        let mut background = Background::new();
-        for path in paths {
-            let watched = Arc::new(WatchedPath {
-                path,
-                busy: Arc::default(),
-            });
-            let late = timed_out(&watched);
-            let broke = panicked(&watched.path);
-            let said = broke.clone();
-            background.repeat_one(
-                interval,
-                Some(TIMEOUT),
-                move || check_path(watched.clone()),
-                move |found| found.unwrap_or_else(|missed| missed.pick(&late, &broke)),
-                said,
-            )?;
-        }
-        Ok(Self { background })
+    /// One for each path.
+    pub fn each(paths: Vec<String>) -> Vec<Box<dyn Collector>> {
+        paths
+            .into_iter()
+            .map(|path| {
+                let watched = Arc::new(WatchedPath {
+                    path,
+                    busy: Arc::default(),
+                });
+                Box::new(Self { watched }) as Box<dyn Collector>
+            })
+            .collect()
     }
 }
 
@@ -112,12 +106,16 @@ impl Collector for FileCollector {
         &FILE
     }
 
-    fn reads_on_its_own(&self) -> bool {
-        true
+    fn series(&self) -> Vec<String> {
+        vec![self.watched.path.clone()]
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(self.background.read(look_entries))
+    fn schedule(&self) -> Schedule {
+        Schedule::INTERVAL.limit(TIMEOUT)
+    }
+
+    fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
+        Box::pin(async move { Ok(look_entries(&check_path(self.watched.clone()).await, time)) })
     }
 }
 
@@ -146,12 +144,6 @@ fn look_entries(look: &Look, time: DateTime<Utc>) -> Vec<Entry> {
 /// so it has no `exists` value, and an alert on it holds its state.
 fn timed_out(watched: &WatchedPath) -> Look {
     Look::failed(&watched.path, "timed out")
-}
-
-/// A look that panicked says no more about the path than one that ran out of
-/// time does.
-fn panicked(path: &str) -> Look {
-    Look::failed(path, FAILED_UNEXPECTEDLY)
 }
 
 fn age_secs(metadata: &Metadata, now: DateTime<Utc>) -> Option<f64> {
@@ -214,17 +206,12 @@ fn inspect(path: &str, now: DateTime<Utc>) -> Look {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
 
-    use maxnines_collectors::entries::testing::{
-        every_entry_is_for_its_metrics, every_metric_has_an_entry, said, time,
-    };
+    use maxnines_collectors::entries::testing::{every_metric_has_an_entry, read_now, said, time};
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::background::testing::{
-        each_is_for_a_series, error_of, read_after_breaking, read_once,
-    };
+    use crate::running::testing::each_is_for_a_series;
 
     const FILE_METRICS: [&str; 5] = maxnines_protocol::descriptions::names_of(&FILE);
 
@@ -247,8 +234,14 @@ mod tests {
     }
 
     /// Watching nothing, so nothing is looked at.
+    /// Watching a path, which nothing here looks at.
     fn watching_nothing() -> FileCollector {
-        FileCollector::new(Vec::new(), Duration::from_secs(3600)).unwrap()
+        FileCollector {
+            watched: Arc::new(WatchedPath {
+                path: "/x".to_string(),
+                busy: Arc::default(),
+            }),
+        }
     }
 
     /// What each of these looks says.
@@ -322,47 +315,6 @@ mod tests {
     }
 
     #[test]
-    fn each_look_at_a_path_is_its_own_and_handed_over_once() {
-        let missing = Look {
-            path: "/srv/nope".into(),
-            exists: Some(false),
-            ..Look::default()
-        };
-        let mut collector = FileCollector {
-            background: Background::holding([missing, Look::failed("/mnt/nfs", "timed out")]),
-        };
-        let read = read_once(&mut collector);
-        assert_eq!(read.len(), 2 * FILE_METRICS.len());
-        each_is_for_a_series(&read);
-        every_entry_is_for_its_metrics(&collector, &read);
-    }
-
-    /// Nothing was published for it, so the path's look is still the one before,
-    /// which is handed over too if it hadn't been.
-    #[test]
-    fn a_look_that_panics_as_it_is_published_is_an_error_on_the_paths_metrics() {
-        let known = Look {
-            path: "/srv/nope".into(),
-            exists: Some(false),
-            ..Look::default()
-        };
-        let mut collector = FileCollector {
-            background: Background::unpublished_after(known.clone(), panicked("/srv/nope")),
-        };
-        assert_eq!(collector.background.newest(), [Some(known.clone())]);
-        let broke = read_after_breaking(&mut collector, |time| look_entries(&known, time));
-        every_entry_is_for_its_metrics(&collector, &broke);
-        assert_eq!(broke.len(), FILE_METRICS.len());
-        for metric in FILE_METRICS {
-            assert_eq!(
-                error_of(&broke, metric, &["/srv/nope"]),
-                Some(FAILED_UNEXPECTEDLY),
-                "{metric}"
-            );
-        }
-    }
-
-    #[test]
     fn what_looking_at_a_path_says_becomes_entries() {
         let collector = watching_nothing();
         let folder = tempfile::tempdir().unwrap();
@@ -400,12 +352,6 @@ mod tests {
             .find(|(name, _)| name == &format!("file.age[{file}]"))
             .and_then(|(_, age)| age.as_f64());
         assert!(age >= Some(3590.0), "{said:?}");
-    }
-
-    #[test]
-    fn watching_no_paths_says_nothing() {
-        let mut collector = watching_nothing();
-        assert_eq!(collector.read(time()).unwrap(), []);
     }
 
     #[test]
@@ -533,25 +479,27 @@ mod tests {
         assert_eq!(check_path(watched).await.exists, Some(true));
     }
 
+    /// Each path is its own, under its own series.
     #[test]
     fn the_collector_reports_each_path() {
         let folder = tempfile::tempdir().unwrap();
-        let collector = FileCollector::new(
-            vec![path_of(folder.path()), path_of(&folder.path().join("nope"))],
-            Duration::from_millis(20),
-        )
-        .unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let looks = collector.background.newest();
-            if let [Some(there), Some(missing)] = looks.as_slice() {
-                assert_eq!(there.exists, Some(true));
-                assert_eq!(missing.exists, Some(false));
-                break;
-            }
-            assert!(Instant::now() < deadline, "{looks:?}");
-            std::thread::sleep(Duration::from_millis(10));
+        let paths = vec![path_of(folder.path()), path_of(&folder.path().join("nope"))];
+        let mut read = Vec::new();
+        for mut collector in FileCollector::each(paths.clone()) {
+            read.extend(read_now(collector.as_mut(), time()));
         }
+        each_is_for_a_series(&read);
+        let exists = |path: &str| {
+            read.iter()
+                .find(|entry| entry.metric == "file.exists" && entry.series == [path])
+                .map(|entry| entry.reading.clone())
+        };
+        let value = |yes| {
+            Some(maxnines_protocol::entries::Reading::Value(
+                maxnines_protocol::entries::EntryValue::Bool(yes),
+            ))
+        };
+        assert_eq!(exists(&paths[0]), value(true));
+        assert_eq!(exists(&paths[1]), value(false));
     }
 }

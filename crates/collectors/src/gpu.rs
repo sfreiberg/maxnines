@@ -1,14 +1,13 @@
 //! How busy each GPU is, and how much memory it's using. Only built for macOS so far,
 //! where IOKit publishes each GPU's own statistics to anyone, without extra rights.
 
-use anyhow::Result;
 use chrono::{DateTime, Utc};
 use maxnines_protocol::descriptions::{Description, names_of};
 use maxnines_protocol::entries::Entry;
 
-use crate::Collector;
 use crate::descriptions::GPU;
 use crate::entries::Entries;
+use crate::{Blocking, Collector};
 
 /// Where macOS keeps how busy a GPU is: Apple's own GPUs and AMD's say the first,
 /// and some older drivers the second.
@@ -76,8 +75,11 @@ impl Collector for GpuCollector {
         &GPU
     }
 
-    fn read(&mut self, time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(gpu_entries(&named_apart(platform::readings()), time))
+    fn read(&mut self, time: DateTime<Utc>) -> crate::Reading<'_> {
+        Box::pin(async move {
+            let readings = Blocking::new(()).run(|_| platform::readings()).await?;
+            Ok(gpu_entries(&named_apart(readings), time))
+        })
     }
 }
 
@@ -190,7 +192,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::entries::testing::{every_metric_has_an_entry, said, time};
+    use crate::entries::testing::{every_metric_has_an_entry, read_now, said, time};
 
     #[test]
     fn gpu_entries_have_a_series_for_each_gpu() {
@@ -234,7 +236,7 @@ mod tests {
     /// What a real collection says is entries for exactly the collector's metrics.
     #[test]
     fn what_this_hosts_gpus_really_say_becomes_entries_for_their_metrics() {
-        let entries = GpuCollector.read(time()).unwrap();
+        let entries = read_now(&mut GpuCollector, time());
         every_metric_has_an_entry(&GpuCollector, &entries);
     }
 

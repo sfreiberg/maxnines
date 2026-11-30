@@ -11,21 +11,20 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, Utc};
 use maxnines_checks::descriptions::CHECK;
-use maxnines_checks::{Credentials, failed_report, limit, run_signed_in, timed_out_report};
+use maxnines_checks::{Credentials, limit, run_signed_in};
 use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::{Check, CheckKind, LocalCheck, MAX_CHECK_NAME_LEN, is_check_name};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::background::{Background, FAILED_UNEXPECTEDLY};
 use crate::collector::Collector;
+use maxnines_collectors::{Reading, Schedule};
 
 /// How long a check gets to report once its own time limit is up.
 const GRACE: Duration = Duration::from_secs(1);
@@ -189,8 +188,11 @@ pub fn load_check_definitions(definitions: &mut CheckDefinitions, folder: &Path)
 
 /// Each check's newest result, as the checks themselves give it, which is how the
 /// server keeps the results of the checks it runs too.
+/// One check, run on its own interval under its own name, or why it can't be.
 pub struct CheckCollector {
-    background: Background<Value>,
+    ready: Ready,
+    /// The config's interval, which no check runs more often than.
+    interval: Duration,
 }
 
 /// A check ready to run, or why one the server asked for can't.
@@ -236,47 +238,20 @@ fn every(wanted: Option<Duration>, interval: Duration) -> Duration {
 }
 
 impl CheckCollector {
-    /// `checks` come whole from the server, and never sign in. `local` picks from
-    /// the checks the agent's config defines. Each check's newest result goes with
-    /// every sample until it runs again, so a page showing the newest sample still
-    /// shows every check.
-    pub fn new(
+    /// One for each check: `checks` come whole from the server, and never sign in.
+    /// `local` picks from the checks the agent's config defines.
+    pub fn each(
         checks: Vec<Check>,
         local: &[LocalCheck],
         definitions: &CheckDefinitions,
         interval: Duration,
-    ) -> Result<Self> {
-        let ready = checks
+    ) -> Vec<Box<dyn Collector>> {
+        checks
             .into_iter()
             .map(Ready::sent)
-            .chain(local.iter().map(|choice| Ready::local(choice, definitions)));
-        let mut background = Background::new();
-        for item in ready {
-            let (check, credentials) = match item {
-                Ready::Run(check, credentials) => (check, credentials),
-                Ready::Broken { name, why } => {
-                    background
-                        .constant(json!({ "name": name, "up": 0, "error": why }), interval)?;
-                    continue;
-                }
-            };
-            let late = timed_out_report(&check);
-            let broke = failed_report(&check, FAILED_UNEXPECTEDLY);
-            let (every, limit) = (every(check.interval, interval), limit(&check) + GRACE);
-            let check = Arc::new((check, credentials));
-            let panicked = broke.clone();
-            background.repeat_one(
-                every,
-                Some(limit),
-                move || {
-                    let check = check.clone();
-                    async move { run_signed_in(&check.0, check.1.as_ref()).await }
-                },
-                move |found| found.unwrap_or_else(|missed| missed.pick(&late, &broke)),
-                panicked,
-            )?;
-        }
-        Ok(Self { background })
+            .chain(local.iter().map(|choice| Ready::local(choice, definitions)))
+            .map(|ready| Box::new(Self { ready, interval }) as Box<dyn Collector>)
+            .collect()
     }
 }
 
@@ -289,12 +264,33 @@ impl Collector for CheckCollector {
         &CHECK
     }
 
-    fn reads_on_its_own(&self) -> bool {
-        true
+    fn series(&self) -> Vec<String> {
+        let name = match &self.ready {
+            Ready::Run(check, _) => &check.name,
+            Ready::Broken { name, .. } => name,
+        };
+        vec![name.clone()]
     }
 
-    fn read(&mut self, _time: DateTime<Utc>) -> Result<Vec<Entry>> {
-        Ok(self.background.read(result_entries))
+    fn schedule(&self) -> Schedule {
+        match &self.ready {
+            Ready::Run(check, _) => {
+                Schedule::every(every(check.interval, self.interval)).limit(limit(check) + GRACE)
+            }
+            Ready::Broken { .. } => Schedule::every(self.interval),
+        }
+    }
+
+    fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
+        Box::pin(async move {
+            match &self.ready {
+                Ready::Run(check, credentials) => {
+                    let result = run_signed_in(check, credentials.as_ref()).await;
+                    Ok(result_entries(&result, time))
+                }
+                Ready::Broken { why, .. } => Err(anyhow!("{why}")),
+            }
+        })
     }
 }
 
@@ -306,24 +302,55 @@ fn result_entries(result: &Value, time: DateTime<Utc>) -> Vec<Entry> {
 
 #[cfg(test)]
 mod tests {
+    use maxnines_checks::timed_out_report;
+    use std::sync::Arc;
+
+    use serde_json::json;
     use std::net::TcpListener;
     use std::thread;
-    use std::time::Instant;
 
-    use maxnines_collectors::entries::testing::{every_entry_is_for_its_metrics, time};
+    use maxnines_collectors::entries::testing::{
+        every_entry_is_for_its_metrics, time, try_read_now,
+    };
+    use maxnines_protocol::entries::EntryValue;
 
     use super::*;
-    use crate::background::testing::{each_is_for_a_series, read_after_breaking, read_once};
+    use crate::running::testing::each_is_for_a_series;
 
-    /// Running nothing, so nothing is reached.
+    /// One that can't run, so nothing is reached.
     fn checking_nothing() -> CheckCollector {
-        CheckCollector::new(
-            Vec::new(),
-            &[],
-            &CheckDefinitions::new(),
-            Duration::from_secs(3600),
-        )
-        .unwrap()
+        CheckCollector {
+            ready: Ready::Broken {
+                name: "nothing".to_string(),
+                why: "it can't run".to_string(),
+            },
+            interval: Duration::from_secs(3600),
+        }
+    }
+
+    /// One reading of each check, by name: what it read, or why it couldn't.
+    fn read_each(
+        collectors: Vec<Box<dyn Collector>>,
+    ) -> BTreeMap<String, Result<Vec<Entry>, String>> {
+        collectors
+            .into_iter()
+            .map(|mut collector| {
+                let name = collector.series()[0].clone();
+                let read =
+                    try_read_now(collector.as_mut(), time()).map_err(|error| error.to_string());
+                (name, read)
+            })
+            .collect()
+    }
+
+    /// Whether a check's reading says it's up.
+    fn up(read: &[Entry]) -> Option<bool> {
+        read.iter()
+            .find(|entry| entry.metric == "check.up")
+            .and_then(|entry| match &entry.reading {
+                maxnines_protocol::entries::Reading::Value(EntryValue::Bool(up)) => Some(*up),
+                _ => None,
+            })
     }
 
     /// What a result says is in `maxnines_checks`, which the server shares. Here
@@ -355,102 +382,18 @@ mod tests {
     }
 
     #[test]
-    fn each_checks_result_is_its_own_and_handed_over_once() {
-        let ping = Check::new("gateway", CheckKind::Ping, "192.0.2.1");
-        let mut collector = CheckCollector {
-            background: Background::holding([
-                timed_out_report(&ping),
-                json!({ "name": "port", "kind": "tcp", "up": 1 }),
-            ]),
-        };
-        let read = read_once(&mut collector);
-        each_is_for_a_series(&read);
-        every_entry_is_for_its_metrics(&collector, &read);
-        let of = |check: &str| -> Vec<&str> {
-            let own = read.iter().filter(|entry| entry.series == [check]);
-            own.map(|entry| entry.metric.as_str()).collect()
-        };
-        // Each has the metrics of its own kind and no others.
-        assert_eq!(of("gateway").len() + of("port").len(), read.len());
-        assert!(of("gateway").contains(&"check.packet_loss"));
-        assert!(!of("gateway").contains(&"check.connect"));
-        assert!(of("port").contains(&"check.connect"));
-        assert!(!of("port").contains(&"check.packet_loss"));
-    }
-
-    /// Nothing was published for it, so the check's row is still the run before's,
-    /// which is handed over too if it hadn't been. As with any run that panicked,
-    /// the check is down and its error says why.
-    #[test]
-    fn a_run_that_panics_as_it_is_published_says_the_check_failed_unexpectedly() {
-        let web = Check::new("site", CheckKind::Http, "https://example.com/");
-        let known = json!({ "name": "site", "kind": "http", "up": 1, "status": 200 });
-        let mut collector = CheckCollector {
-            background: Background::unpublished_after(
-                known.clone(),
-                failed_report(&web, FAILED_UNEXPECTEDLY),
-            ),
-        };
-        assert_eq!(collector.background.newest(), [Some(known.clone())]);
-        let broke = read_after_breaking(&mut collector, |time| result_entries(&known, time));
-        every_entry_is_for_its_metrics(&collector, &broke);
-        // The metrics of its kind, as the run before said, each under its name.
-        let metrics = |read: &[Entry]| -> Vec<String> {
-            read.iter().map(|entry| entry.metric.clone()).collect()
-        };
-        assert_eq!(metrics(&broke), metrics(&result_entries(&known, time())));
-        assert!(broke.iter().all(|entry| entry.series == ["site"]));
-        let value = |metric: &str| {
-            let entry = broke.iter().find(|entry| entry.metric == metric).unwrap();
-            match &entry.reading {
-                maxnines_protocol::entries::Reading::Value(value) => json!(value),
-                other => panic!("{metric}: {other:?}"),
-            }
-        };
-        assert_eq!(value("check.up"), json!(false));
-        assert_eq!(value("check.error"), json!(FAILED_UNEXPECTEDLY));
-    }
-
-    #[test]
-    fn running_no_checks_says_nothing() {
-        let mut collector = checking_nothing();
-        assert_eq!(collector.read(time()).unwrap(), []);
-    }
-
-    /// Each check's newest result, together.
-    fn results(collector: &CheckCollector) -> Value {
-        Value::Array(
-            collector
-                .background
-                .newest()
-                .into_iter()
-                .flatten()
-                .collect(),
-        )
-    }
-
-    #[test]
     fn the_collector_reports_what_its_checks_found() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let target = listener.local_addr().unwrap().to_string();
         let check = Check::new("a", CheckKind::Tcp, &target);
-        let collector = CheckCollector::new(
+        let interval = Duration::from_secs(15);
+        let read = read_each(CheckCollector::each(
             vec![check],
             &[],
             &CheckDefinitions::new(),
-            Duration::from_millis(20),
-        )
-        .unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let output = results(&collector);
-            if output[0]["up"] == 1 {
-                break;
-            }
-            assert!(Instant::now() < deadline, "{output}");
-            thread::sleep(Duration::from_millis(10));
-        }
+            interval,
+        ));
+        assert_eq!(up(read["a"].as_ref().unwrap()), Some(true), "{read:?}");
     }
 
     /// A newer server can add a kind of check without the other checks stopping.
@@ -467,35 +410,15 @@ mod tests {
         .unwrap();
         config.validate_sent().unwrap();
         let checks = config.collectors["checks"].checks.clone().unwrap();
-        let collector = CheckCollector::new(
+        let collectors = CheckCollector::each(
             checks,
             &[],
             &CheckDefinitions::new(),
-            Duration::from_millis(20),
-        )
-        .unwrap();
-
-        let output = collect_until(&collector, |output| {
-            output
-                .as_array()
-                .is_some_and(|rows| rows.iter().any(|row| row["up"] == 1))
-        });
-        let row = |name: &str| {
-            output
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|row| row["name"] == name)
-                .unwrap()
-                .clone()
-        };
-        assert_eq!(row("port")["up"], 1, "{output}");
-        assert_eq!(row("burrow")["up"], 0, "{output}");
-        assert_eq!(
-            row("burrow")["error"],
-            CheckKind::UNKNOWN_MESSAGE,
-            "{output}"
+            Duration::from_secs(15),
         );
+        let read = read_each(collectors);
+        assert_eq!(up(read["port"].as_ref().unwrap()), Some(true), "{read:?}");
+        assert_eq!(read["burrow"], Err(CheckKind::UNKNOWN_MESSAGE.to_string()));
         assert!(CheckKind::UNKNOWN_MESSAGE.contains("upgrading"));
     }
 
@@ -510,42 +433,21 @@ mod tests {
         );
     }
 
-    /// The names of the checks in one sample.
-    fn names(output: &Value) -> Vec<String> {
-        output
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|result| result["name"].as_str().map(str::to_string))
-            .collect()
-    }
-
+    /// A check asking for a longer interval than the config's runs on it.
     #[test]
-    fn a_slower_check_runs_less_often_and_keeps_its_result_between_runs() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let target = listener.local_addr().unwrap().to_string();
-        let fast = Check::new("fast", CheckKind::Tcp, &target);
-        // Once a second, where the fast one runs every 20ms.
+    fn a_slower_check_runs_less_often() {
+        let target = "127.0.0.1:1";
+        let fast = Check::new("fast", CheckKind::Tcp, target);
         let slow = Check {
-            interval: Some(Duration::from_secs(1)),
-            ..Check::new("slow", CheckKind::Tcp, &target)
+            interval: Some(Duration::from_secs(60)),
+            ..Check::new("slow", CheckKind::Tcp, target)
         };
-        let collector = CheckCollector::new(
-            vec![fast, slow],
-            &[],
-            &CheckDefinitions::new(),
-            Duration::from_millis(20),
-        )
-        .unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while names(&results(&collector)) != ["fast", "slow"] {
-            assert!(Instant::now() < deadline, "the slow check never ran");
-            thread::sleep(Duration::from_millis(5));
-        }
-        // Still there on later samples, though it hasn't run again.
-        thread::sleep(Duration::from_millis(100));
-        assert_eq!(names(&results(&collector)), ["fast", "slow"]);
+        let interval = Duration::from_secs(15);
+        let collectors =
+            CheckCollector::each(vec![fast, slow], &[], &CheckDefinitions::new(), interval);
+        let every: Vec<Option<Duration>> =
+            collectors.iter().map(|one| one.schedule().every).collect();
+        assert_eq!(every, [Some(interval), Some(Duration::from_secs(60))]);
     }
 
     /// Somewhere to connect to that counts the connections.
@@ -560,44 +462,6 @@ mod tests {
             }
         });
         (target, count)
-    }
-
-    #[test]
-    fn a_slower_check_reaches_its_target_less_often() {
-        use std::sync::atomic::Ordering::Relaxed;
-
-        let (fast_target, fast) = counted();
-        let (slow_target, slow) = counted();
-        let checks = vec![
-            Check::new("fast", CheckKind::Tcp, &fast_target),
-            Check {
-                interval: Some(Duration::from_secs(1)),
-                ..Check::new("slow", CheckKind::Tcp, &slow_target)
-            },
-        ];
-        let started = Instant::now();
-        let _collector = CheckCollector::new(
-            checks,
-            &[],
-            &CheckDefinitions::new(),
-            Duration::from_millis(20),
-        )
-        .unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while fast.load(Relaxed) < 20 {
-            assert!(Instant::now() < deadline, "the fast check stopped");
-            thread::sleep(Duration::from_millis(5));
-        }
-        // The slow one runs once a second, wherever in the first its turn falls.
-        // Running it with every sample would make it about as many as the fast one.
-        let slow_runs = slow.load(Relaxed) as u64;
-        let fast_runs = fast.load(Relaxed);
-        let seconds = started.elapsed().as_secs();
-        assert!(
-            slow_runs <= 1 + seconds,
-            "{slow_runs} slow, {fast_runs} fast in {seconds}s"
-        );
     }
 
     fn defined(kind: &str, target: &str) -> CheckDefinition {
@@ -783,18 +647,6 @@ mod tests {
         assert_eq!(bastion.private_key_file, Some(folder.path().join("key")));
     }
 
-    fn collect_until(collector: &CheckCollector, done: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let output = results(collector);
-            if done(&output) {
-                return output;
-            }
-            assert!(Instant::now() < deadline, "gave up waiting: {output}");
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     #[test]
     fn a_rule_runs_the_checks_the_config_defines_and_only_those() {
         let (target, reached) = counted();
@@ -806,28 +658,19 @@ mod tests {
             },
             LocalCheck::new("nowhere"),
         ];
-        let collector =
-            CheckCollector::new(Vec::new(), &local, &definitions, Duration::from_millis(50))
-                .unwrap();
-
-        let output = collect_until(&collector, |output| {
-            output.as_array().is_some_and(|rows| rows.len() == 2)
-        });
-        let row = |name: &str| {
-            output
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|row| row["name"] == name)
-                .unwrap()
-                .clone()
-        };
-        // It went where the config says, as a mail check.
-        assert_eq!(row("cache")["kind"], "smtp", "{output}");
+        let interval = Duration::from_secs(15);
+        let read = read_each(CheckCollector::each(
+            Vec::new(),
+            &local,
+            &definitions,
+            interval,
+        ));
+        // It went where the config says.
+        assert!(read["cache"].is_ok(), "{read:?}");
         assert!(reached.load(std::sync::atomic::Ordering::Relaxed) > 0);
         assert_eq!(
-            row("nowhere"),
-            json!({ "name": "nowhere", "up": 0, "error": "the agent's config has no check named \"nowhere\"" })
+            read["nowhere"],
+            Err("the agent's config has no check named \"nowhere\"".to_string())
         );
     }
 }
