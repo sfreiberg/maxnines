@@ -462,7 +462,6 @@ fn a_metric_whose_kind_nothing_says_is_read_as_what_it_was_first_stored_as() {
 #[test]
 fn a_metric_that_is_only_said_as_entries_has_nothing_until_it_is_said() {
     let mut store = in_memory();
-    collected(&mut store, "a", 1000, 10.0);
     let mut metric = numbers("cpu.busy", &[]);
     metric.source = Source::Unsent;
 
@@ -720,6 +719,33 @@ fn hosts_with_names_agents_choose_come_back_unharmed() {
     assert_eq!(averages(&chart(&store, host, &cpu()).series[0]), [10.0]);
     let sum = calculate(&store, &cpu(), Calculation::Sum, &[(host, "All")], false);
     assert_eq!(averages(&sum.series[0]), [10.0]);
+}
+
+/// What tells series apart is an agent's to choose, and comes back exactly as it
+/// was sent.
+#[test]
+fn series_values_agents_choose_come_back_unharmed() {
+    let mut store = in_memory();
+    let odd = ["eth0.100", "$.x", "we\"ird", "'; DROP TABLE hosts; --", "ünï"];
+    for time_ms in [0, 15_000] {
+        let entries = odd
+            .iter()
+            .map(|name| entry("network.received_bytes", &[name], time_ms, number("10")))
+            .collect();
+        say(&mut store, "a", entries);
+    }
+    let metric = numbers("network.received_bytes", &["interface"]);
+    let mut expected = odd.to_vec();
+    expected.sort_unstable();
+
+    let charted = chart(&store, "a", &metric);
+    let mut charted = names(&charted);
+    charted.sort_unstable();
+    assert_eq!(charted, expected);
+    let newest = newest(&store, &metric);
+    let mut current: Vec<&str> = newest.iter().map(|read| read.series.as_str()).collect();
+    current.sort_unstable();
+    assert_eq!(current, expected);
 }
 
 #[test]
@@ -989,60 +1015,4 @@ fn reads_see_writes_and_work_while_writes_continue() {
 
     let newest = reader.newest(&cpu(), ms(0), ms(HOUR_MS)).unwrap();
     assert_eq!(newest[0].time, ms(49));
-}
-
-// ---- Entries, or else collectors' output, which goes when collectors' output does
-
-/// A built-in metric as it is once its description says how it's stored.
-fn cpu_either_way() -> Metric {
-    let mut metric = (*crate::metrics::find("cpu.usage").unwrap()).clone();
-    metric.stored = cpu().stored;
-    metric
-}
-
-fn collected(store: &mut TestStore, host: &str, time_ms: i64, usage: f64) {
-    let sample = Sample {
-        time: ms(time_ms),
-        metrics: BTreeMap::from([("cpu".to_string(), json!({ "usage_percent": usage }))]),
-    };
-    let new = NewSample::collected(host.to_string(), "host".to_string(), sample);
-    store.write(&[new]).unwrap();
-}
-
-#[test]
-fn a_metric_nothing_has_said_as_entries_is_read_from_collectors_output() {
-    let mut store = in_memory();
-    collected(&mut store, "a", 1000, 10.0);
-    collected(&mut store, "a", 2000, 30.0);
-    let metric = cpu_either_way();
-
-    let result = chart(&store, "a", &metric);
-    assert_eq!(names(&result), [""]);
-    assert_eq!(averages(&result.series[0]), [20.0]);
-    assert_eq!(
-        values(&newest_until(&store, &metric, 60_000)),
-        [("a", "", 2000, 30.0)]
-    );
-    assert_eq!(trends(&store, &metric, 0, HOUR_MS)[0].samples, 2);
-    let sum = calculate(&store, &metric, Calculation::Sum, &[("a", "All")], false);
-    assert_eq!(averages(&sum.series[0]), [20.0]);
-}
-
-#[test]
-fn a_host_that_says_entries_is_charted_from_them_beside_one_that_does_not() {
-    let mut store = in_memory();
-    collected(&mut store, "old", 1000, 10.0);
-    say(&mut store, "new", vec![entry("cpu.usage", &[], 1000, number("70.0"))]);
-    let metric = cpu_either_way();
-
-    let old = chart(&store, "old", &metric);
-    assert_eq!((names(&old), averages(&old.series[0])), (vec![""], vec![10.0]));
-    let new = chart(&store, "new", &metric);
-    assert_eq!((names(&new), averages(&new.series[0])), (vec![""], vec![70.0]));
-
-    // Across hosts, a metric that's said as entries at all is read from them alone.
-    assert_eq!(
-        values(&newest_until(&store, &metric, 60_000)),
-        [("new", "", 1000, 70.0)]
-    );
 }

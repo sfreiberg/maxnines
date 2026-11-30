@@ -25,7 +25,7 @@ use crate::models::DatabaseStats;
 use crate::presence::Reach;
 use crate::registration::{HostRecord, HostState};
 use crate::remote_checks::{LOCAL_HOST_ID, LOCAL_HOSTNAME};
-use crate::store::{NewSample, Said, StoreStats, WriteCounts, WriterCommand};
+use crate::store::{NewSample, StoreStats, WriteCounts, WriterCommand};
 use crate::times::{self, Timestamp};
 
 const HOUR: TimeDelta = TimeDelta::hours(1);
@@ -349,7 +349,7 @@ async fn save(state: &AppState, entries: Vec<Entry>, time: Timestamp) {
         host_id: LOCAL_HOST_ID.to_string(),
         hostname: LOCAL_HOSTNAME.to_string(),
         time,
-        said: Said::Entries(entries),
+        entries,
     });
     if state.writer.send(command).await.is_err() {
         warn!("the metrics writer has stopped, so the server's own numbers were dropped");

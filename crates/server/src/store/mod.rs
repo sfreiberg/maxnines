@@ -6,12 +6,11 @@
 mod clickhouse;
 mod duckdb;
 mod entries;
-mod flatten;
 pub mod rollups;
 mod shared;
 pub mod worked_out;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +19,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
-use maxnines_protocol::Sample;
 use maxnines_protocol::entries::{Entry, Reading};
 use serde::Serialize;
 use serde_json::Value;
@@ -410,40 +408,19 @@ pub struct NewSample {
     pub host_id: String,
     pub hostname: String,
     /// When it was sent, which with its host is what tells it from every other, and
-    /// what an agent is told once it's stored. What it says is dated by this too when
-    /// it's a collector's output, where each entry has a time of its own.
+    /// what an agent is told once it's stored. Each entry has a time of its own.
     pub time: Timestamp,
-    pub said: Said,
-}
-
-/// What a sample says, in whichever of the two ways it was said.
-pub enum Said {
-    /// Each collector's output by its name, whatever its shape.
-    Collected(BTreeMap<String, Value>),
-    /// A flat list of readings, each for one metric and one series.
-    Entries(Vec<Entry>),
+    /// What was read, each for one metric and one series.
+    pub entries: Vec<Entry>,
 }
 
 impl NewSample {
-    /// A sample of collectors' output.
-    pub fn collected(host_id: String, hostname: String, sample: Sample) -> Self {
-        Self {
-            host_id,
-            hostname,
-            time: sample.time,
-            said: Said::Collected(sample.metrics),
-        }
-    }
-
     /// How many readings it holds. An entry with an error or nothing to say isn't one.
     fn values(&self) -> u64 {
-        match &self.said {
-            Said::Collected(metrics) => metrics.values().map(count_values).sum(),
-            Said::Entries(entries) => entries
-                .iter()
-                .filter(|entry| matches!(entry.reading, Reading::Value(_)))
-                .count() as u64,
-        }
+        self.entries
+            .iter()
+            .filter(|entry| matches!(entry.reading, Reading::Value(_)))
+            .count() as u64
     }
 }
 
@@ -770,16 +747,6 @@ fn save(
     false
 }
 
-/// How many readings a collector's output holds.
-fn count_values(value: &Value) -> u64 {
-    match value {
-        Value::Null => 0,
-        Value::Array(items) => items.iter().map(count_values).sum(),
-        Value::Object(fields) => fields.values().map(count_values).sum(),
-        _ => 1,
-    }
-}
-
 #[cfg(test)]
 pub mod testing {
     use std::sync::Mutex;
@@ -949,7 +916,7 @@ mod tests {
                 host_id: "host-1".to_string(),
                 hostname: hostname.to_string(),
                 time: at(n),
-                said: Said::Collected(BTreeMap::new()),
+                entries: Vec::new(),
             },
             acks: acks.clone(),
         }
@@ -1060,18 +1027,6 @@ mod tests {
     }
 
     #[test]
-    fn every_reading_in_a_collectors_output_is_counted() {
-        let output = serde_json::json!({
-            "usage": 1.5,
-            "name": "text",
-            "missing": null,
-            "per_core": [1, 2],
-            "load": { "one": 1, "five": { "deep": 2 } },
-        });
-        assert_eq!(count_values(&output), 6);
-    }
-
-    #[test]
     fn an_entry_is_counted_as_a_reading_only_when_it_has_a_value() {
         let entry = |reading| Entry {
             metric: "cpu.usage".to_string(),
@@ -1083,12 +1038,12 @@ mod tests {
             host_id: "host-1".to_string(),
             hostname: "web".to_string(),
             time: at(1),
-            said: Said::Entries(vec![
+            entries: vec![
                 entry(Reading::Value(EntryValue::Bool(true))),
                 entry(Reading::Value(EntryValue::Text("active".to_string()))),
                 entry(Reading::Error("refused".to_string())),
                 entry(Reading::Nothing),
-            ]),
+            ],
         };
         assert_eq!(sample.values(), 2);
     }
@@ -1128,7 +1083,7 @@ mod tests {
                 host_id: "host-1".to_string(),
                 hostname: "web".to_string(),
                 time: at(n),
-                said: Said::Collected(BTreeMap::new()),
+                entries: Vec::new(),
             })
             .collect()
     }
@@ -1293,7 +1248,7 @@ mod tests {
             host_id: "host-1".to_string(),
             hostname: hostname.to_string(),
             time: at(n),
-            said: Said::Collected(BTreeMap::new()),
+            entries: Vec::new(),
         })
     }
 
@@ -1434,7 +1389,7 @@ mod tests {
                 host_id: "host-2".to_string(),
                 hostname: "b".to_string(),
                 time: at(2),
-                said: Said::Collected(BTreeMap::new()),
+                entries: Vec::new(),
             }),
         ] {
             sender.try_send(command).unwrap();

@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde_json::json;
 
 use super::*;
@@ -921,14 +923,17 @@ macro_rules! redis_info {
     };
 }
 
-/// Each row the built-in Redis template's work gives for INFO saying each of
-/// `infos` in turn, a minute apart, where discovery found `found`, with what the
-/// server works out from them: the last round's rows.
-fn redis_rows(found: Value, infos: &[&str]) -> Vec<Value> {
-    use maxnines_checks::templates::{Cell, Totals, metric_rows, picked, redis::info};
-    use maxnines_protocol::Sample;
-    use maxnines_protocol::templates::work::collector_of;
-    use std::collections::{BTreeMap, HashMap};
+/// A metric's whole name and the values of its series.
+type Named = (String, Vec<String>);
+
+/// What the built-in Redis template reads from INFO saying each of `infos` in
+/// turn, a minute apart, where discovery found `found`: each number and yes or no
+/// of the last round by its metric and series, with a running total as what it
+/// changed by in the minute before, and each `value` metric worked out from those
+/// as it is when it's read.
+fn redis_read(found: Value, infos: &[&str]) -> BTreeMap<Named, f64> {
+    use maxnines_checks::templates::{Cell, entries, picked, redis::info};
+    use maxnines_protocol::entries::{EntryValue, Reading};
 
     let template = built_in::all()
         .unwrap()
@@ -938,56 +943,91 @@ fn redis_rows(found: Value, infos: &[&str]) -> Vec<Value> {
         .template;
     let found = found.as_object().unwrap().clone();
     let work = work::database_work(&template, "cache", Some(&found));
-    let values = values::worked_out(&template);
-    let mut totals: HashMap<String, Totals> = HashMap::new();
-    let mut last_sent = values::LastSent::default();
     let start = crate::times::now();
-    let mut rows = Vec::new();
+    let mut rounds: Vec<BTreeMap<Named, f64>> = Vec::new();
     for (round, text) in infos.iter().enumerate() {
-        let mut read = Vec::new();
+        let time = start + chrono::TimeDelta::minutes(round as i64);
+        let mut read = BTreeMap::new();
         for query in &work.queries {
             // What the agent's Redis session gives: the reply, as a document.
             let reply = vec![vec![(
                 "reply".to_string(),
                 Cell::Reply(Box::new(info(text))),
             )]];
-            let totals = totals.entry(query.key.clone()).or_default();
-            read.extend(metric_rows(&picked(reply, query), query, "cache", totals));
+            let rows = picked(reply, query);
+            let seen = entries::seen(query, &rows).unwrap_or_default();
+            let columns = entries::columns(query, &seen);
+            for entry in entries::read("redis", "cache", query, &rows, &columns, time) {
+                let value = match entry.reading {
+                    Reading::Value(EntryValue::Number(number)) => number.as_f64().unwrap(),
+                    Reading::Value(EntryValue::Bool(yes)) => f64::from(u8::from(yes)),
+                    _ => continue,
+                };
+                read.insert((entry.metric, entry.series), value);
+            }
         }
-        let mut sample = Sample {
-            time: start + chrono::TimeDelta::minutes(round as i64),
-            metrics: BTreeMap::from([(collector_of("redis"), Value::Array(read))]),
-        };
-        values::work_out(
-            &mut sample,
-            &values,
-            std::slice::from_ref(&work),
-            &Value::Null,
-            &mut last_sent,
-        );
-        rows = sample.metrics[&collector_of("redis")]
-            .as_array()
-            .unwrap()
-            .clone();
+        rounds.push(read);
     }
-    rows
+
+    let last = rounds.pop().unwrap_or_default();
+    let before = rounds.pop();
+    let total = |metric: &str| {
+        let key = metric.trim_start_matches("redis.");
+        let metrics = template.queries.iter().flat_map(|query| &query.metrics);
+        metrics
+            .filter(|described| described.key == key)
+            .any(|described| described.total)
+    };
+    let mut values = BTreeMap::new();
+    for ((metric, series), value) in &last {
+        let named = (metric.clone(), series.clone());
+        if !total(metric) {
+            values.insert(named, *value);
+        } else if let Some(earlier) = before.as_ref().and_then(|before| before.get(&named)) {
+            values.insert(named, value - earlier);
+        }
+    }
+    // Each series that had any of a `value` metric's inputs read, with what each
+    // input was read as in the last round and the one before.
+    let facts = values::facts_of(&Value::Null);
+    for (metric, described) in values::read_values(&template) {
+        let value = values::ReadValue::of(&described).unwrap();
+        let read_as = |round: &BTreeMap<Named, f64>, series: &Vec<String>| -> Vec<Option<f64>> {
+            let inputs = described.inputs.iter();
+            inputs
+                .map(|input| round.get(&(input.metric.clone(), series.clone())).copied())
+                .collect()
+        };
+        let series: BTreeSet<&Vec<String>> = last
+            .keys()
+            .filter(|(read, _)| described.inputs.iter().any(|input| input.metric == *read))
+            .map(|(_, series)| series)
+            .collect();
+        for series in series {
+            let now = read_as(&last, series);
+            let earlier = before.as_ref().map(|before| read_as(before, series));
+            let before = earlier
+                .as_deref()
+                .map(|read| values::Before { secs: 60.0, read });
+            if let Some(worked) = value.at(&now, before, &facts) {
+                values.insert((metric.clone(), series.clone()), worked);
+            }
+        }
+    }
+    values
 }
 
-/// The one row of a query's whose labels hold these, besides the database's.
-fn redis_row<'a>(rows: &'a [Value], query: &str, labels: Value) -> &'a Value {
-    let matching: Vec<&Value> = rows
-        .iter()
-        .filter(|row| row["_query"] == query)
-        .filter(|row| {
-            labels
-                .as_object()
-                .unwrap()
-                .iter()
-                .all(|(name, value)| &row["labels"][name] == value)
-        })
-        .collect();
-    assert_eq!(matching.len(), 1, "{query} {labels}: {rows:#?}");
-    matching[0]
+/// What the template read of one of its metrics for a series, after the database's.
+fn redis_value(read: &BTreeMap<Named, f64>, metric: &str, labels: &[&str]) -> Option<f64> {
+    let mut series = vec!["cache".to_string()];
+    series.extend(labels.iter().map(|label| label.to_string()));
+    read.get(&(format!("redis.{metric}"), series)).copied()
+}
+
+/// Whether the template read anything of a metric, for any series.
+fn redis_read_any(read: &BTreeMap<Named, f64>, metric: &str) -> bool {
+    let metric = format!("redis.{metric}");
+    read.keys().any(|(read, _)| *read == metric)
 }
 
 #[test]
@@ -1010,76 +1050,58 @@ fn the_built_in_redis_template_reads_what_real_redis_says() {
 
     // A primary with no limit and one replica, then the same with a limit it's
     // evicting keys to stay under.
-    let rows = redis_rows(
+    let read = redis_read(
         found.clone(),
         &[redis_info!("primary"), redis_info!("maxmemory")],
     );
-    let server = redis_row(&rows, "server", json!({ "instance": "cache" }));
-    assert_eq!(server["memory_limit"], 4_194_304.0);
-    let used = server["memory_used"].as_f64().unwrap();
-    assert!((100.0..101.0).contains(&used), "{server}");
+    let value = |metric: &str| redis_value(&read, metric, &[]);
+    assert_eq!(value("memory_limit"), Some(4_194_304.0));
+    let used = value("memory_used").unwrap();
+    assert!((100.0..101.0).contains(&used), "{read:?}");
     // Running totals are what changed in the minute between.
-    assert_eq!(server["evicted"], 832.0);
-    assert_eq!(server["last_save_ok"], 1.0);
-    assert_eq!(server["refused"], 0.0);
-    assert!(
-        server["connections_used"].as_f64().unwrap() > 0.0,
-        "{server}"
-    );
-    let primary = redis_row(&rows, "primary", json!({}));
+    assert_eq!(value("evicted"), Some(832.0));
+    assert_eq!(value("last_save_ok"), Some(1.0));
+    assert_eq!(value("refused"), Some(0.0));
+    assert!(value("connections_used").unwrap() > 0.0, "{read:?}");
     assert_eq!(
-        (&primary["replica"], &primary["replicas"]),
-        (&json!(0.0), &json!(1.0))
+        (value("replicas"), value("replicas_online")),
+        (Some(1.0), Some(1.0))
     );
-    assert_eq!(primary["replicas_online"], 1.0);
-    let replica = redis_row(
-        &rows,
-        "replicas",
-        json!({ "replica": "127.0.0.1", "port": "56380" }),
-    );
-    assert_eq!(replica["lag_bytes"], 10_057_467.0 - 60.0);
-    assert_eq!(replica["last_acknowledged"], 0.0);
+    let replica = |metric: &str| redis_value(&read, metric, &["127.0.0.1", "56380"]);
+    assert_eq!(replica("lag_bytes"), Some(10_057_467.0 - 60.0));
+    assert_eq!(replica("last_acknowledged"), Some(0.0));
 
     // No limit gives nothing used of it, rather than dividing by 0. Keys in two
     // databases.
-    let rows = redis_rows(found.clone(), &[redis_info!("standalone")]);
-    let server = redis_row(&rows, "server", json!({}));
-    assert_eq!(server["memory_limit"], 0.0);
-    assert!(server.get("memory_used").is_none(), "{server}");
-    let db0 = redis_row(&rows, "keyspace", json!({ "db": "db0" }));
-    assert_eq!((&db0["keys"], &db0["expires"]), (&json!(12.0), &json!(2.0)));
-    let db3 = redis_row(&rows, "keyspace", json!({ "db": "db3" }));
-    assert_eq!((&db3["keys"], &db3["expires"]), (&json!(2.0), &json!(1.0)));
-    assert!(
-        !rows.iter().any(|row| row["_query"] == "replicas"),
-        "{rows:#?}"
-    );
+    let read = redis_read(found.clone(), &[redis_info!("standalone")]);
+    assert_eq!(redis_value(&read, "memory_limit", &[]), Some(0.0));
+    assert_eq!(redis_value(&read, "memory_used", &[]), None, "{read:?}");
+    let db = |name: &str| {
+        let keys = redis_value(&read, "keys", &[name]);
+        (keys, redis_value(&read, "expires", &[name]))
+    };
+    assert_eq!(db("db0"), (Some(12.0), Some(2.0)));
+    assert_eq!(db("db3"), (Some(2.0), Some(1.0)));
+    assert!(!redis_read_any(&read, "last_acknowledged"), "{read:?}");
 
     // A background save that failed.
-    let rows = redis_rows(found, &[redis_info!("bgsave-failed")]);
-    assert_eq!(redis_row(&rows, "server", json!({}))["last_save_ok"], 0.0);
+    let read = redis_read(found, &[redis_info!("bgsave-failed")]);
+    assert_eq!(redis_value(&read, "last_save_ok", &[]), Some(0.0));
 
     // A replica, its link up, then down once its primary had gone.
     let replica = json!({ "version": "8.12.0", "role": "slave", "policy": "noeviction" });
-    let rows = redis_rows(replica.clone(), &[redis_info!("replica")]);
-    let up = redis_row(&rows, "replica", json!({}));
+    let read = redis_read(replica.clone(), &[redis_info!("replica")]);
+    let value = |metric: &str| redis_value(&read, metric, &[]);
+    assert_eq!(value("receiving"), Some(1.0));
     assert_eq!(
-        (&up["replica"], &up["receiving"]),
-        (&json!(1.0), &json!(1.0))
+        (value("last_received"), value("syncing")),
+        (Some(0.0), Some(0.0))
     );
-    assert_eq!(
-        (&up["last_received"], &up["syncing"]),
-        (&json!(0.0), &json!(0.0))
-    );
-    assert!(
-        !rows.iter().any(|row| row["_query"] == "primary"),
-        "{rows:#?}"
-    );
-    let rows = redis_rows(replica, &[redis_info!("replica-link-down")]);
-    let down = redis_row(&rows, "replica", json!({}));
-    assert_eq!(down["receiving"], 0.0);
+    assert!(!redis_read_any(&read, "replicas"), "{read:?}");
+    let read = redis_read(replica, &[redis_info!("replica-link-down")]);
+    assert_eq!(redis_value(&read, "receiving", &[]), Some(0.0));
     // Redis says -1 when it hasn't heard at all, which is nothing to chart.
-    assert!(down.get("last_received").is_none(), "{down}");
+    assert_eq!(redis_value(&read, "last_received", &[]), None, "{read:?}");
 }
 
 /// One of the templates MaxNines comes with, by its key.

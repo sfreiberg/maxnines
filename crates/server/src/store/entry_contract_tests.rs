@@ -5,14 +5,11 @@
 // tables hold, and `at_its_limit` leaves a host with as many series as it may have.
 // What a store answers from entries is in `entry_read_contract_tests.rs`.
 
-use std::collections::BTreeMap;
-
-use maxnines_protocol::Sample;
 use maxnines_protocol::entries::{Entry, EntryValue, Reading};
 use serde_json::json;
 
 use crate::store::shared::{MAX_NAME_BYTES, MAX_TEXT_BYTES};
-use crate::store::{NewSample, Said, Store};
+use crate::store::{NewSample, Store};
 
 /// A reading as a store holds it: its host, metric, series, when it was read in
 /// milliseconds, and its value.
@@ -100,7 +97,7 @@ fn said(host: &str, time_ms: i64, entries: Vec<Entry>) -> NewSample {
         host_id: host.to_string(),
         hostname: "host".to_string(),
         time: ms(time_ms),
-        said: Said::Entries(entries),
+        entries,
     }
 }
 
@@ -852,26 +849,4 @@ fn a_sample_of_entries_with_a_time_no_store_can_keep_is_refused() {
 
     assert!(store.write(&[said("a", before_1970, entries)]).is_err());
     assert_eq!(held(&store), HeldEntries::default());
-}
-
-/// Until every agent sends entries, a batch can hold samples of both kinds, and
-/// each is stored its own way.
-#[test]
-fn entries_and_collectors_output_are_stored_from_one_batch() {
-    let mut store = in_memory();
-    let sample = Sample {
-        time: ms(1000),
-        metrics: BTreeMap::from([("cpu".to_string(), json!({ "usage_percent": 12.5 }))]),
-    };
-    store
-        .write(&[
-            NewSample::collected("a".to_string(), "host".to_string(), sample),
-            said("a", 2000, vec![entry("cpu.usage", &[], 2000, number("20.5"))]),
-        ])
-        .unwrap();
-
-    assert_eq!(held(&store).numbers, [of("a", "cpu.usage", &[], 2000, 20.5)]);
-    let reader = store.reader().unwrap();
-    let output = reader.latest_output("a", "cpu", ms(0), ms(9000)).unwrap();
-    assert_eq!(output, Some(json!({ "usage_percent": 12.5 })));
 }

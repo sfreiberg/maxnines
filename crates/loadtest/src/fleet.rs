@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
 use maxnines_protocol::auth::Identity;
 use maxnines_protocol::entries::Sample;
-use maxnines_protocol::{AgentMessage, Backoff, EitherSample, RegistrationStatus, ServerMessage};
+use maxnines_protocol::{AgentMessage, Backoff, RegistrationStatus, ServerMessage};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::{
@@ -249,11 +249,11 @@ impl SimulatedAgent {
         if entries.is_empty() {
             return Ok(None);
         }
-        let sample = AgentMessage::Sample(EitherSample::Entries(Sample {
+        let sample = AgentMessage::Sample(Sample {
             time: waiting.taken_at,
             entries,
             refused: Vec::new(),
-        }));
+        });
         Ok(Some(serde_json::to_string(&sample)?))
     }
 
@@ -558,9 +558,7 @@ mod tests {
             resend: false,
         };
         let text = agent.sample_text(&away).unwrap().unwrap();
-        let AgentMessage::Sample(EitherSample::Entries(sample)) =
-            serde_json::from_str(&text).unwrap()
-        else {
+        let AgentMessage::Sample(sample) = serde_json::from_str(&text).unwrap() else {
             panic!("{text}");
         };
         assert_eq!(sample.time, started);

@@ -5,37 +5,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 
-use super::flatten::{DataType, Top};
-use crate::metrics::{METRICS, Source};
-
 /// Agents choose these names and how many series they have, so each is limited to
 /// stop one agent filling the database or the server's memory.
 pub const MAX_NAME_BYTES: usize = 512;
 pub const MAX_TEXT_BYTES: usize = 2048;
 pub const MAX_SERIES_PER_HOST: usize = 100_000;
-
-pub fn labels_key(labels: &[(String, String)]) -> String {
-    let mut key = String::new();
-    for (name, value) in labels {
-        key.push_str(name);
-        key.push('\0');
-        key.push_str(value);
-        key.push('\0');
-    }
-    key
-}
-
-/// The catalog knows which collectors report a map of things.
-pub fn top_of(collector: &str) -> Top {
-    let has_entries = METRICS
-        .iter()
-        .any(|metric| metric.collector == collector && matches!(metric.source, Source::Entries(_)));
-    if has_entries {
-        Top::Entries
-    } else {
-        Top::Fields
-    }
-}
 
 /// Cut at a character boundary, as text can be anything.
 pub fn shortened(text: &str) -> &str {
@@ -47,6 +21,30 @@ pub fn shortened(text: &str) -> &str {
         end -= 1;
     }
     &text[..end]
+}
+
+/// The label of an entry in a map of objects, like a network interface, in what
+/// collectors' output was stored as.
+pub const ENTRY_LABEL: &str = "key";
+
+/// What a number of collectors' output was stored as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataType {
+    Int,
+    Float,
+    Bool,
+    Text,
+}
+
+impl DataType {
+    pub fn parse(text: &str) -> Self {
+        match text {
+            "int" => Self::Int,
+            "bool" => Self::Bool,
+            "text" => Self::Text,
+            _ => Self::Float,
+        }
+    }
 }
 
 /// A series of a collector, as its ID, field name, data type and labels, by name.

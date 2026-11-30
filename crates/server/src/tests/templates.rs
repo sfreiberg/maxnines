@@ -1881,7 +1881,7 @@ async fn store_shop(server: &TestServer, host_id: &str, time: Timestamp, waiting
             host_id: host_id.to_string(),
             hostname: "web-1".to_string(),
             time,
-            said: crate::store::Said::Entries(said),
+            entries: said,
         },
         acks,
     };

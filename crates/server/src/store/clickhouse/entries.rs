@@ -758,4 +758,61 @@ mod tests {
 
         assert_eq!(count(&store, "SELECT count() FROM entry_flags"), 3);
     }
+
+    /// Before it's merged, an entry written twice still counts once in what's
+    /// charted.
+    #[test]
+    fn an_entry_written_twice_counts_once_before_merging() {
+        let mut store = in_memory();
+        let stop = "SYSTEM STOP MERGES entry_numbers";
+        wait(store.client.query(stop).execute()).unwrap();
+        let usage = |time_ms, value| vec![entry("cpu.usage", &[], time_ms, number(value))];
+        for (time_ms, value) in [(1000, "5"), (2000, "7"), (3000, "9")] {
+            say(&mut store, "a", usage(time_ms, value));
+        }
+        // Only the newest two are known after a restart, so an older one is written
+        // again.
+        let mut store = restarted(store);
+        say(&mut store, "a", usage(1000, "5"));
+        assert_eq!(count(&store, "SELECT count() FROM entry_numbers"), 4);
+
+        // 5, 7 and 9, not 5, 5, 7 and 9.
+        let result = chart(&store, "a", &cpu());
+        assert_eq!(averages(&result.series[0]), [7.0], "{result:?}");
+    }
+
+    #[test]
+    fn a_time_too_far_away_for_clickhouse_is_refused() {
+        let mut store = in_memory();
+        let after_the_last = crate::store::latest_sample() + chrono::TimeDelta::milliseconds(1);
+        for time in [after_the_last, chrono::DateTime::<chrono::Utc>::MAX_UTC] {
+            let sent = NewSample {
+                time,
+                ..said("a", 1000, Vec::new())
+            };
+            assert!(store.write(&[sent]).is_err(), "{time}");
+            let read = vec![entry_at("cpu.usage", &[], time, number("1"))];
+            assert!(store.write(&[said("a", 1000, read)]).is_err(), "{time}");
+        }
+        assert_eq!(held(&store), HeldEntries::default());
+    }
+
+    #[test]
+    fn stats_report_the_engine_and_every_row() {
+        let mut store = in_memory();
+        say(
+            &mut store,
+            "a",
+            vec![
+                entry("cpu.usage", &[], 1000, number("1")),
+                entry("cpu.usage", &[], 5000, number("2")),
+                entry("check.up", &["site"], 5000, flag(true)),
+            ],
+        );
+
+        let stats = store.reader().unwrap().stats(ms(4000)).unwrap();
+
+        assert_eq!(stats.engine, "ClickHouse");
+        assert_eq!(stats.total_rows, Some(3));
+    }
 }

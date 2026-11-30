@@ -27,7 +27,7 @@ use crate::facts::flatten;
 use crate::presence::Reached;
 use crate::registration::HostRecord;
 use crate::remote_checks::{RemoteCheck, Running};
-use crate::store::{NewSample, Said, WriterCommand};
+use crate::store::{NewSample, WriterCommand};
 use crate::times::{self, Timestamp};
 
 /// What reads a device's metrics, as a collector's name would say.
@@ -287,7 +287,7 @@ async fn save(to: &Running<'_>, host: &HostRecord, entries: Vec<Entry>, time: Ti
         host_id: host.id.clone(),
         hostname: host.hostname.clone(),
         time,
-        said: Said::Entries(entries),
+        entries,
     });
     if to.writer.send(command).await.is_err() {
         warn!("the metrics writer has stopped, so a UniFi device's readings were dropped");

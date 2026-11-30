@@ -22,7 +22,7 @@ use maxnines_collectors::host_templates::awaited as host_awaited;
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::templates::work::{
     CounterWork, CountersWork, DiscoverWork, Discovered, Instances, JoinWork, MAX_AWAITING,
-    MAX_COLUMNS, MAX_WORK, QueryWork, RegistryWork, TemplateErrors, TemplateWork,
+    MAX_COLUMNS, MAX_WORK, QueryWork, RegistryWork, TemplateWork,
 };
 use maxnines_protocol::templates::{
     Asked, Counters, DEFAULT_DISCOVERY_INTERVAL, Metric, Query, Target, Template, Version, fill,
@@ -53,12 +53,6 @@ pub fn instance_of(database: Option<&str>) -> String {
 /// after what's read changed.
 pub fn keep_read(found: &mut Vec<Discovered>, work: &[TemplateWork]) {
     found.retain(|one| is_read(work, &one.template, one.database.as_ref()));
-}
-
-/// Keeps only what's said to be going wrong for what's read, by `work`, as
-/// [`keep_read`] does what discovery found.
-pub fn keep_read_errors(said: &mut Vec<TemplateErrors>, work: &[TemplateWork]) {
-    said.retain(|one| is_read(work, &one.template, one.database.as_ref()));
 }
 
 fn is_read(work: &[TemplateWork], template: &str, database: Option<&String>) -> bool {

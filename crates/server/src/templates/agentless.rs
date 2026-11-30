@@ -33,7 +33,7 @@ use crate::metric_errors::MetricErrors;
 use crate::models::Database;
 use crate::remote_checks::RemoteCheck;
 use crate::rule_engine::Host;
-use crate::store::{NewSample, Said, WriterCommand};
+use crate::store::{NewSample, WriterCommand};
 use crate::times::{self, Timestamp};
 
 /// How long what's read is kept without being worked out again, so a change of a
@@ -344,7 +344,7 @@ pub async fn save_read(
         host_id,
         hostname,
         time,
-        said: Said::Entries(entries),
+        entries,
     });
     if writer.send(command).await.is_err() {
         warn!("the metrics writer has stopped, so what templates read was dropped");

@@ -1,6 +1,5 @@
-use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -12,12 +11,9 @@ use axum::response::Response;
 use ipnet::IpNet;
 use maxnines_protocol::actions::ActionResult;
 use maxnines_protocol::entries::{Entry, EntryValue, Reading};
-use maxnines_protocol::templates::work::{
-    DISCOVERED, Discovered, ERRORS, MAX_WORK, TemplateErrors, TemplateWork,
-};
+use maxnines_protocol::templates::work::{Discovered, MAX_WORK, TemplateWork};
 use maxnines_protocol::{
-    AgentMessage, COLLECTORS, EitherSample, ProtocolFit, Protocols, RegistrationStatus,
-    ServerMessage, auth,
+    AgentMessage, COLLECTORS, ProtocolFit, Protocols, RegistrationStatus, ServerMessage, auth,
 };
 use serde_json::Value;
 use tokio::sync::Notify;
@@ -36,9 +32,8 @@ use crate::metric_errors::can_keep;
 use crate::models::ConfigStatus;
 use crate::presence::Presence;
 use crate::registration::Admission;
-use crate::store::{NewSample, Said, WriterCommand, can_store};
-use crate::templates::values::{LastSent, strip_queries, work_out};
-use crate::templates::work::{forget_unread, keep_read, keep_read_errors, no_longer_awaited};
+use crate::store::{NewSample, WriterCommand, can_store};
+use crate::templates::work::{forget_unread, keep_read, no_longer_awaited};
 use crate::times::{self, Timestamp};
 
 /// Far more than real facts need, so one agent can't fill the database.
@@ -353,8 +348,6 @@ enum Job {
     Boot(Timestamp),
     /// What templates' discovery found, as the agent said at this time.
     Discovered(Vec<Discovered>, Timestamp),
-    /// What's going wrong reading templates, as a sample taken at this time said.
-    Errors(Vec<TemplateErrors>, Timestamp),
 }
 
 /// Reads from the agent and pings it until the connection ends, returning why.
@@ -384,10 +377,6 @@ async fn serve(
     let mut asked = None;
 
     let (jobs, job_queue) = mpsc::channel(JOB_QUEUE_SIZE);
-    // What the agent was last sent to read for its templates, which says which of
-    // their metrics worked out with CEL to work out as its samples arrive.
-    let sent_work: SentWork = Arc::default();
-    let mut last_sent = LastSent::default();
     let (config_sender, mut configs) = mpsc::channel(1);
     let (ack_sender, mut acks) = mpsc::channel(ACK_QUEUE_SIZE);
     // Told each time what the agent says changes what's going wrong reading its
@@ -403,7 +392,6 @@ async fn serve(
     let mut work = tokio::spawn(do_jobs(
         job_queue,
         config_sender,
-        sent_work.clone(),
         errors_changed.clone(),
         agent.clone(),
         state.clone(),
@@ -477,8 +465,6 @@ async fn serve(
                             last_boot: &mut last_boot,
                             asked: &mut asked,
                             time_came_late: false,
-                            sent_work: &sent_work,
-                            last_sent: &mut last_sent,
                             errors_changed: &errors_changed,
                         };
                         waiting_sample = receive(&text, &agent, state, &mut connection);
@@ -503,7 +489,6 @@ async fn serve(
 async fn do_jobs(
     mut jobs: mpsc::Receiver<Job>,
     configs: mpsc::Sender<String>,
-    sent_work: SentWork,
     errors_changed: Arc<Notify>,
     agent: Arc<Agent>,
     state: AppState,
@@ -514,13 +499,10 @@ async fn do_jobs(
     let mut template_changes = state.database.template_changes();
     let mut sent = SentConfig {
         version: None,
-        work: sent_work,
+        work: Vec::new(),
         errors_changed: errors_changed.clone(),
     };
     let mut known_boot = None;
-    // When what's going wrong was last said of each template and database, as
-    // samples the agent kept while it was away come after newer ones.
-    let mut errors_said: HashMap<(String, Option<String>), Timestamp> = HashMap::new();
     // When to try writing what's going wrong reading its metrics again, after a
     // write that failed.
     let mut retry_errors = None;
@@ -557,10 +539,7 @@ async fn do_jobs(
                 Some(Job::Discovered(mut found, at)) => {
                     // Only for what the agent's still sent to read, as a sample can
                     // come after what it reads changed.
-                    keep_read(
-                        &mut found,
-                        &sent.work.lock().unwrap_or_else(PoisonError::into_inner).work,
-                    );
+                    keep_read(&mut found, &sent.work);
                     match state.database.save_discovered(&agent.id, &found, at).await {
                         Ok(true) => send_config(&configs, agent, state, &mut sent).await,
                         Ok(false) => {}
@@ -569,27 +548,6 @@ async fn do_jobs(
                             error = format!("{error:#}"),
                             "saving what discovery found failed"
                         ),
-                    }
-                }
-                Some(Job::Errors(mut said, at)) => {
-                    keep_read_errors(
-                        &mut said,
-                        &sent.work.lock().unwrap_or_else(PoisonError::into_inner).work,
-                    );
-                    said.retain(|one| {
-                        let key = (one.template.clone(), one.database.clone());
-                        let newer = errors_said.get(&key).is_none_or(|last| *last <= at);
-                        if newer {
-                            errors_said.insert(key, at);
-                        }
-                        newer
-                    });
-                    if let Err(error) = state.database.save_template_errors(&agent.id, &said, at).await {
-                        warn!(
-                            id = agent.id,
-                            error = format!("{error:#}"),
-                            "saving what's going wrong reading templates failed"
-                        );
                     }
                 }
                 Some(Job::Boot(booted_at)) => {
@@ -637,7 +595,7 @@ async fn send_config(
 ) {
     // When what the agent reads for its templates was made, if this changes it.
     let made_at = times::now();
-    let mut resolved = match state.config_for(&agent.id).await {
+    let resolved = match state.config_for(&agent.id).await {
         Ok(resolved) => resolved,
         Err(error) => {
             warn!(
@@ -663,7 +621,6 @@ async fn send_config(
     }
 
     let work = resolved.config.templates.clone();
-    let facts = std::mem::take(&mut resolved.facts);
     let message = ServerMessage::Config {
         version: resolved.version.clone(),
         config: resolved.config,
@@ -672,12 +629,8 @@ async fn send_config(
         Ok(text) => {
             if configs.send(text).await.is_ok() {
                 sent.version = Some(resolved.version);
-                let over = {
-                    let mut held = sent.work.lock().unwrap_or_else(PoisonError::into_inner);
-                    let over = no_longer_awaited(&held.work, &work, made_at);
-                    *held = Sent { work, facts };
-                    over
-                };
+                let over = no_longer_awaited(&sent.work, &work, made_at);
+                sent.work = work;
                 // Nothing the agent runs now says why these waited is over, so
                 // it's said here, and written with whatever else has changed.
                 if state.metric_errors.said(&agent.id, &over) {
@@ -698,28 +651,15 @@ struct Connection<'a> {
     asked: &'a mut Option<Asked>,
     /// Set when its answer took too long to use.
     time_came_late: bool,
-    sent_work: &'a SentWork,
-    /// When each series of a template's rows was last sent, for rates.
-    last_sent: &'a mut LastSent,
     /// Told when what's going wrong reading the agent's metrics has changed.
     errors_changed: &'a Notify,
-}
-
-/// What an agent was last sent to read for its templates.
-type SentWork = Arc<std::sync::Mutex<Sent>>;
-
-/// What an agent was last sent to read for its templates, and the facts that was
-/// worked out from, which the metrics templates work out can use.
-#[derive(Default)]
-struct Sent {
-    work: Vec<TemplateWork>,
-    facts: Value,
 }
 
 /// What an agent was last sent.
 struct SentConfig {
     version: Option<String>,
-    work: SentWork,
+    /// What it was sent to read for its templates.
+    work: Vec<TemplateWork>,
     /// Told when what's going wrong reading the agent's metrics has changed.
     errors_changed: Arc<Notify>,
 }
@@ -738,8 +678,6 @@ fn receive(
         last_boot,
         asked,
         time_came_late,
-        sent_work,
-        last_sent,
         errors_changed,
     } = connection;
     let job = match serde_json::from_str(text) {
@@ -748,13 +686,13 @@ fn receive(
             *time_came_late = !used;
             return None;
         }
-        Ok(AgentMessage::Sample(sample)) if !can_store(sample.time()) => {
+        Ok(AgentMessage::Sample(sample)) if !can_store(sample.time) => {
             // Answered, so the agent lets go of something that can never be stored.
             warn!(id = agent.id, "skipping a sample with an impossible time");
-            acks.try_send(sample.time()).ok();
+            acks.try_send(sample.time).ok();
             return None;
         }
-        Ok(AgentMessage::Sample(EitherSample::Entries(sample))) => {
+        Ok(AgentMessage::Sample(sample)) => {
             let time = sample.time;
             let entries = entries_to_keep(sample, agent);
             // Worked out here, in memory, and written by the connection's other
@@ -770,34 +708,8 @@ fn receive(
                     host_id: agent.id.clone(),
                     hostname: agent.hostname.clone(),
                     time,
-                    said: Said::Entries(entries),
+                    entries,
                 },
-                acks: acks.clone(),
-            };
-            return queue_sample(command, agent, state);
-        }
-        // A sample of collectors' output, which goes when agents stop sending it,
-        // with everything only this arm calls.
-        Ok(AgentMessage::Sample(EitherSample::Collected(mut sample))) => {
-            if let Some(booted_at) = collected_boot_time(&sample) {
-                note_boot(booted_at, agent, jobs, last_boot);
-            }
-            note_discovered(&mut sample, agent, jobs);
-            note_errors(&mut sample, agent, jobs);
-            let templates = state.database.running_templates();
-            if !templates.worked_out().is_empty() {
-                let sent = sent_work.lock().unwrap_or_else(PoisonError::into_inner);
-                work_out(
-                    &mut sample,
-                    templates.worked_out(),
-                    &sent.work,
-                    &sent.facts,
-                    last_sent,
-                );
-            }
-            strip_queries(&mut sample);
-            let command = WriterCommand::SaveAndAck {
-                sample: NewSample::collected(agent.id.clone(), agent.hostname.clone(), sample),
                 acks: acks.clone(),
             };
             return queue_sample(command, agent, state);
@@ -919,16 +831,6 @@ fn boot_time(entry: &Entry) -> Option<Timestamp> {
     }
 }
 
-/// When the host started, as a sample of collectors' output says it.
-fn collected_boot_time(sample: &maxnines_protocol::Sample) -> Option<Timestamp> {
-    sample
-        .metrics
-        .get("host")
-        .and_then(|output| output.get("booted_at"))
-        .and_then(Value::as_str)
-        .and_then(times::parse_moment)
-}
-
 /// Saves how the host's clock compares with the server's, if this answers the
 /// question that's waiting. Any other answer is ignored. Returns false only for
 /// the right answer taking too long to use, which is saved as why the clocks
@@ -995,26 +897,6 @@ fn note_boot(
     }
 }
 
-/// Takes what templates' discovery found out of a sample of collectors' output,
-/// which has it among the metrics, and passes it on.
-fn note_discovered(
-    sample: &mut maxnines_protocol::Sample,
-    agent: &Agent,
-    jobs: &mpsc::Sender<Job>,
-) {
-    let Some(found) = sample.metrics.remove(DISCOVERED) else {
-        return;
-    };
-    let found: Vec<Discovered> = match serde_json::from_value(found) {
-        Ok(found) => found,
-        Err(error) => {
-            warn!(id = agent.id, %error, "skipping what discovery found");
-            return;
-        }
-    };
-    pass_on_discovered(found, sample.time, agent, jobs);
-}
-
 /// Passes on what templates' discovery found, as said at `time`, to be kept with
 /// the host. It's sent again with the next discovery, so one there's no room for
 /// is let go.
@@ -1035,34 +917,6 @@ fn pass_on_discovered(
         warn!(
             id = agent.id,
             "too much waiting on the database, skipping what discovery found"
-        );
-    }
-}
-
-/// Takes what's going wrong reading templates out of a sample, as it's kept with
-/// the host rather than as metrics, and passes it on.
-fn note_errors(sample: &mut maxnines_protocol::Sample, agent: &Agent, jobs: &mpsc::Sender<Job>) {
-    let Some(said) = sample.metrics.remove(ERRORS) else {
-        return;
-    };
-    let said: Vec<TemplateErrors> = match serde_json::from_value(said) {
-        Ok(said) => said,
-        Err(error) => {
-            warn!(id = agent.id, %error, "skipping what's going wrong reading templates");
-            return;
-        }
-    };
-    if said.len() > MAX_WORK {
-        warn!(
-            id = agent.id,
-            "skipping what's going wrong reading templates, as it's too much"
-        );
-        return;
-    }
-    if jobs.try_send(Job::Errors(said, sample.time)).is_err() {
-        warn!(
-            id = agent.id,
-            "too much waiting on the database, skipping what's going wrong reading templates"
         );
     }
 }

@@ -35,9 +35,7 @@ use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use maxnines_protocol::auth::Identity;
 use maxnines_protocol::entries::Reading;
-use maxnines_protocol::{
-    AgentConfig, AgentMessage, EitherSample, RegistrationStatus, ServerMessage,
-};
+use maxnines_protocol::{AgentConfig, AgentMessage, RegistrationStatus, ServerMessage};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};

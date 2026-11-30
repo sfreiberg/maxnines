@@ -20,7 +20,7 @@ use maxnines_protocol::descriptions::{Description, Unit};
 use maxnines_protocol::entries::Entry;
 use tokio::time::Instant;
 
-use crate::store::{NewSample, Said};
+use crate::store::NewSample;
 use crate::times::Timestamp;
 
 /// What reads these, as a collector's name would say. No agent has a collector of
@@ -138,7 +138,7 @@ pub fn sample(host_id: &str, hostname: &str, entries: Vec<Entry>, now: Timestamp
         host_id: host_id.to_string(),
         hostname: hostname.to_string(),
         time: now,
-        said: Said::Entries(entries),
+        entries,
     }
 }
 

@@ -54,11 +54,11 @@ pub(super) fn of_host(time: Timestamp, read: Vec<(&str, Reading)>) -> Vec<Entry>
 
 /// A sample of entries, sent at `time`.
 pub(super) fn entries(time: Timestamp, entries: Vec<Entry>) -> AgentMessage {
-    AgentMessage::Sample(EitherSample::Entries(entries::Sample {
+    AgentMessage::Sample(entries::Sample {
         time,
         entries,
         refused: Vec::new(),
-    }))
+    })
 }
 
 /// Reads until the server says it has the sample sent at `time`.
@@ -374,7 +374,7 @@ async fn what_a_host_says_is_charted_whether_or_not_anything_describes_it() {
             entry("myapp.mode", &[], read, text("busy")),
         ],
     );
-    let AgentMessage::Sample(EitherSample::Entries(sent)) = &sample else {
+    let AgentMessage::Sample(sent) = &sample else {
         unreachable!();
     };
     let sent_at = sent.time;

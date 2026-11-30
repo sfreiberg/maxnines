@@ -229,7 +229,6 @@ fn stats_count_the_last_hour_of_entries_by_what_their_metrics_start_with() {
         ],
     );
     say(&mut store, "b", vec![entry("cpu.usage", &[], 9000, number("2.5"))]);
-    collected(&mut store, "c", 6000, 10.0);
 
     let stats = store.reader().unwrap().stats(ms(4000)).unwrap();
 
@@ -243,7 +242,7 @@ fn stats_count_the_last_hour_of_entries_by_what_their_metrics_start_with() {
     };
     assert_eq!(
         stats.collectors,
-        [counted("cpu", 2, 6000, 9000), counted("service", 2, 5000, 7000)]
+        [counted("cpu", 1, 9000, 9000), counted("service", 2, 5000, 7000)]
     );
 }
 
@@ -263,10 +262,6 @@ fn series_of_entries_are_counted_once_however_often_they_report() {
     }
     say(&mut store, "b", vec![entry("cpu.usage", &[], 1000, number("2.5"))]);
     assert_eq!(store.reader().unwrap().series_count().unwrap(), 4);
-
-    // A series of a collector's output is one more, while there are any.
-    collected(&mut store, "c", 1000, 10.0);
-    assert_eq!(store.reader().unwrap().series_count().unwrap(), 5);
 }
 
 /// When a host last sent anything is the newest time any entry of its was read
@@ -284,25 +279,19 @@ fn last_samples_give_each_hosts_newest_entry() {
     say(&mut store, "b", vec![entry("service.running", &["nginx"], 4000, flag(true))]);
     // A run with nothing to say is still the host reporting.
     say(&mut store, "e", vec![entry("postgres.lag", &["main"], 7000, Reading::Nothing)]);
-    collected(&mut store, "d", 6000, 10.0);
 
     assert_eq!(
         last_samples(&store, 0, HOUR_MS),
         [
             ("a".to_string(), 3000),
             ("b".to_string(), 4000),
-            ("d".to_string(), 6000),
             ("e".to_string(), 7000),
         ]
     );
     // Only those heard from since.
     assert_eq!(
         last_samples(&store, 3500, HOUR_MS),
-        [
-            ("b".to_string(), 4000),
-            ("d".to_string(), 6000),
-            ("e".to_string(), 7000),
-        ]
+        [("b".to_string(), 4000), ("e".to_string(), 7000)]
     );
 }
 
@@ -327,8 +316,8 @@ fn last_samples_leave_out_the_servers_readings_of_a_hosts_clock() {
 }
 
 /// When a host last said anything as entries is known however long ago it was,
-/// as what it said is current until something newer is. What's read from
-/// collectors' output isn't among it, and nor is the server's reading of a clock.
+/// as what it said is current until something newer is. The server's reading of a
+/// clock isn't among it.
 #[test]
 fn when_each_host_last_said_anything_as_entries_is_known_however_long_ago() {
     let mut store = in_memory();
@@ -342,7 +331,6 @@ fn when_each_host_last_said_anything_as_entries_is_known_however_long_ago() {
         ],
     );
     say(&mut store, "b", vec![entry("clock.difference", &[], 9000, number("0.1"))]);
-    collected(&mut store, "c", 6000, 10.0);
     let reports = |until_ms: i64| {
         let reader = store.reader().unwrap();
         let mut last: Vec<LastSample> = reader.last_reports(ms(until_ms)).unwrap();
@@ -364,7 +352,6 @@ fn when_each_host_last_said_anything_as_entries_is_known_however_long_ago() {
 #[test]
 fn a_store_says_whether_a_metric_is_read_from_entries() {
     let mut store = in_memory();
-    collected(&mut store, "c", 6000, 10.0);
     let said = |store: &TestStore, metric: &Metric| {
         store.reader().unwrap().said_as_entries(metric).unwrap()
     };

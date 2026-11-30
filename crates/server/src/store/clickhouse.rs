@@ -9,7 +9,6 @@ mod entry_upkeep;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -21,20 +20,15 @@ use clickhouse::{Client, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::runtime::{Builder, Runtime};
-use tracing::warn;
 
 use super::entries::counted_together;
-use super::flatten::{DataType, ENTRY_LABEL, Reported, flatten};
 use super::rollups::{
-    EXPIRE_EVERY, FIVE_MINUTES, HOUR, RATE_LEAD, Retention, Tier, full_resolution_cutoff,
-    hours_to_redo, is_due, kept_since, tier_for,
+    EXPIRE_EVERY, FIVE_MINUTES, HOUR, RATE_LEAD, Retention, Tier, full_resolution_cutoff, is_due,
+    kept_since, tier_for,
 };
-use super::shared::{
-    MAX_NAME_BYTES, MAX_SERIES_PER_HOST, StoredSeries, labels_key, rebuilt_output, shortened,
-    top_of,
-};
+use super::shared::{DataType, ENTRY_LABEL, StoredSeries, rebuilt_output};
 use super::{
-    CollectorStats, Current, LatestPoint, LatestQuery, MetricsReader, NewSample, PointsQuery, Said,
+    CollectorStats, Current, LatestPoint, LatestQuery, MetricsReader, NewSample, PointsQuery,
     Store, StoreStats, StoredMetric, StoredPoints, can_store,
 };
 use crate::calculations::{Calculation, CalculationQuery, SMALLEST_STEP, numbered};
@@ -319,34 +313,6 @@ fn quoted(text: &str) -> String {
 type Labels = BTreeMap<String, String>;
 
 #[derive(Row, Serialize)]
-struct SampleRow {
-    metric: String,
-    host_id: String,
-    labels: Labels,
-    #[serde(with = "millis")]
-    time: Timestamp,
-    value: f64,
-    data_type: &'static str,
-}
-
-#[derive(Row, Serialize)]
-struct TextRow {
-    metric: String,
-    host_id: String,
-    labels: Labels,
-    #[serde(with = "millis")]
-    time: Timestamp,
-    value: Option<String>,
-}
-
-#[derive(Row, Serialize, Deserialize)]
-struct SeriesRow {
-    host_id: String,
-    metric: String,
-    labels: Labels,
-}
-
-#[derive(Row, Serialize)]
 struct ReportRow {
     #[serde(with = "millis")]
     time: Timestamp,
@@ -356,360 +322,49 @@ struct ReportRow {
 /// What a batch of samples adds, gathered first so it can be written in one go.
 #[derive(Default)]
 struct Rows {
-    samples: Vec<SampleRow>,
-    texts: Vec<TextRow>,
-    series: Vec<SeriesRow>,
     reports: Vec<ReportRow>,
-    /// How to take back what was remembered, if writing these fails.
-    undo: Vec<Undo>,
     entries: entries::Rows,
-}
-
-/// Something remembered for a batch that may never reach the database.
-enum Undo {
-    Series {
-        host: String,
-        print: u64,
-    },
-    Text {
-        print: u64,
-        previous: Option<String>,
-    },
-    Cleared {
-        print: u64,
-        text: Option<String>,
-        owner: (String, String),
-        series: TextSeries,
-    },
-}
-
-/// A series, as a number for this server's own bookkeeping. It's never stored.
-fn fingerprint(host: &str, metric: &str, labels: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    (host, metric, labels).hash(&mut hasher);
-    hasher.finish()
 }
 
 /// What the writer has to remember between samples.
 #[derive(Default)]
 struct Memory {
-    series: HashMap<String, HashSet<u64>>,
-    /// Text that's current, so that only a change is written.
-    texts: HashMap<u64, String>,
-    /// Which series have current text, by agent and collector, with what each describes,
-    /// for noticing when one stops being reported.
-    text_series: HashMap<(String, String), HashMap<u64, TextSeries>>,
-    over_limit: HashSet<String>,
-    /// The same for what's said as entries, which has tables of its own.
+    /// The series of what's said as entries, and their current text.
     entries: entries::Memory,
-}
-
-#[derive(Clone)]
-struct TextSeries {
-    metric: String,
-    labels: Labels,
-    item: String,
-}
-
-fn labelled(labels: &[(String, String)]) -> Labels {
-    labels.iter().cloned().collect()
 }
 
 impl Memory {
     /// For an agent whose rows have been deleted.
     fn forget(&mut self, host: &str) {
-        let texts = self
-            .text_series
-            .iter()
-            .filter(|((owner, _), _)| owner == host)
-            .flat_map(|(_, series)| series.keys().copied());
-        let prints: Vec<u64> = self
-            .series
-            .remove(host)
-            .unwrap_or_default()
-            .into_iter()
-            .chain(texts)
-            .collect();
-        for print in prints {
-            self.texts.remove(&print);
-        }
-        self.text_series.retain(|(owner, _), _| owner != host);
-        self.over_limit.remove(host);
         self.entries.forget(host);
     }
 
-    /// False once an agent has as many series as it's allowed.
-    fn allow(
-        &mut self,
-        host: &str,
-        metric: &str,
-        labels: &[(String, String)],
-        rows: &mut Rows,
-    ) -> bool {
-        let print = fingerprint(host, metric, &labels_key(labels));
-        let known = self.series.entry(host.to_string()).or_default();
-        if known.contains(&print) {
-            return true;
-        }
-        if known.len() >= MAX_SERIES_PER_HOST {
-            if self.over_limit.insert(host.to_string()) {
-                warn!(
-                    host,
-                    "a host reached the limit on series, ignoring new ones"
-                );
-            }
-            return false;
-        }
-        known.insert(print);
-        rows.undo.push(Undo::Series {
-            host: host.to_string(),
-            print,
-        });
-        rows.series.push(SeriesRow {
-            host_id: host.to_string(),
-            metric: metric.to_string(),
-            labels: labelled(labels),
-        });
-        true
-    }
-
     fn add_sample(&mut self, new: &NewSample, rows: &mut Rows, catalog: &Catalog) -> Result<()> {
-        let time = new.time;
-        anyhow::ensure!(can_store(time), "a sample's time is out of range");
+        anyhow::ensure!(can_store(new.time), "a sample's time is out of range");
         let host = new.host_id.as_str();
-        let metrics = match &new.said {
-            Said::Collected(metrics) => metrics,
-            Said::Entries(entries) => {
-                // The newest of what the host said is when it last reported.
-                let added = self
-                    .entries
-                    .add(host, entries, &mut rows.entries, catalog)?;
-                if let Some(time) = added {
-                    rows.reports.push(ReportRow {
-                        time,
-                        host_id: host.to_string(),
-                    });
-                }
-                return Ok(());
-            }
-        };
-        // The server's reading of an agent's clock is saved whether or not anything
-        // the agent sends is, so it doesn't say the host reported.
-        let from_host = metrics
-            .keys()
-            .any(|collector| collector != crate::clock::COLLECTOR);
-        if from_host {
+        // The newest of what the host said is when it last reported.
+        let added = self
+            .entries
+            .add(host, &new.entries, &mut rows.entries, catalog)?;
+        if let Some(time) = added {
             rows.reports.push(ReportRow {
                 time,
                 host_id: host.to_string(),
             });
         }
-
-        for (collector, output) in metrics {
-            if collector.len() > MAX_NAME_BYTES {
-                continue;
-            }
-            let mut reported = HashSet::new();
-            let mut items = HashSet::new();
-            for reading in flatten(output, top_of(collector)) {
-                let too_long = reading.metric.len() > MAX_NAME_BYTES
-                    || reading.labels.iter().any(|(name, value)| {
-                        name.len() > MAX_NAME_BYTES || value.len() > MAX_NAME_BYTES
-                    });
-                if too_long {
-                    continue;
-                }
-                let item = labels_key(&reading.labels);
-                items.insert(item.clone());
-                let metric = format!("{collector}.{}", reading.metric);
-                if !self.allow(host, &metric, &reading.labels, rows) {
-                    continue;
-                }
-                match reading.value {
-                    Reported::Number(value, data_type) => rows.samples.push(SampleRow {
-                        metric,
-                        host_id: host.to_string(),
-                        labels: labelled(&reading.labels),
-                        time,
-                        value,
-                        data_type: data_type.as_str(),
-                    }),
-                    Reported::Text(text) => {
-                        let text = shortened(text);
-                        let print = fingerprint(host, &metric, &item);
-                        reported.insert(print);
-                        if self.texts.get(&print).is_none_or(|known| known != text) {
-                            let previous = self.texts.insert(print, text.to_string());
-                            rows.undo.push(Undo::Text { print, previous });
-                            let labels = labelled(&reading.labels);
-                            rows.texts.push(TextRow {
-                                metric: metric.clone(),
-                                host_id: host.to_string(),
-                                labels: labels.clone(),
-                                time,
-                                value: Some(text.to_string()),
-                            });
-                            self.text_series
-                                .entry((host.to_string(), collector.clone()))
-                                .or_default()
-                                .insert(
-                                    print,
-                                    TextSeries {
-                                        metric,
-                                        labels,
-                                        item,
-                                    },
-                                );
-                        }
-                    }
-                }
-            }
-
-            // Something that was reported and isn't any more, like a check's error. A
-            // sample may only cover some items, so only the ones in it can have changed.
-            let key = (host.to_string(), collector.clone());
-            if let Some(current) = self.text_series.get_mut(&key) {
-                current.retain(|print, series| {
-                    let gone = items.contains(&series.item) && !reported.contains(print);
-                    if gone {
-                        rows.undo.push(Undo::Cleared {
-                            print: *print,
-                            text: self.texts.remove(print),
-                            owner: key.clone(),
-                            series: series.clone(),
-                        });
-                        rows.texts.push(TextRow {
-                            metric: series.metric.clone(),
-                            host_id: host.to_string(),
-                            labels: series.labels.clone(),
-                            time,
-                            value: None,
-                        });
-                    }
-                    !gone
-                });
-            }
-        }
         Ok(())
     }
-}
 
-impl Memory {
-    /// Latest first, so that things end up as they started.
+    /// For a batch that may never have reached the database.
     fn take_back(&mut self, rows: Rows) {
         self.entries.take_back(rows.entries);
-        for step in rows.undo.into_iter().rev() {
-            match step {
-                Undo::Series { host, print } => {
-                    if let Some(known) = self.series.get_mut(&host) {
-                        known.remove(&print);
-                    }
-                }
-                Undo::Text { print, previous } => match previous {
-                    Some(text) => {
-                        self.texts.insert(print, text);
-                    }
-                    None => {
-                        self.texts.remove(&print);
-                    }
-                },
-                Undo::Cleared {
-                    print,
-                    text,
-                    owner,
-                    series,
-                } => {
-                    if let Some(text) = text {
-                        self.texts.insert(print, text);
-                    }
-                    self.text_series
-                        .entry(owner)
-                        .or_default()
-                        .insert(print, series);
-                }
-            }
-        }
     }
 }
 
-#[derive(Row, Deserialize)]
-struct CurrentText {
-    host_id: String,
-    metric: String,
-    labels: Labels,
-    value: String,
-}
-
-/// Puts labels back in the form the writer compares them in.
-fn labels_of(labels: &Labels) -> Vec<(String, String)> {
-    labels
-        .iter()
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
-}
-
-/// The collector a stored metric is from, as that's all a stored row says: what its
-/// name starts with, which for a template's, stored as `template.<key>.<name>`, is
-/// `template.<key>`.
-fn collector_of(metric: &str) -> &str {
-    let parts = if metric.starts_with("template.") {
-        2
-    } else {
-        1
-    };
-    let end = metric
-        .match_indices('.')
-        .nth(parts - 1)
-        .map_or(metric.len(), |(at, _)| at);
-    &metric[..end]
-}
-
-/// `argMax` skips nothing-values, and text that's cleared is one, so they go in a tuple
-/// to count as the newest value.
 async fn load_memory(client: &Client) -> Result<Memory> {
-    let mut memory = Memory::default();
-    let series: Vec<SeriesRow> = client
-        .query("SELECT host_id, metric, labels FROM series FINAL")
-        .fetch_all()
-        .await
-        .context("loading series")?;
-    for row in series {
-        let print = fingerprint(
-            &row.host_id,
-            &row.metric,
-            &labels_key(&labels_of(&row.labels)),
-        );
-        memory.series.entry(row.host_id).or_default().insert(print);
-    }
-
-    let texts: Vec<CurrentText> = client
-        .query(
-            "SELECT host_id, metric, labels, assumeNotNull(newest) AS value FROM (
-                 SELECT host_id, metric, labels, argMax(tuple(value), time).1 AS newest
-                 FROM texts GROUP BY host_id, metric, labels
-             ) WHERE newest IS NOT NULL",
-        )
-        .fetch_all()
-        .await
-        .context("loading text")?;
-    for row in texts {
-        let item = labels_key(&labels_of(&row.labels));
-        let print = fingerprint(&row.host_id, &row.metric, &item);
-        let collector = collector_of(&row.metric).to_string();
-        memory.texts.insert(print, row.value);
-        let series = TextSeries {
-            metric: row.metric,
-            labels: row.labels,
-            item,
-        };
-        memory
-            .text_series
-            .entry((row.host_id, collector))
-            .or_default()
-            .insert(print, series);
-    }
-    memory.entries = entries::Memory::load(client).await?;
-    Ok(memory)
+    Ok(Memory {
+        entries: entries::Memory::load(client).await?,
+    })
 }
 
 async fn migrate(client: &Client, migrations: &[(&str, &[&str])]) -> Result<()> {
@@ -915,9 +570,6 @@ impl ClickHouseStore {
     }
 
     async fn write_rows(&self, rows: &Rows) -> Result<()> {
-        self.insert("series", &rows.series).await?;
-        self.insert("texts", &rows.texts).await?;
-        self.insert("samples", &rows.samples).await?;
         self.insert("reports", &rows.reports).await?;
         self.write_entries(&rows.entries).await
     }
@@ -930,19 +582,6 @@ impl ClickHouseStore {
         let from_the_clock = u64::try_from(times::now().timestamp_millis()).unwrap_or(0);
         self.version = self.version.saturating_add(1).max(from_the_clock);
         self.version
-    }
-
-    /// Hours these rows land in that are already rolled up, and not yet waiting to be
-    /// rolled up again.
-    fn late_hours(&self, rows: &Rows) -> BTreeSet<Timestamp> {
-        let Some(rolled_up_until) = self.progress.values().max().copied() else {
-            return BTreeSet::new();
-        };
-        let times = rows.samples.iter().map(|row| row.time);
-        let full_since = kept_since(times::now(), self.retention.full);
-        let mut hours = hours_to_redo(times, rolled_up_until, full_since);
-        hours.retain(|hour| !self.redo.contains(hour));
-        hours
     }
 
     /// Every catalog metric is rolled up this far, or `None` if one hasn't started.
@@ -1156,17 +795,6 @@ impl Store for ClickHouseStore {
                 self.memory.take_back(rows);
                 return Err(error);
             }
-        }
-        // Noted first, so an hour can't be left out: if the samples then fail, the hour
-        // is only rolled up again with nothing new.
-        let late = self.late_hours(&rows);
-        if !late.is_empty() {
-            let redo: Vec<RedoRow> = late.iter().map(|hour| RedoRow { hour: *hour }).collect();
-            if let Err(error) = wait(self.insert("rollup_redo", &redo)) {
-                self.memory.take_back(rows);
-                return Err(error);
-            }
-            self.redo.extend(late);
         }
         let read_at: Vec<Timestamp> = rows.entries.times().collect();
         if let Err(error) = self.note_late_entries(read_at) {
@@ -2003,20 +1631,6 @@ impl MetricsReader for ClickHouseReader {
 }
 
 #[cfg(test)]
-mod owners {
-    use super::collector_of;
-
-    /// What a stored metric's collector is, which a restart reads it by.
-    #[test]
-    fn a_metric_is_from_its_collector_or_its_template() {
-        assert_eq!(collector_of("template.shop.last_error"), "template.shop");
-        assert_eq!(collector_of("checks.error"), "checks");
-        assert_eq!(collector_of("cpu"), "cpu");
-        assert_eq!(collector_of("template.shop"), "template.shop");
-    }
-}
-
-#[cfg(test)]
 mod quoting {
     use super::quoted;
 
@@ -2045,18 +1659,9 @@ mod password_files {
 
 #[cfg(all(test, feature = "clickhouse-tests"))]
 mod tests {
-    use std::collections::BTreeMap;
-
-    use maxnines_protocol::Sample;
-    use serde_json::{Value, json};
-
     use super::*;
-    use crate::calculations::Member;
-    use crate::metrics::{METRICS, TimeRange, find};
 
     type TestStore = ClickHouseStore;
-
-    const HOUR_MS: i64 = 3_600_000;
 
     fn url() -> String {
         std::env::var("MAXNINES_TEST_CLICKHOUSE_URL")
@@ -2082,237 +1687,8 @@ mod tests {
         ClickHouseStore::open(&url(), &new_database(), None, None, retention).unwrap()
     }
 
-    fn in_memory() -> TestStore {
-        opened(&new_database())
-    }
-
-    include!("contract_tests.rs");
-
     fn count(store: &TestStore, sql: &str) -> u64 {
         wait(store.client.query(sql).fetch_one()).unwrap()
-    }
-
-    #[test]
-    fn a_sample_sent_twice_is_stored_once_after_merging() {
-        let mut store = in_memory();
-        for host in ["a", "a", "b"] {
-            let cpu = json!({ "usage_percent": 5.0 });
-            write_metric(&mut store, host, 1000, "cpu", cpu);
-        }
-
-        wait(store.client.query("OPTIMIZE TABLE samples FINAL").execute()).unwrap();
-
-        assert_eq!(count(&store, "SELECT count() FROM samples"), 2);
-    }
-
-    /// Before it's merged, a sample sent twice still counts once, in what's charted
-    /// and in what's rolled up.
-    #[test]
-    fn a_sample_sent_twice_counts_once_before_merging() {
-        let mut store = in_memory();
-        wait(store.client.query("SYSTEM STOP MERGES samples").execute()).unwrap();
-        for usage in [5.0, 5.0] {
-            write_metric(
-                &mut store,
-                "a",
-                1000,
-                "cpu",
-                json!({ "usage_percent": usage }),
-            );
-        }
-        write_metric(
-            &mut store,
-            "a",
-            2000,
-            "cpu",
-            json!({ "usage_percent": 7.0 }),
-        );
-        assert_eq!(count(&store, "SELECT count() FROM samples"), 3);
-
-        // 5 and 7, not 5, 5 and 7.
-        let result = store
-            .reader()
-            .unwrap()
-            .series(&SeriesQuery {
-                host_id: "a",
-                metric: &find("cpu.usage").unwrap(),
-                range: TimeRange::new(at(0), at(HOUR_MS)).unwrap(),
-                max_series: 8,
-                only: None,
-            })
-            .unwrap();
-        assert_eq!(result.series[0].points[0].avg, 6.0, "{result:?}");
-    }
-
-    #[test]
-    fn deleting_an_agent_forgets_it_in_memory_and_in_every_table() {
-        let mut store = in_memory();
-        for host in ["gone", "kept"] {
-            let checks = json!([{ "name": "site", "kind": "http", "up": 0, "error": "no" }]);
-            write_metric(&mut store, host, 1000, "checks", checks);
-        }
-        store.memory.over_limit.insert("gone".to_string());
-
-        store.delete_host("gone").unwrap();
-
-        for table in ["samples", "texts", "series", "reports"] {
-            let sql = format!("SELECT count() FROM {table} WHERE host_id = 'gone'");
-            assert_eq!(count(&store, &sql), 0, "{table}");
-            let sql = format!("SELECT count() FROM {table} WHERE host_id = 'kept'");
-            assert!(count(&store, &sql) > 0, "{table}");
-        }
-        assert!(!store.memory.series.contains_key("gone"));
-        assert!(store.memory.series.contains_key("kept"));
-        assert!(
-            store
-                .memory
-                .text_series
-                .keys()
-                .all(|(host, _)| host == "kept")
-        );
-        let kept_texts: usize = store.memory.text_series.values().map(HashMap::len).sum();
-        assert_eq!(store.memory.texts.len(), kept_texts);
-        assert!(store.memory.over_limit.is_empty());
-    }
-
-    #[test]
-    fn one_agent_cannot_flood_the_store() {
-        let mut store = in_memory();
-        let full: HashSet<u64> = (0..MAX_SERIES_PER_HOST as u64).collect();
-        store.memory.series.insert("noisy".to_string(), full);
-
-        for host in ["noisy", "calm"] {
-            let cpu = json!({ "usage_percent": 1.0 });
-            write_metric(&mut store, host, 1000, "cpu", cpu);
-        }
-
-        assert_eq!(count(&store, "SELECT count() FROM samples"), 1);
-    }
-
-    #[test]
-    fn a_write_that_fails_leaves_everything_to_go_again() {
-        let mut store = in_memory();
-        let good = store.client.clone();
-        let failing = json!([{ "name": "site", "up": 0, "error": "refused" }]);
-        let working = json!([{ "name": "site", "up": 1 }]);
-        write_metric(&mut store, "a", 1000, "checks", failing);
-
-        store.client = good.clone().with_url("http://127.0.0.1:1");
-        let sample = Sample {
-            time: at(2000),
-            metrics: BTreeMap::from([
-                ("checks".to_string(), working.clone()),
-                ("cpu".to_string(), json!({ "usage_percent": 1.0 })),
-            ]),
-        };
-        assert!(write_one(&mut store, "a", "host", &sample).is_err());
-
-        store.client = good;
-        write_one(&mut store, "a", "host", &sample).unwrap();
-
-        assert_eq!(
-            count(
-                &store,
-                "SELECT count() FROM series WHERE metric = 'cpu.usage_percent'"
-            ),
-            1
-        );
-        let reader = store.reader().unwrap();
-        let output = reader
-            .latest_output("a", "checks", at(0), at(5000))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            output,
-            json!([{ "name": "site", "up": 1 }]),
-            "the error cleared"
-        );
-    }
-
-    #[test]
-    fn a_time_too_far_away_for_clickhouse_is_refused() {
-        let mut store = in_memory();
-        let after_the_last = crate::store::latest_sample() + chrono::TimeDelta::milliseconds(1);
-        for time in [after_the_last, DateTime::<Utc>::MAX_UTC] {
-            let sample = Sample {
-                time,
-                metrics: BTreeMap::new(),
-            };
-            assert!(
-                write_one(&mut store, "a", "host", &sample).is_err(),
-                "{time}"
-            );
-        }
-    }
-
-    #[test]
-    fn text_that_cleared_stays_cleared_across_a_restart() {
-        let database = new_database();
-        let failing = json!([{ "name": "site", "up": 0, "error": "refused" }]);
-        let working = json!([{ "name": "site", "up": 1 }]);
-
-        let mut store = opened(&database);
-        write_metric(&mut store, "a", 1000, "checks", failing.clone());
-        write_metric(&mut store, "a", 2000, "checks", working.clone());
-        drop(store);
-
-        let mut store = opened(&database);
-        write_metric(&mut store, "a", 3000, "checks", working);
-        assert_eq!(count(&store, "SELECT count() FROM texts"), 2, "nothing new");
-        write_metric(&mut store, "a", 4000, "checks", failing);
-
-        assert_eq!(count(&store, "SELECT count() FROM texts"), 3, "news again");
-    }
-
-    /// A template's metrics are stored as `template.<key>.<name>`, and its text is
-    /// found under its collector after a restart as before it.
-    #[test]
-    fn a_templates_text_that_stops_is_cleared_after_a_restart() {
-        let database = new_database();
-        let failing = json!([{ "labels": { "instance": "main" }, "error": "boom" }]);
-        let working = json!([{ "labels": { "instance": "main" }, "up": 1 }]);
-        let mut store = opened(&database);
-        write_metric(&mut store, "a", 1000, "template.shop", failing);
-        drop(store);
-
-        let mut store = opened(&database);
-        write_metric(&mut store, "a", 2000, "template.shop", working);
-        let output = store
-            .reader()
-            .unwrap()
-            .latest_output("a", "template.shop", at(0), at(5000))
-            .unwrap();
-        assert!(!output.unwrap_or_default().to_string().contains("boom"));
-    }
-
-    #[test]
-    fn text_that_cleared_is_not_shown_as_current() {
-        let mut store = in_memory();
-        let failing = json!([{ "name": "site", "up": 0, "error": "refused" }]);
-        let working = json!([{ "name": "site", "up": 1 }]);
-        write_metric(&mut store, "a", 1000, "checks", failing);
-        write_metric(&mut store, "a", 2000, "checks", working);
-
-        let reader = store.reader().unwrap();
-        let output = reader
-            .latest_output("a", "checks", at(0), at(5000))
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(output, json!([{ "name": "site", "up": 1 }]));
-    }
-
-    #[test]
-    fn series_are_remembered_across_a_restart() {
-        let database = new_database();
-        let cpu = || json!({ "usage_percent": 1.0 });
-
-        let mut store = opened(&database);
-        write_metric(&mut store, "a", 1000, "cpu", cpu());
-        drop(store);
-
-        let store = opened(&database);
-        assert_eq!(store.memory.series["a"].len(), 1);
     }
 
     #[test]
@@ -2324,24 +1700,6 @@ mod tests {
             count(&store, "SELECT count() FROM schema_migrations"),
             MIGRATIONS.len() as u64
         );
-    }
-
-    #[test]
-    fn stats_report_size_and_the_last_hour() {
-        let mut store = in_memory();
-        let cpu = || json!({ "usage_percent": 1.0 });
-        write_metric(&mut store, "a", 1000, "cpu", cpu());
-        write_metric(&mut store, "a", 5000, "cpu", cpu());
-        write_metric(&mut store, "a", 9000, "cpu", cpu());
-
-        let stats = store.reader().unwrap().stats(at(4000)).unwrap();
-
-        assert_eq!(stats.engine, "ClickHouse");
-        assert_eq!(stats.total_rows, Some(3));
-        assert_eq!(stats.collectors[0].name, "cpu");
-        assert_eq!(stats.collectors[0].rows_last_hour, 2);
-        assert_eq!(stats.collectors[0].oldest_sample_at, at(5000));
-        assert_eq!(stats.collectors[0].newest_sample_at, at(9000));
     }
 
     #[test]

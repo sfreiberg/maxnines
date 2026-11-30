@@ -28,7 +28,7 @@ use crate::metric_errors::MetricErrors;
 use crate::models::Database;
 use crate::presence::{Presence, Reached};
 use crate::registration::{HostKind, HostState, Registry};
-use crate::store::{NewSample, Said, WriterCommand};
+use crate::store::{NewSample, WriterCommand};
 use crate::times::{self, Timestamp};
 
 /// How often to look for pages that are due.
@@ -479,7 +479,7 @@ impl Scheduler {
                 host_id: page.host_id,
                 hostname,
                 time,
-                said: Said::Entries(said),
+                entries: said,
             });
             if writer.send(command).await.is_err() {
                 warn!("the metrics writer has stopped, so a page's metrics were dropped");

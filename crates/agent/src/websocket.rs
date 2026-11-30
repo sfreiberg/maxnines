@@ -11,8 +11,7 @@ use maxnines_protocol::auth::Identity;
 use maxnines_protocol::entries::{self, Entry};
 use maxnines_protocol::templates::work::Discovered;
 use maxnines_protocol::{
-    AgentConfig, AgentMessage, Backoff, EitherSample, PROTOCOL_VERSION, RegistrationStatus,
-    ServerMessage,
+    AgentConfig, AgentMessage, Backoff, PROTOCOL_VERSION, RegistrationStatus, ServerMessage,
 };
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
@@ -337,7 +336,7 @@ impl ServerLink {
             refused: Vec::new(),
         };
         let time = sample.time;
-        let text = serde_json::to_string(&AgentMessage::Sample(EitherSample::Entries(sample)))?;
+        let text = serde_json::to_string(&AgentMessage::Sample(sample))?;
         self.spool.push(text, time);
         Ok(())
     }
@@ -822,18 +821,18 @@ mod tests {
 
     /// A sample of what was [`read`], sent at [`taken_at`], as a message.
     fn sample() -> AgentMessage {
-        AgentMessage::Sample(EitherSample::Entries(entries::Sample {
+        AgentMessage::Sample(entries::Sample {
             time: taken_at(),
             entries: read(),
             refused: Vec::new(),
-        }))
+        })
     }
 
     /// The sample in a message, which the server reads as entries, as it does any
     /// sample the agent sends.
     fn sent(message: AgentMessage) -> entries::Sample {
         match message {
-            AgentMessage::Sample(EitherSample::Entries(sample)) => sample,
+            AgentMessage::Sample(sample) => sample,
             other => panic!("{other:?}"),
         }
     }

@@ -25,7 +25,7 @@ use crate::metric_errors::MetricErrors;
 use crate::models::Database;
 use crate::presence::{Presence, Reached};
 use crate::registration::{HostState, Registry};
-use crate::store::{NewSample, Said, WriterCommand};
+use crate::store::{NewSample, WriterCommand};
 use crate::templates::agentless::{AgentlessTemplates, Saving};
 use crate::times::{self, Timestamp};
 
@@ -769,7 +769,7 @@ pub async fn keep(check: &RemoteCheck, hostname: String, result: Value, to: Keep
         host_id: host_id.clone(),
         hostname,
         time,
-        said: Said::Entries(entries),
+        entries,
     });
     if to.writer.send(command).await.is_err() {
         warn!("the metrics writer has stopped, so a check result was dropped");

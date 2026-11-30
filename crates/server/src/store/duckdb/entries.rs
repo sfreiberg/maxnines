@@ -808,19 +808,18 @@ mod tests {
                 entry("service.state", &["nginx"], 1000, text("active")),
             ],
         );
-        collected(&mut store, "a", 1000, 10.0);
 
         let stats = store.reader().unwrap().stats(ms(0)).unwrap();
 
-        assert_eq!(stats.total_rows, Some(4));
+        assert_eq!(stats.total_rows, Some(3));
     }
 
     /// A new connection has to make its own table of changes before the first
     /// write changes a row.
     #[test]
-    fn entries_survive_reopening_the_file() {
+    fn entries_survive_reopening_the_file_which_is_made_with_its_folders() {
         let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join("m.duckdb");
+        let path = folder.path().join("nested/m.duckdb");
         let entries = |time_ms, total| {
             vec![
                 entry("network.received_bytes", &["eth0"], time_ms, number(total)),
@@ -909,6 +908,191 @@ mod tests {
                 HeldValue::Number(7.0),
                 None
             )
+        );
+    }
+
+    /// A failed write rolls back what it added. If what's remembered can't be
+    /// loaded again either, it isn't trusted, and it's loaded before the next
+    /// write, which would otherwise skip adding what the failed one added and
+    /// leave readings of nothing.
+    #[test]
+    fn what_could_not_be_loaded_again_is_loaded_before_the_next_write() {
+        let mut store = in_memory();
+        say(
+            &mut store,
+            "a",
+            vec![entry("cpu.usage", &[], 1000, number("1.5"))],
+        );
+        let newcomer = || vec![entry("memory.usage", &[], 2000, number("40"))];
+
+        // Adding a metric and loading what's remembered both need this table.
+        let hide = "ALTER TABLE entry_metrics RENAME TO entry_metrics_away";
+        store.connection.execute_batch(hide).unwrap();
+        assert!(store.write(&[said("a", 2000, newcomer())]).is_err());
+        assert!(store.names.is_none());
+        let restore = "ALTER TABLE entry_metrics_away RENAME TO entry_metrics";
+        store.connection.execute_batch(restore).unwrap();
+
+        say(&mut store, "a", newcomer());
+        let numbers = held(&store).numbers;
+        assert!(
+            numbers.contains(&of("a", "memory.usage", &[], 2000, 40.0)),
+            "{numbers:?}"
+        );
+    }
+
+    #[test]
+    fn closing_saves_recent_writes_even_with_a_reader_open() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("m.duckdb");
+        let mut store = DuckDbStore::open(&path, "1GB", Retention::default()).unwrap();
+        let reader = store.reader().unwrap();
+        say(
+            &mut store,
+            "a",
+            vec![entry("cpu.usage", &[], 1000, number("1.5"))],
+        );
+        assert!(path.with_extension("duckdb.wal").exists());
+
+        store.close().unwrap();
+
+        assert!(!path.with_extension("duckdb.wal").exists());
+        let reported = reader.last_samples(ms(0), ms(HOUR_MS)).unwrap();
+        assert_eq!(reported.len(), 1);
+    }
+
+    /// The host deleted last had the highest number, which the next new host is
+    /// given again. A reader still reading from before the delete mustn't stop that.
+    #[test]
+    fn a_deleted_hosts_number_can_be_used_again_while_a_reader_reads() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("m.duckdb");
+        let mut store = DuckDbStore::open(&path, "1GB", Retention::default()).unwrap();
+        let usage = |time_ms| vec![entry("cpu.usage", &[], time_ms, number("1.5"))];
+        say(&mut store, "kept", usage(1000));
+        say(&mut store, "gone", usage(1000));
+        let reading = store.connection.try_clone().unwrap();
+        reading.execute_batch("BEGIN TRANSACTION").unwrap();
+        let counted = |connection: &Connection, sql: &str| -> i64 {
+            connection.query_row(sql, [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(counted(&reading, "SELECT count(*) FROM entry_series"), 2);
+
+        store.delete_host("gone").unwrap();
+        say(&mut store, "new", usage(2000));
+
+        let numbered = "SELECT number FROM hosts WHERE host_id = 'new'";
+        assert_eq!(
+            counted(&store.connection, numbered),
+            2,
+            "the number is used again"
+        );
+        let of_gone = "SELECT count(*) FROM entry_series s JOIN hosts h ON h.number = s.host_number
+                       WHERE h.host_id = 'gone'";
+        assert_eq!(
+            counted(&reading, of_gone),
+            1,
+            "the reader still sees what was there when it started"
+        );
+        reading.execute_batch("COMMIT").unwrap();
+        say(&mut store, "new", usage(3000));
+        let stored = "SELECT count(*) FROM entry_all_numbers";
+        assert_eq!(counted(&store.connection, stored), 3);
+    }
+
+    /// What the writer numbers is numbered once, which the database makes sure of,
+    /// and a writer starting up carries on from what's there.
+    #[test]
+    fn a_number_is_used_once_and_the_writer_carries_on_from_what_is_there() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("m.duckdb");
+        let store = DuckDbStore::open(&path, "1GB", Retention::default()).unwrap();
+        store
+            .connection
+            .execute_batch(
+                "INSERT INTO entry_metrics VALUES (1, 'cpu.usage', 'float');
+                 INSERT INTO hosts VALUES (1, 'host-1');
+                 INSERT INTO entry_series VALUES (1, 1, 1);
+                 INSERT INTO entry_latest VALUES (1, TIMESTAMP '1970-01-01', 1, NULL, NULL, NULL, NULL);",
+            )
+            .unwrap();
+        drop(store);
+
+        let mut store = DuckDbStore::open(&path, "1GB", Retention::default()).unwrap();
+        for repeat in [
+            "INSERT INTO entry_metrics VALUES (1, 'memory.usage', 'float')",
+            "INSERT INTO hosts VALUES (1, 'host-2')",
+            "INSERT INTO entry_series VALUES (1, 1, 2)",
+        ] {
+            assert!(store.connection.execute_batch(repeat).is_err(), "{repeat}");
+        }
+        let usage = || {
+            vec![
+                entry("cpu.usage", &[], 1000, number("1.5")),
+                entry("memory.usage", &[], 1000, number("40")),
+            ]
+        };
+        say(&mut store, "host-1", usage());
+        say(&mut store, "host-2", usage());
+
+        assert_eq!(count(&store, "SELECT count(*) FROM hosts"), 2);
+        assert_eq!(count(&store, "SELECT count(*) FROM entry_series"), 4);
+        assert_eq!(held(&store).numbers.len(), 4);
+    }
+
+    /// Readings from this hour or later stay where they landed, and one that
+    /// arrives late for an hour that's already sorted is sorted the next time.
+    #[test]
+    fn only_finished_hours_are_sorted_and_a_late_reading_is_sorted_when_it_arrives() {
+        let mut store = in_memory();
+        let now = crate::times::now();
+        let usage = |time| vec![entry_at("cpu.usage", &[], time, number("1.5"))];
+        say(&mut store, "a", usage(hours_ago(0)));
+        say(&mut store, "a", usage(now + HOUR * 24));
+        say(&mut store, "a", usage(hours_ago(3)));
+        let sort_all = |store: &mut TestStore| {
+            while super::super::entry_upkeep::sort_next(&mut store.connection, now, 1000).unwrap() {
+            }
+        };
+
+        sort_all(&mut store);
+        assert_eq!(
+            count(&store, "SELECT count(*) FROM entry_numbers_recent"),
+            2
+        );
+        assert_eq!(count(&store, "SELECT count(*) FROM entry_numbers"), 1);
+
+        // An agent coming back with readings it kept while it was away.
+        say(&mut store, "a", usage(hours_ago(3) + MINUTE));
+        sort_all(&mut store);
+        assert_eq!(count(&store, "SELECT count(*) FROM entry_numbers"), 2);
+        assert_eq!(held(&store).numbers.len(), 4);
+    }
+
+    #[test]
+    fn a_sort_that_fails_changes_nothing() {
+        let mut store = in_memory();
+        say(
+            &mut store,
+            "a",
+            vec![entry_at("cpu.usage", &[], hours_ago(3), number("1.5"))],
+        );
+        store
+            .connection
+            .execute_batch(
+                "DROP VIEW entry_all_numbers; DROP TABLE entry_numbers;
+                 CREATE TABLE entry_numbers (time TIMESTAMP, metric_id INTEGER,
+                                             series_id BIGINT, value DOUBLE CHECK (value > 5));
+                 CREATE VIEW entry_all_numbers AS
+                     SELECT * FROM entry_numbers UNION ALL SELECT * FROM entry_numbers_recent;",
+            )
+            .unwrap();
+
+        assert!(store.tidy(crate::times::now()).is_err());
+
+        assert_eq!(
+            count(&store, "SELECT count(*) FROM entry_numbers_recent"),
+            1
         );
     }
 }
