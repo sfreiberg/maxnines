@@ -237,7 +237,22 @@ fn a_template_with_metrics_cannot_have_a_key_built_in_metrics_start_with() {
     assert_eq!(
         found,
         [
-            r#"template "cpu", key: "cpu" is what metrics MaxNines has built in start with, and this template's own, such as cpu.up, would be named among them: give it another key"#
+            r#"template "cpu", key: "cpu" is what MaxNines names metrics it has built in, or what reads them, and this template's own, such as cpu.up, would be taken for them: give it another key"#
+        ]
+    );
+
+    // So is the name of what reads them, as a metric's collector says which one
+    // read it.
+    let found = problems(
+        r#"template "checks" {
+             name     = "Checks"
+             database = "postgres"
+           }"#,
+    );
+    assert_eq!(
+        found,
+        [
+            r#"template "checks", key: "checks" is what MaxNines names metrics it has built in, or what reads them, and this template's own, such as checks.up, would be taken for them: give it another key"#
         ]
     );
 
@@ -251,7 +266,7 @@ fn a_template_with_metrics_cannot_have_a_key_built_in_metrics_start_with() {
     assert_eq!(
         found,
         [
-            r#"template "server", key: "server" is what metrics MaxNines has built in start with, and this template's own, such as server.up, would be named among them: give it another key"#
+            r#"template "server", key: "server" is what MaxNines names metrics it has built in, or what reads them, and this template's own, such as server.up, would be taken for them: give it another key"#
         ]
     );
 

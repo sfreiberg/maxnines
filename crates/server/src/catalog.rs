@@ -95,12 +95,12 @@ impl Catalog {
     }
 
     fn insert(&mut self, metric: Metric, on: bool) {
-        // Saving a template refuses a key the code's metrics start with, so this is
-        // one an upgrade brought a metric under since.
+        // Saving a template refuses a key MaxNines' own metrics or collectors are
+        // named by, so this is one an upgrade has taken since.
         if metric
             .template
             .as_deref()
-            .is_some_and(|key| metrics::prefixes().contains(key))
+            .is_some_and(|key| metrics::taken().contains(key))
         {
             warn!(
                 metric = metric.name,

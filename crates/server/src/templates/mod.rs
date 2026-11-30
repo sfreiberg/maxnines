@@ -237,8 +237,9 @@ pub fn check(template: &Template, facts: &Value, catalog: &Catalog) -> Vec<Probl
             Place::Template,
             "key",
             format!(
-                "{:?} is what metrics MaxNines has built in start with, and this template's \
-                 own, such as {}, would be named among them: give it another key",
+                "{:?} is what MaxNines names metrics it has built in, or what reads them, \
+                 and this template's own, such as {}, would be taken for them: give it \
+                 another key",
                 template.key, metric.name
             ),
         ));
@@ -292,10 +293,10 @@ pub fn check(template: &Template, facts: &Value, catalog: &Catalog) -> Vec<Probl
 /// with them a part at a time: a host's facts, and a series' labels.
 pub const KEYS_CONDITIONS_USE: [&str; 2] = ["facts", "labels"];
 
-/// Whether a template has metrics of its own under a key that the metrics MaxNines
-/// has built in start with.
+/// Whether a template has metrics of its own under a key MaxNines' own metrics or
+/// collectors are named by.
 pub fn key_is_taken(template: &Template) -> bool {
-    crate::metrics::prefixes().contains(template.key.as_str()) && !metrics_of(template).is_empty()
+    crate::metrics::taken().contains(template.key.as_str()) && !metrics_of(template).is_empty()
 }
 
 /// Why no label can be called `instance`, in any template.

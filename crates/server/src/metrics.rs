@@ -358,6 +358,17 @@ pub fn prefixes() -> &'static BTreeSet<&'static str> {
     &PREFIXES
 }
 
+/// What no template with metrics of its own can have as its key: what built-in
+/// metrics start with, as its metrics would be named among them, and the names of
+/// the collectors that read them, as a metric's collector says which one read it.
+pub fn taken() -> &'static BTreeSet<&'static str> {
+    static TAKEN: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
+        let collectors = by_collector().map(|(collector, _)| collector);
+        prefixes().iter().copied().chain(collectors).collect()
+    });
+    &TAKEN
+}
+
 /// One of the metrics collectors describe, which is all this finds: what a
 /// template adds is only in a [`crate::catalog::Catalog`].
 pub fn find(name: &str) -> Option<Arc<Metric>> {
