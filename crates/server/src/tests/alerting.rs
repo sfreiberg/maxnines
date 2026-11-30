@@ -3109,19 +3109,17 @@ async fn every_server_starts_with_a_rule_for_agents_sending_no_metrics() {
     check_rule(&rule).unwrap();
 }
 
-/// Waits until the store has the server's reading of a host's clock. It isn't
-/// current while the host says nothing itself, so it's looked for as stored.
-async fn wait_for_clock_reading(server: &TestServer, host_id: &str) {
+/// Waits until a host has something stored of `metric`. The server's reading of a
+/// host's clock isn't current while the host says nothing itself, so it's looked
+/// for as stored.
+async fn wait_for_stored(server: &TestServer, host_id: &str, metric: &str) {
     let deadline = Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let stored = server.state.metrics.stored_metrics(host_id).await.unwrap();
-        if stored
-            .iter()
-            .any(|metric| metric.name == "clock.difference")
-        {
+        if stored.iter().any(|stored| stored.name == metric) {
             return;
         }
-        assert!(Instant::now() < deadline, "the clock reading never arrived");
+        assert!(Instant::now() < deadline, "{metric} was never stored");
         sleep(std::time::Duration::from_millis(10)).await;
     }
 }
@@ -3167,7 +3165,7 @@ async fn an_agent_whose_samples_are_all_refused_alerts_until_they_are_stored_aga
         .send(crate::store::WriterCommand::Save(sample))
         .await
         .unwrap();
-    wait_for_clock_reading(&server, &host.id()).await;
+    wait_for_stored(&server, &host.id(), "clock.difference").await;
 
     evaluator
         .evaluate(connected + TimeDelta::seconds(299))
@@ -3191,16 +3189,19 @@ async fn an_agent_whose_samples_are_all_refused_alerts_until_they_are_stored_aga
     assert_eq!(open[0].summary, "web-1 is connected but sending no metrics");
     assert_eq!(open[0].breached_at, connected);
 
-    // An agent that sends what the server reads is stored, and that ends it.
+    // What the agent sends being stored again ends it. It's stored here, as the
+    // server refuses what an agent says it read further ahead than a minute, and
+    // this is minutes ahead of the clock the server goes by.
     let taken = connected + MINUTE * 6;
     let read = vec![entry("cpu.usage", &[], taken, number("5.0"))];
-    send(&mut client, &crate::tests::entries::entries(taken, read)).await;
-    loop {
-        if let ServerMessage::Ack { time } = read_server_message(&mut client).await {
-            assert_eq!(time, taken);
-            break;
-        }
-    }
+    let sample = crate::clock::sample(&host.id(), "web-1", read, taken);
+    server
+        .state
+        .writer
+        .send(crate::store::WriterCommand::Save(sample))
+        .await
+        .unwrap();
+    wait_for_stored(&server, &host.id(), "cpu.usage").await;
     evaluator
         .evaluate(taken + TimeDelta::seconds(15))
         .await

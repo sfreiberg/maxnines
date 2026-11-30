@@ -337,7 +337,9 @@ programs their temperatures at all. A reading no hardware could survive is left 
 ## Clock
 
 A host whose clock is wrong fails sign-ins and certificate checks, and dates its own
-metrics wrongly. Nothing needs turning on: once a minute the server asks each
+metrics wrongly. The server doesn't keep any the host dates more than a minute ahead
+of its own clock, so a host whose clock is that fast shows nothing new until it's put
+right, though its clock is still read. Nothing needs turning on: once a minute the server asks each
 connected agent what its clock says and compares the answer with its own clock. The
 agent needs no access to a time server.
 

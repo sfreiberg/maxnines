@@ -8,6 +8,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
+use chrono::TimeDelta;
 use ipnet::IpNet;
 use maxnines_protocol::actions::ActionResult;
 use maxnines_protocol::entries::{Entry, EntryValue, Reading};
@@ -793,10 +794,29 @@ fn queue_sample(command: WriterCommand, agent: &Agent, state: &AppState) -> Opti
     }
 }
 
+/// How far ahead of the server's clock a reading can be: a host's clock that's a
+/// little fast is kept, one that's further out would put readings where nothing
+/// else is yet, and they'd be taken for what's newest until the time came.
+const FURTHEST_AHEAD: TimeDelta = TimeDelta::minutes(1);
+
+/// Why an entry can't be kept, at `now`: read at a time no store can hold, more
+/// than [`FURTHEST_AHEAD`] of now, or for a series with more parts or a longer one
+/// than is kept.
+fn why_not_kept(entry: &Entry, now: Timestamp) -> Option<&'static str> {
+    if !can_store(entry.time) {
+        Some("skipping an entry with an impossible time")
+    } else if entry.time > now + FURTHEST_AHEAD {
+        Some("skipping entries read more than a minute ahead of the server's clock")
+    } else if !can_keep(&entry.series) {
+        Some("skipping an entry for a series with too long a name")
+    } else {
+        None
+    }
+}
+
 /// The entries of a sample that can be kept. What wasn't an entry at all is logged,
-/// and so is one read at a time no store can hold, or for a series with more parts
-/// or a longer one than is kept: each is left out, and costs the agent nothing
-/// else it sent.
+/// and so is each that [can't be kept](why_not_kept), once for each reason: each is
+/// left out, and costs the agent nothing else it sent.
 fn entries_to_keep(sample: maxnines_protocol::entries::Sample, agent: &Agent) -> Vec<Entry> {
     for refused in &sample.refused {
         warn!(
@@ -806,18 +826,22 @@ fn entries_to_keep(sample: maxnines_protocol::entries::Sample, agent: &Agent) ->
             "skipping something sent as an entry that isn't one"
         );
     }
+    let now = times::now();
+    let mut skipped: Vec<(&'static str, String, usize)> = Vec::new();
     let mut entries = sample.entries;
     entries.retain(|entry| {
-        let why = if !can_store(entry.time) {
-            "skipping an entry with an impossible time"
-        } else if !can_keep(&entry.series) {
-            "skipping an entry for a series with too long a name"
-        } else {
+        let Some(why) = why_not_kept(entry, now) else {
             return true;
         };
-        warn!(id = agent.id, metric = entry.metric, "{why}");
+        match skipped.iter_mut().find(|(seen, ..)| *seen == why) {
+            Some((_, _, count)) => *count += 1,
+            None => skipped.push((why, entry.metric.clone(), 1)),
+        }
         false
     });
+    for (why, metric, count) in skipped {
+        warn!(id = agent.id, metric, count, "{why}");
+    }
     entries
 }
 
@@ -1171,5 +1195,39 @@ mod tests {
     fn ipv4_mapped_addresses_match_ipv4_rules() {
         let source = client_ip(ip("::ffff:10.0.0.5"), "1.2.3.4", &proxies());
         assert_eq!(source, ip("1.2.3.4"));
+    }
+
+    /// A host's clock a little fast is fine, but readings from further ahead are
+    /// left out, as is anything at a time no store can hold.
+    #[test]
+    fn a_reading_more_than_a_minute_ahead_is_not_kept() {
+        let now = times::from_ms(1_000_000_000_000);
+        let read_at = |ms: i64| Entry {
+            metric: "cpu.usage".to_string(),
+            series: Vec::new(),
+            time: times::from_ms(ms),
+            reading: Reading::Value(EntryValue::Number(serde_json::Number::from(1))),
+            unit: None,
+        };
+        assert_eq!(
+            why_not_kept(&read_at(1_000_000_000_000 - 3_600_000), now),
+            None
+        );
+        assert_eq!(
+            why_not_kept(&read_at(1_000_000_000_000 + 60_000), now),
+            None
+        );
+        assert_eq!(
+            why_not_kept(&read_at(1_000_000_000_000 + 60_001), now),
+            Some("skipping entries read more than a minute ahead of the server's clock")
+        );
+        let impossible = Entry {
+            time: crate::store::latest_sample() + TimeDelta::milliseconds(1),
+            ..read_at(0)
+        };
+        assert_eq!(
+            why_not_kept(&impossible, now),
+            Some("skipping an entry with an impossible time")
+        );
     }
 }
