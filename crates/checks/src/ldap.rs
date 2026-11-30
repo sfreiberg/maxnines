@@ -1050,6 +1050,10 @@ mod tests {
                 let _ = socket.read(&mut request).await;
                 if looks > 1 {
                     let _ = socket.write_all(&ALERT).await;
+                    // Closed with the request unread, the socket would be reset,
+                    // and on Windows a reset throws away what the check hasn't
+                    // read yet, the alert with it. So it's read to the end first.
+                    let _ = socket.read_to_end(&mut Vec::new()).await;
                 }
             }
         });
