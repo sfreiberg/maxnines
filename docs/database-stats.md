@@ -64,7 +64,7 @@ checks the database answers.
 
 For each database a template reads, MaxNines also reads what its account may do beyond
 reading, when it connects and every 5 minutes. Each of these has a series for each
-database, and is 1 if it may and 0 if not:
+database, and says yes if it may and no if not:
 
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |

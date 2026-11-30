@@ -52,7 +52,7 @@ with no agent, is sent to read now. Those with anything going wrong come first.
 | `database` | The database it reads, by its name in the agent's config or the database check's name, or `null` for the host itself |
 | `found` | What its discovery last found there, by name, or `{}` before it's found anything |
 | `discover`, `queries`, `counters` | The keys of its discover blocks, queries and counters blocks read there now, as what discovery found picks them |
-| `errors` | What's going wrong there: each with its `part`, `connecting`, `account`, or a part such as `query sessions`, the `message` the database or Windows gave, and `since`, when it first said that. Only what's read there now is listed: an error from a query that's since been turned off isn't, and is back, as it was, if the query is turned on again before it has run |
+| `errors` | What's going wrong there: each with its `part`: `connecting` for a database that couldn't be reached, `account`, `discover` or a part such as `query sessions`, `counters disk` or `discover databases`, the `message` the database or Windows gave, and `since`, when it first said that. Only what's read there now is listed: an error from a query that's since been turned off isn't, and is back, as it was, if the query is turned on again before it has run |
 
 ```sh
 curl -H "Authorization: Bearer $MAXNINES_API_KEY" "$MAXNINES_URL/api/v1/templates/4/runs"

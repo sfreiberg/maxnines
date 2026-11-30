@@ -102,7 +102,7 @@ database `sessions, db0` or the replica `sessions, 10.0.0.12, 6379`.
 
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
-| `redis.up` | 1 or 0 | Each database | Whether the server answered |
+| `redis.up` | Yes or no | Each database | Whether the server answered |
 | `redis.uptime` | Seconds | Each database | How long the server has been running |
 | `redis.connections` | Number | Each database | Clients connected, not counting replicas |
 | `redis.connections_used` | % | Each database | Clients connected, of `maxclients`, from Redis 7 |

@@ -92,7 +92,7 @@ about replication.
 
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
-| `mongodb.up` | 1 or 0 | Each database | Whether the server answered |
+| `mongodb.up` | Yes or no | Each database | Whether the server answered |
 | `mongodb.uptime` | Seconds | Each database | How long the server has been running |
 | `mongodb.connections` | Number | Each database | Client connections |
 | `mongodb.connections_available` | Number | Each database | How many more connections it takes before refusing them |

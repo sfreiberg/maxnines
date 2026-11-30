@@ -92,7 +92,7 @@ replication slot is the series `orders, backups`, and a standby is labelled by i
 
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
-| `postgres.up` | 1 or 0 | Each database | Whether the database answered |
+| `postgres.up` | Yes or no | Each database | Whether the database answered |
 | `postgres.uptime` | Seconds | Each database | How long the server has been running |
 | `postgres.replica` | 1 or 0 | Each database | Whether it's a replica, replaying another server's WAL |
 | `postgres.connections` | Number | Each database | Client connections |

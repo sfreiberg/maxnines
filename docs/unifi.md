@@ -78,7 +78,7 @@ here.
 | Metric | Unit | What it is |
 | --- | --- | --- |
 | `unifi.up` | Yes or no | Whether the console says the device is online |
-| `unifi.state` | Text | One | What the console says the device is doing, such as ONLINE or UPDATING |
+| `unifi.state` | Text | What the console says the device is doing, such as ONLINE or UPDATING |
 | `unifi.uptime` | Seconds | How long since the device started |
 | `unifi.cpu` | % | The device's CPU in use |
 | `unifi.memory` | % | The device's memory in use |

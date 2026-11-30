@@ -92,7 +92,7 @@ as `events`, and those about several things are labelled by them too, such as th
 
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
-| `clickhouse.up` | 1 or 0 | Each database | Whether the database answered |
+| `clickhouse.up` | Yes or no | Each database | Whether the database answered |
 | `clickhouse.uptime` | Seconds | Each database | How long the server has been running |
 | `clickhouse.connections` | Number | Each database | Client connections, over every interface |
 | `clickhouse.connections_used` | % | Each database | Connections as a percentage of `max_connections` |

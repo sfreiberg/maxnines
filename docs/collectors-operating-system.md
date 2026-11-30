@@ -207,7 +207,7 @@ twenty workers of one server are one line.
 | `process.memory` | Bytes | Each watched name | Their memory use, added together |
 | `top.cpu` | % | Each of the top five | The programs using the most CPU |
 | `top.memory` | Bytes | Each of the top five | The programs using the most memory |
-| `top.count` | Number | Each watched name | How many processes of the program are running |
+| `top.count` | Number | Each of the top five | How many processes of the program are running |
 | `system.processes` | Number | `Running`, `Limit` | Every process, without threads, and the most the system allows |
 | `system.processes_used` | % | One | How close that is to the limit |
 | `system.threads` | Number | `Running`, `Limit` | Every thread, and the most allowed. Linux, which limits threads rather than processes |

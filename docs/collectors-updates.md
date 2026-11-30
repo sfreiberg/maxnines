@@ -73,8 +73,8 @@ security updates on Arch, has no series.
 | `updates.vulnerable` | Number | The host, on FreeBSD | Installed packages with known vulnerabilities, from `pkg audit` |
 | `updates.reboot_required` | Yes or no | The host | Whether it needs a reboot to finish an update |
 | `updates.lists_age` | Seconds | The host | How long ago its package lists were refreshed |
-| `updates.manager` | Text | One | What was asked |
-| `updates.note` | Text | One | What went wrong with part of asking |
+| `updates.manager` | Text | The host | Which package manager was asked |
+| `updates.note` | Text | The host | What went wrong with part of asking |
 
 ## Built-in alerts
 

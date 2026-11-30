@@ -103,7 +103,7 @@ from the channel `east` is the series `shop, east`.
 
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
-| `mysql.up` | 1 or 0 | Each database | Whether the database answered |
+| `mysql.up` | Yes or no | Each database | Whether the database answered |
 | `mysql.uptime` | Seconds | Each database | How long the server has been running |
 | `mysql.connections` | Number | Each database | Client connections |
 | `mysql.connections_used` | % | Each database | Connections as a percentage of `max_connections` |
