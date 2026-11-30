@@ -102,12 +102,11 @@ fn newest(store: &TestStore, metric: &Metric) -> Vec<NewestReading> {
     newest_until(store, metric, long_after)
 }
 
-/// Asked as the server asks, for the last few minutes, which is no reason to
-/// leave out something older.
+/// What's newest of a metric, as of `until_ms`, however long before that it was
+/// read.
 fn newest_until(store: &TestStore, metric: &Metric, until_ms: i64) -> Vec<NewestReading> {
     let reader = store.reader().unwrap();
-    let since = ms((until_ms - 300_000).max(0));
-    reader.newest(metric, since, ms(until_ms)).unwrap()
+    reader.newest(metric, ms(until_ms)).unwrap()
 }
 
 fn values(readings: &[NewestReading]) -> Vec<(&str, &str, i64, f64)> {
@@ -999,7 +998,7 @@ fn reads_see_writes_and_work_while_writes_continue() {
 
     let reads = std::thread::spawn(move || {
         for _ in 0..50 {
-            reader.newest(&metric, ms(0), ms(HOUR_MS)).unwrap();
+            reader.newest(&metric, ms(HOUR_MS)).unwrap();
         }
         reader
     });
@@ -1008,6 +1007,6 @@ fn reads_see_writes_and_work_while_writes_continue() {
     }
     let reader = reads.join().unwrap();
 
-    let newest = reader.newest(&cpu(), ms(0), ms(HOUR_MS)).unwrap();
+    let newest = reader.newest(&cpu(), ms(HOUR_MS)).unwrap();
     assert_eq!(newest[0].time, ms(49));
 }

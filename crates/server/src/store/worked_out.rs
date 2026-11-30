@@ -595,14 +595,9 @@ impl MetricsReader for WorkedOutReader {
         ))
     }
 
-    fn newest(
-        &self,
-        metric: &Metric,
-        since: Timestamp,
-        until: Timestamp,
-    ) -> Result<Vec<NewestReading>> {
+    fn newest(&self, metric: &Metric, until: Timestamp) -> Result<Vec<NewestReading>> {
         let Some(worked) = Worked::of(metric) else {
-            return self.stored.newest(metric, since, until);
+            return self.stored.newest(metric, until);
         };
         self.newest_of(&worked, until)
     }

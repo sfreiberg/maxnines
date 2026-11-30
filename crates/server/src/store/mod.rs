@@ -125,17 +125,11 @@ pub trait MetricsReader: Send + Sync {
     /// count, as they're saved whether or not anything the host sends is.
     fn last_reports(&self, until: Timestamp) -> Result<Vec<LastSample>>;
 
-    /// The newest value of each series of a metric, across every agent, between
-    /// two times. Values that aren't usable numbers are skipped. What was said as
-    /// entries is the newest there is however long ago it was read, so `since`
-    /// leaves none of it out, and a series its metric's newest run didn't have is
-    /// gone.
-    fn newest(
-        &self,
-        metric: &Metric,
-        since: Timestamp,
-        until: Timestamp,
-    ) -> Result<Vec<NewestReading>>;
+    /// The newest value of each series of a metric, across every host, read no
+    /// later than `until`, however long before that it was. Values that aren't
+    /// usable numbers are skipped, and a series its metric's newest run didn't
+    /// have is gone.
+    fn newest(&self, metric: &Metric, until: Timestamp) -> Result<Vec<NewestReading>>;
 
     /// Which way each series of a metric has been heading between two times,
     /// across every agent, from a straight line fitted to its readings. A series
@@ -758,12 +752,7 @@ pub mod testing {
             Ok(SeriesResult::default())
         }
 
-        fn newest(
-            &self,
-            _metric: &Metric,
-            _since: Timestamp,
-            _until: Timestamp,
-        ) -> Result<Vec<NewestReading>> {
+        fn newest(&self, _metric: &Metric, _until: Timestamp) -> Result<Vec<NewestReading>> {
             Ok(Vec::new())
         }
 

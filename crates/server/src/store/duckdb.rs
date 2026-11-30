@@ -414,12 +414,7 @@ impl MetricsReader for DuckDbReader {
         Ok(result)
     }
 
-    fn newest(
-        &self,
-        metric: &Metric,
-        _since: Timestamp,
-        until: Timestamp,
-    ) -> Result<Vec<NewestReading>> {
+    fn newest(&self, metric: &Metric, until: Timestamp) -> Result<Vec<NewestReading>> {
         let connection = self.connection()?;
         match reads::Read::of(&connection, metric, None)? {
             Some(read) => read.newest(&connection, until),

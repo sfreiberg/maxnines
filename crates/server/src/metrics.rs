@@ -51,9 +51,6 @@ const STEPS: [TimeDelta; 14] = [
 /// The longest range one query can cover.
 const MAX_RANGE: TimeDelta = TimeDelta::days(366);
 
-/// How old a sample can be and still count as an agent's current values.
-const CURRENT_WINDOW: TimeDelta = TimeDelta::minutes(5);
-
 /// An agent's clock can run a little fast, but a sample dated far in the future
 /// would otherwise stay "current" until that date.
 const CLOCK_SKEW: TimeDelta = TimeDelta::minutes(1);
@@ -812,11 +809,10 @@ impl Metrics {
         let now = currency.now;
         let reader = self.reader.clone();
         let read = metric.clone();
-        let mut newest = tokio::task::spawn_blocking(move || {
-            reader.newest(&read, now - CURRENT_WINDOW, now + CLOCK_SKEW)
-        })
-        .await
-        .context("reading metrics")??;
+        let mut newest =
+            tokio::task::spawn_blocking(move || reader.newest(&read, now + CLOCK_SKEW))
+                .await
+                .context("reading metrics")??;
         let reported = self.reported(currency).await?;
         newest.retain(|reading| reported.reporting.contains(&reading.host_id));
         let Some(collector) = configured(metric) else {
@@ -1306,7 +1302,7 @@ mod tests {
     }
 
     #[test]
-    fn readings_for_agents_that_sent_nothing_lately_are_left_out() {
+    fn readings_for_hosts_that_are_not_reporting_are_left_out() {
         let cpu = vec![reading("gone", "", 5.0)];
         let values = current_values(Vec::new(), cpu, Vec::new(), Vec::new());
 

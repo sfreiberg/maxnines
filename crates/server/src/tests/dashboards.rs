@@ -1279,7 +1279,6 @@ impl MetricsReader for FailingReader {
     fn newest(
         &self,
         _metric: &crate::metrics::Metric,
-        _since: Timestamp,
         _until: Timestamp,
     ) -> anyhow::Result<Vec<crate::metrics::NewestReading>> {
         Ok(Vec::new())

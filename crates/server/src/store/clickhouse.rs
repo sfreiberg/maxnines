@@ -653,12 +653,7 @@ impl MetricsReader for ClickHouseReader {
         Ok(result)
     }
 
-    fn newest(
-        &self,
-        metric: &Metric,
-        _since: Timestamp,
-        until: Timestamp,
-    ) -> Result<Vec<NewestReading>> {
+    fn newest(&self, metric: &Metric, until: Timestamp) -> Result<Vec<NewestReading>> {
         match reads::Read::of(&self.client, metric, None)? {
             Some(read) => read.newest(&self.client, until),
             None => Ok(Vec::new()),

@@ -4382,7 +4382,6 @@ impl MetricsReader for BrokenReader {
     fn newest(
         &self,
         _metric: &crate::metrics::Metric,
-        _since: Timestamp,
         _until: Timestamp,
     ) -> anyhow::Result<Vec<crate::metrics::NewestReading>> {
         anyhow::bail!("deliberate test failure with a secret in it");

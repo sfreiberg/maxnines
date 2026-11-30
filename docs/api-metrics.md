@@ -73,8 +73,10 @@ curl -H "Authorization: Bearer $MAXNINES_API_KEY" \
 
 `GET /api/v1/metrics/current`
 
-The latest headline numbers from every host, by host ID, with when each last sent a
-sample. Hosts with nothing in the last 5 minutes are left out.
+The latest headline numbers from every host that's reporting, by host ID, with when
+each last sent a sample. A host's latest reading is current however long ago it was
+read, and a host that isn't
+[reporting](alerts.md#connected-but-sending-no-metrics) is left out.
 
 ```sh
 curl -H "Authorization: Bearer $MAXNINES_API_KEY" \

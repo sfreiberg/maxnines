@@ -155,12 +155,7 @@ impl MetricsReader for Script {
         })
     }
 
-    fn newest(
-        &self,
-        metric: &Metric,
-        _since: Timestamp,
-        _until: Timestamp,
-    ) -> anyhow::Result<Vec<NewestReading>> {
+    fn newest(&self, metric: &Metric, _until: Timestamp) -> anyhow::Result<Vec<NewestReading>> {
         if *self.broken.lock().unwrap() {
             anyhow::bail!("deliberate test failure");
         }

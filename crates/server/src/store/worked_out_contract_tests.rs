@@ -477,7 +477,7 @@ fn a_metric_that_is_read_as_it_is_stored_is_left_to_the_store() {
     assert_eq!(only_series(&chart_from(&reader, "a", &cpu())), [(0, 12.5, 12.5, 12.5)]);
     let long_after = crate::store::latest_sample();
     assert_eq!(
-        reader.newest(&cpu(), ms(0), long_after).unwrap(),
+        reader.newest(&cpu(), long_after).unwrap(),
         newest(&store, &cpu())
     );
     assert_eq!(
@@ -489,7 +489,7 @@ fn a_metric_that_is_read_as_it_is_stored_is_left_to_the_store() {
 /// What's newest of a metric, as of long after anything a test stores.
 fn newest_from(reader: &WorkedOutReader, metric: &Metric) -> Vec<NewestReading> {
     let long_after = crate::store::latest_sample();
-    reader.newest(metric, ms(0), long_after).unwrap()
+    reader.newest(metric, long_after).unwrap()
 }
 
 /// Whether a database has more than three connected.
@@ -527,7 +527,7 @@ fn the_newest_value_is_worked_out_from_each_series_latest_readings() {
     );
     // A latest reading dated after the time asked about is left out, as it is
     // for a metric that's stored.
-    let earlier = reader.newest(&busy(), ms(0), ms(1000)).unwrap();
+    let earlier = reader.newest(&busy(), ms(1000)).unwrap();
     assert_eq!(values(&earlier), [("b", "main, shop", 1000, 1.0)]);
     let unknown = worked_out(PG, "pg.unknown", &["instance", "database"]);
     assert_eq!(newest_from(&reader, &unknown), []);

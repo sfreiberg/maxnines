@@ -3,8 +3,8 @@
 What a host's newest readings say beyond its numbers, as its pages show them: its
 drives, its RAID arrays and ZFS pools, its updates, its clock's time sync, and its
 services. Each is what the
-host's collectors last sent in the last 5 minutes, so a host with a collector off, or
-that hasn't been heard from, has nothing to say about it. The numbers themselves, such as each drive's temperature
+host's collectors last said, however long ago, while the host is reporting, so a host
+with a collector off, or that isn't reporting, has nothing to say about it. The numbers themselves, such as each drive's temperature
 over time, are [metrics](api-hosts.md#get-a-hosts-metric) too. Each returns `404` if
 there's no such host.
 
