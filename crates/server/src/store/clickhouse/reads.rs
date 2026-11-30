@@ -68,9 +68,9 @@ struct NewestRow {
 }
 
 impl Read {
-    /// How to read a metric from the entry tables, when its description says how
-    /// it's stored and there are entries for it: from `host`, or from any host at
-    /// all. Otherwise there's nothing, and it's read from collectors' output.
+    /// How to read a metric, when its description says how it's stored and
+    /// something of it is: from `host`, or from any host at all. Otherwise there's
+    /// nothing to read.
     pub(super) fn of(client: &Client, metric: &Metric, host: Option<&str>) -> Result<Option<Self>> {
         let Some(stored) = &metric.stored else {
             return Ok(None);
@@ -82,9 +82,9 @@ impl Read {
         // The table is sorted by metric and then host, so this reads next to nothing.
         let sql = format!(
             "SELECT count() AS entries,
-                    (SELECT maxOrNull(done_until) FROM entry_rollup_progress) AS done,
-                    (SELECT groupUniqArray(kind) FROM entry_metrics WHERE metric = {name}) AS kinds
-             FROM (SELECT 1 FROM entry_latest WHERE metric = {name} {host} LIMIT 1)"
+                    (SELECT maxOrNull(done_until) FROM rollup_progress) AS done,
+                    (SELECT groupUniqArray(kind) FROM metrics WHERE metric = {name}) AS kinds
+             FROM (SELECT 1 FROM latest WHERE metric = {name} {host} LIMIT 1)"
         );
         let found: Found = wait(client.query_raw(&sql).fetch_one())?;
         if found.entries == 0 {
@@ -110,10 +110,10 @@ impl Read {
     fn rolled(&self, tier: Tier) -> Option<(&'static str, Timestamp)> {
         let table = match (tier, self.values) {
             (Tier::Full, _) => return None,
-            (Tier::FiveMinutes, Values::Flags) => "entry_flag_rollups_five_minute",
-            (Tier::Hour, Values::Flags) => "entry_flag_rollups_hour",
-            (Tier::FiveMinutes, Values::Numbers | Values::Rates) => "entry_rollups_five_minute",
-            (Tier::Hour, Values::Numbers | Values::Rates) => "entry_rollups_hour",
+            (Tier::FiveMinutes, Values::Flags) => "flag_rollups_five_minute",
+            (Tier::Hour, Values::Flags) => "flag_rollups_hour",
+            (Tier::FiveMinutes, Values::Numbers | Values::Rates) => "rollups_five_minute",
+            (Tier::Hour, Values::Numbers | Values::Rates) => "rollups_hour",
         };
         Some((table, self.done?))
     }
@@ -126,8 +126,8 @@ impl Read {
     /// again is only dropped when ClickHouse merges, so each is read once until then.
     pub(super) fn computed(&self, scope: &str) -> String {
         let (table, value) = match self.values {
-            Values::Numbers | Values::Rates => ("entry_numbers", "value"),
-            Values::Flags => ("entry_flags", "toFloat64(value)"),
+            Values::Numbers | Values::Rates => ("numbers", "value"),
+            Values::Flags => ("flags", "toFloat64(value)"),
         };
         let rate = match self.values {
             Values::Rates => {
@@ -266,7 +266,7 @@ impl Read {
              FROM (
                  SELECT host_id, series AS parts, time, {value} AS read,
                         max(time) OVER (PARTITION BY host_id {item}) AS run
-                 FROM entry_latest FINAL
+                 FROM latest FINAL
                  WHERE metric = {metric} AND time <= {until}
              )
              WHERE time = run AND read IS NOT NULL AND abs(read) <= {LARGEST_VALUE}
@@ -365,7 +365,7 @@ pub(super) fn latest_points(client: &Client, query: &LatestQuery) -> Result<Vec<
                     coalesce(number, toFloat64(flag)) AS value,
                     previous_time, previous_number,
                     max(time) OVER (PARTITION BY metric, host_id {item}) AS run
-             FROM entry_latest FINAL
+             FROM latest FINAL
              WHERE metric IN ({metrics}) AND time <= {until}
          )
          WHERE time = run
@@ -441,7 +441,7 @@ pub(super) fn points(
         Tier::FiveMinutes => Some(("five_minute", FIVE_MINUTES)),
         Tier::Hour => Some(("hour", HOUR)),
     };
-    let progress = "SELECT maxOrNull(done_until) AS done FROM entry_rollup_progress";
+    let progress = "SELECT maxOrNull(done_until) AS done FROM rollup_progress";
     let done = match rolled {
         Some(_) => wait(client.query_raw(progress).fetch_one::<DoneRow>())?.done,
         None => None,
@@ -456,7 +456,7 @@ pub(super) fn points(
                  SELECT * FROM (
                      SELECT host_id, toString(metric) AS metric, time AS t, series AS parts,
                             low, high, summed / samples AS mean, samples
-                     FROM entry_rollups_{tier} FINAL
+                     FROM rollups_{tier} FINAL
                      WHERE {of} AND {within}
                  )
                  UNION ALL
@@ -464,7 +464,7 @@ pub(super) fn points(
                      SELECT host_id, toString(metric) AS metric, time AS t, series AS parts,
                             if(ever_false, 0., 1.) AS low, if(ever_true, 1., 0.) AS high,
                             (low + high) / 2 AS mean, toUInt64(0) AS samples
-                     FROM entry_flag_rollups_{tier} FINAL
+                     FROM flag_rollups_{tier} FINAL
                      WHERE {of} AND {within}
                  )
              )
@@ -498,8 +498,8 @@ pub(super) fn points(
              SELECT * FROM ({numbers}) UNION ALL SELECT * FROM ({flags})
          )
          ORDER BY host_id, series, time, metric",
-        numbers = readings("entry_numbers", "value"),
-        flags = readings("entry_flags", "toFloat64(value)"),
+        numbers = readings("numbers", "value"),
+        flags = readings("flags", "toFloat64(value)"),
     );
     let rows: Vec<PointRow> = wait(asked(&sql).fetch_all())?;
     let read = rows.into_iter().map(|row| StoredPoint {
@@ -543,7 +543,7 @@ pub(super) fn current(client: &Client, host: &str, metrics: &[&Metric]) -> Resul
         "SELECT metric, series, time, number, flag, text FROM (
              SELECT metric, series, time, number, flag, text,
                     max(time) OVER (PARTITION BY metric {item}) AS run
-             FROM entry_latest FINAL
+             FROM latest FINAL
              WHERE metric IN ({names}) AND host_id = {host}
          )
          WHERE time = run",
@@ -579,7 +579,7 @@ pub(super) fn current(client: &Client, host: &str, metrics: &[&Metric]) -> Resul
 /// readings. The server's readings of a host's clock don't count.
 pub(super) fn last_reports(client: &Client, until: Timestamp) -> Result<Vec<LastSample>> {
     let sql = format!(
-        "SELECT host_id, max(time) AS newest FROM entry_latest FINAL
+        "SELECT host_id, max(time) AS newest FROM latest FINAL
          WHERE time <= {until} AND NOT startsWith(metric, {clock})
          GROUP BY host_id",
         until = moment(until),
@@ -607,8 +607,8 @@ fn kind_of(kinds: &[String]) -> Option<Kind> {
 pub(super) fn stored_metrics(client: &Client, host: &str) -> Result<Vec<StoredMetric>> {
     let sql = format!(
         "SELECT stored.metric AS name, groupUniqArray(kinds.kind) AS kinds
-         FROM (SELECT DISTINCT metric FROM entry_latest WHERE host_id = {host}) AS stored
-         LEFT JOIN entry_metrics AS kinds ON kinds.metric = stored.metric
+         FROM (SELECT DISTINCT metric FROM latest WHERE host_id = {host}) AS stored
+         LEFT JOIN metrics AS kinds ON kinds.metric = stored.metric
          GROUP BY name
          ORDER BY name",
         host = quoted(host),

@@ -17,7 +17,3 @@ pub fn shortened(text: &str) -> &str {
     }
     &text[..end]
 }
-
-/// The label of an entry in a map of objects, like a network interface, in what
-/// collectors' output was stored as.
-pub const ENTRY_LABEL: &str = "key";

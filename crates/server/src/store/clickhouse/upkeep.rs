@@ -29,9 +29,9 @@ use crate::times::{self, Timestamp, hour_of};
 #[derive(Default)]
 pub(super) struct Upkeep {
     /// Every hour before this is rolled up, once any is, as kept in
-    /// `entry_rollup_progress`.
+    /// `rollup_progress`.
     done_until: Option<Timestamp>,
-    /// Hours to roll up again, as kept in `entry_rollup_redo`.
+    /// Hours to roll up again, as kept in `rollup_redo`.
     redo: BTreeSet<Timestamp>,
 }
 
@@ -46,14 +46,14 @@ impl Upkeep {
     pub(super) async fn load(client: &Client) -> Result<Self> {
         let progress: Vec<Progress> = client
             .query(
-                "SELECT done_until, version FROM entry_rollup_progress
+                "SELECT done_until, version FROM rollup_progress
                  ORDER BY version DESC LIMIT 1",
             )
             .fetch_all()
             .await
             .context("loading how far entries are rolled up")?;
         let redo: Vec<RedoRow> = client
-            .query("SELECT hour FROM entry_rollup_redo FINAL")
+            .query("SELECT hour FROM rollup_redo FINAL")
             .fetch_all()
             .await
             .context("loading the hours of entries to roll up again")?;
@@ -69,22 +69,19 @@ impl ClickHouseStore {
     /// up, to be rolled up again. Noted before the readings are stored, so an hour
     /// can't be left out: if they then fail, the hour is only rolled up again with
     /// nothing new.
-    pub(super) fn note_late_entries(
-        &mut self,
-        times: impl IntoIterator<Item = Timestamp>,
-    ) -> Result<()> {
-        let Some(done_until) = self.entry_upkeep.done_until else {
+    pub(super) fn note_late(&mut self, times: impl IntoIterator<Item = Timestamp>) -> Result<()> {
+        let Some(done_until) = self.upkeep.done_until else {
             return Ok(());
         };
         let full_since = kept_since(times::now(), self.retention.full);
         let mut hours = hours_to_redo(times, done_until, full_since);
-        hours.retain(|hour| !self.entry_upkeep.redo.contains(hour));
+        hours.retain(|hour| !self.upkeep.redo.contains(hour));
         if hours.is_empty() {
             return Ok(());
         }
         let redo: Vec<RedoRow> = hours.iter().map(|hour| RedoRow { hour: *hour }).collect();
-        wait(self.insert("entry_rollup_redo", &redo))?;
-        self.entry_upkeep.redo.extend(hours);
+        wait(self.insert("rollup_redo", &redo))?;
+        self.upkeep.redo.extend(hours);
         Ok(())
     }
 
@@ -94,7 +91,7 @@ impl ClickHouseStore {
     async fn stored_totals(&self) -> Result<Vec<String>> {
         let numbers: Vec<String> = self
             .client
-            .query("SELECT DISTINCT metric FROM entry_metrics WHERE kind IN ('int', 'float')")
+            .query("SELECT DISTINCT metric FROM metrics WHERE kind IN ('int', 'float')")
             .fetch_all()
             .await
             .context("listing the metrics to roll up")?;
@@ -115,7 +112,7 @@ impl ClickHouseStore {
     /// the hour from those. A rate reads from a little before the hour, for its
     /// first reading's one before. An entry sent again is only dropped when
     /// ClickHouse merges, so each reading is counted once.
-    async fn roll_up_entries(&self, hour: Timestamp, version: u64) -> Result<()> {
+    async fn roll_up_hour(&self, hour: Timestamp, version: u64) -> Result<()> {
         let end = hour + HOUR;
         let within = time_between(hour, end, "<");
         let start = moment(hour);
@@ -125,14 +122,14 @@ impl ClickHouseStore {
         } else {
             format!("AND metric NOT IN ({totals})")
         };
-        let numbers = "INSERT INTO entry_rollups_five_minute
+        let numbers = "INSERT INTO rollups_five_minute
                  (metric, host_id, series, time, low, high, summed, samples, version)";
         let mut statements = vec![format!(
             "{numbers}
              SELECT metric, host_id, series, {span} AS span,
                     min(value), max(value), sum(value), count(), {version}
              FROM (
-                 SELECT metric, host_id, series, time, value FROM entry_numbers
+                 SELECT metric, host_id, series, time, value FROM numbers
                  WHERE {within} AND abs(value) <= {LARGEST_VALUE} {not_totals}
                  LIMIT 1 BY metric, host_id, series, time
              )
@@ -158,7 +155,7 @@ impl ClickHouseStore {
                                     ) AS before
                              FROM (
                                  SELECT metric, host_id, series, time AS t, value AS read
-                                 FROM entry_numbers
+                                 FROM numbers
                                  WHERE metric IN ({totals}) AND {lead}
                                  LIMIT 1 BY metric, host_id, series, time
                              )
@@ -172,21 +169,21 @@ impl ClickHouseStore {
             ));
         }
         statements.push(format!(
-            "INSERT INTO entry_rollups_hour
+            "INSERT INTO rollups_hour
                  (metric, host_id, series, time, low, high, summed, samples, version)
              SELECT metric, host_id, series, {start},
                     min(low), max(high), sum(summed), sum(samples), {version}
-             FROM entry_rollups_five_minute FINAL
+             FROM rollups_five_minute FINAL
              WHERE {within}
              GROUP BY metric, host_id, series"
         ));
         statements.push(format!(
-            "INSERT INTO entry_flag_rollups_five_minute
+            "INSERT INTO flag_rollups_five_minute
                  (metric, host_id, series, time, ever_true, ever_false, version)
              SELECT metric, host_id, series, {span} AS span,
                     max(value), max(NOT value), {version}
              FROM (
-                 SELECT metric, host_id, series, time, value FROM entry_flags
+                 SELECT metric, host_id, series, time, value FROM flags
                  WHERE {within}
                  LIMIT 1 BY metric, host_id, series, time
              )
@@ -194,11 +191,11 @@ impl ClickHouseStore {
             span = bucket_of("time", FIVE_MINUTES),
         ));
         statements.push(format!(
-            "INSERT INTO entry_flag_rollups_hour
+            "INSERT INTO flag_rollups_hour
                  (metric, host_id, series, time, ever_true, ever_false, version)
              SELECT metric, host_id, series, {start},
                     max(ever_true), max(ever_false), {version}
-             FROM entry_flag_rollups_five_minute FINAL
+             FROM flag_rollups_five_minute FINAL
              WHERE {within}
              GROUP BY metric, host_id, series"
         ));
@@ -215,13 +212,13 @@ impl ClickHouseStore {
     /// Rolls up the next finished hour. Hours without a single reading are skipped
     /// over, so a gap costs nothing. Without transactions, a rollup that stops
     /// partway is simply done again, and replaces what it wrote.
-    pub(super) fn roll_up_next_entries(&mut self, now: Timestamp) -> Result<bool> {
-        let start = self.entry_upkeep.done_until.unwrap_or(DateTime::UNIX_EPOCH);
+    pub(super) fn roll_up_next(&mut self, now: Timestamp) -> Result<bool> {
+        let start = self.upkeep.done_until.unwrap_or(DateTime::UNIX_EPOCH);
         let sql = format!(
             "SELECT minOrNull(first) AS first FROM (
-                 SELECT minOrNull(time) AS first FROM entry_numbers WHERE time >= {start}
+                 SELECT minOrNull(time) AS first FROM numbers WHERE time >= {start}
                  UNION ALL
-                 SELECT minOrNull(time) AS first FROM entry_flags WHERE time >= {start}
+                 SELECT minOrNull(time) AS first FROM flags WHERE time >= {start}
              )",
             start = moment(start)
         );
@@ -240,34 +237,34 @@ impl ClickHouseStore {
             version,
         }];
         wait(async {
-            self.roll_up_entries(hour, version).await?;
-            self.insert("entry_rollup_progress", &progress).await
+            self.roll_up_hour(hour, version).await?;
+            self.insert("rollup_progress", &progress).await
         })?;
-        self.entry_upkeep.done_until = Some(hour + HOUR);
+        self.upkeep.done_until = Some(hour + HOUR);
         Ok(true)
     }
 
     /// Rolls up the earliest hour that got readings after it was rolled up, again.
-    pub(super) fn redo_next_entries(&mut self) -> Result<bool> {
-        let Some(hour) = self.entry_upkeep.redo.first().copied() else {
+    pub(super) fn redo_next(&mut self) -> Result<bool> {
+        let Some(hour) = self.upkeep.redo.first().copied() else {
             return Ok(false);
         };
         let version = self.next_version();
-        let done = self.entry_upkeep.done_until.is_some_and(|done| done > hour);
+        let done = self.upkeep.done_until.is_some_and(|done| done > hour);
         wait(async {
             if done {
-                self.roll_up_entries(hour, version).await?;
+                self.roll_up_hour(hour, version).await?;
             }
             self.client
                 .query_raw(&format!(
-                    "DELETE FROM entry_rollup_redo WHERE hour = {}",
+                    "DELETE FROM rollup_redo WHERE hour = {}",
                     moment(hour)
                 ))
                 .execute()
                 .await
                 .context("noting an hour of entries was rolled up again")
         })?;
-        self.entry_upkeep.redo.remove(&hour);
+        self.upkeep.redo.remove(&hour);
         Ok(true)
     }
 
@@ -275,12 +272,12 @@ impl ClickHouseStore {
     /// they're rolled up, and text only once something newer replaced it, as text
     /// is only saved when it changes. The latest reading of a series stays however
     /// old it is, as it's still the latest.
-    pub(super) fn expired_entries(&self, now: Timestamp) -> Vec<String> {
+    pub(super) fn expired(&self, now: Timestamp) -> Vec<String> {
         let cutoff = full_resolution_cutoff(
             now,
             &self.retention,
-            self.entry_upkeep.done_until,
-            self.entry_upkeep.redo.first().copied(),
+            self.upkeep.done_until,
+            self.upkeep.redo.first().copied(),
         );
         let mut statements = Vec::new();
         // Nothing is from before 1970, and ClickHouse can't write a time much before it.
@@ -289,22 +286,22 @@ impl ClickHouseStore {
             let before = format!("time < {}", moment(cutoff));
             // When a host reported is kept as long as what it said then.
             statements.push(format!("DELETE FROM reports WHERE {before}"));
-            statements.push(format!("DELETE FROM entry_numbers WHERE {before}"));
-            statements.push(format!("DELETE FROM entry_flags WHERE {before}"));
+            statements.push(format!("DELETE FROM numbers WHERE {before}"));
+            statements.push(format!("DELETE FROM flags WHERE {before}"));
             statements.push(format!(
-                "DELETE FROM entry_texts WHERE {before}
+                "DELETE FROM texts WHERE {before}
                  AND (host_id, metric, series, time) NOT IN (
-                     SELECT host_id, metric, series, max(time) FROM entry_texts
+                     SELECT host_id, metric, series, max(time) FROM texts
                      GROUP BY host_id, metric, series
                  )"
             ));
         }
         let five_minute = Some(self.retention.five_minute);
         let kept = [
-            ("entry_rollups_five_minute", five_minute),
-            ("entry_rollups_hour", self.retention.hour),
-            ("entry_flag_rollups_five_minute", five_minute),
-            ("entry_flag_rollups_hour", self.retention.hour),
+            ("rollups_five_minute", five_minute),
+            ("rollups_hour", self.retention.hour),
+            ("flag_rollups_five_minute", five_minute),
+            ("flag_rollups_hour", self.retention.hour),
         ];
         for (table, kept) in kept {
             let cutoff = kept.and_then(|kept| kept_since(now, kept));

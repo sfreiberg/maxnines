@@ -1,11 +1,8 @@
 //! What metrics stores have in common about entries: what of one is kept, what
 //! kind of value a metric holds, and which reading of a series is its latest.
 
-use std::collections::BTreeMap;
-
 use maxnines_protocol::entries::{Entry, EntryValue, Reading};
 
-use super::CollectorStats;
 use super::shared::{MAX_NAME_BYTES, shortened};
 use crate::catalog::Catalog;
 use crate::metrics::StoredKind;
@@ -148,29 +145,6 @@ pub fn kept(entry: &Entry) -> Option<Kept<'_>> {
 pub fn is_clock(metric: &str) -> bool {
     let rest = metric.strip_prefix(crate::clock::COLLECTOR);
     rest.is_some_and(|rest| rest.starts_with('.'))
-}
-
-/// What was stored lately from collectors' output and as entries, counted together
-/// under each name, in order of name. Entries are counted under what their
-/// metrics' names start with, which is what a collector's output is counted under.
-pub fn counted_together(
-    collected: Vec<CollectorStats>,
-    entries: Vec<CollectorStats>,
-) -> Vec<CollectorStats> {
-    let mut by_name: BTreeMap<String, CollectorStats> = BTreeMap::new();
-    for stats in collected.into_iter().chain(entries) {
-        match by_name.get_mut(&stats.name) {
-            Some(known) => {
-                known.rows_last_hour += stats.rows_last_hour;
-                known.oldest_sample_at = known.oldest_sample_at.min(stats.oldest_sample_at);
-                known.newest_sample_at = known.newest_sample_at.max(stats.newest_sample_at);
-            }
-            None => {
-                by_name.insert(stats.name.clone(), stats);
-            }
-        }
-    }
-    by_name.into_values().collect()
 }
 
 /// The latest reading of a series, as much as a writer has to remember of it to

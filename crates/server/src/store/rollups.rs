@@ -41,17 +41,6 @@ pub enum Tier {
     Hour,
 }
 
-impl Tier {
-    /// The table a rolled-up tier is kept in.
-    pub fn table(self) -> Option<&'static str> {
-        match self {
-            Self::Full => None,
-            Self::FiveMinutes => Some("rollups_five_minute"),
-            Self::Hour => Some("rollups_hour"),
-        }
-    }
-}
-
 /// How long each resolution is kept. Hours can be kept for good.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Retention {

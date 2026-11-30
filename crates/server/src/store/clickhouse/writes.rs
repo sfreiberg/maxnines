@@ -1,7 +1,6 @@
-//! Entries in ClickHouse: each reading in a table of its own kind, and the latest
-//! of every series in one row, under tables named `entry_` until the ones for
-//! collectors' output are gone. A series is named in full on every row, by its
-//! values in order.
+//! Writing entries to ClickHouse: each reading in a table of its own kind, and the
+//! latest of every series in one row. A series is named in full on every row, by
+//! its values in order.
 
 use std::collections::hash_map::Entry as Slot;
 use std::collections::{HashMap, HashSet};
@@ -162,7 +161,7 @@ impl Memory {
         // In order, so a metric left with kinds that disagree by a write that
         // stopped partway is the same one every time.
         let kinds: Vec<KindRow> = client
-            .query("SELECT metric, kind FROM entry_metrics FINAL ORDER BY metric, kind")
+            .query("SELECT metric, kind FROM metrics FINAL ORDER BY metric, kind")
             .fetch_all()
             .await
             .context("loading the kinds of metrics")?;
@@ -178,7 +177,7 @@ impl Memory {
         let mut latest = client
             .query(
                 "SELECT host_id, metric, series, time, number, previous_time, previous_number
-                 FROM entry_latest FINAL",
+                 FROM latest FINAL",
             )
             .fetch::<KnownLatest>()
             .context("loading the latest readings")?;
@@ -199,7 +198,7 @@ impl Memory {
             .query(
                 "SELECT host_id, metric, series, assumeNotNull(newest) AS value FROM (
                      SELECT host_id, metric, series, argMax(tuple(value), time).1 AS newest
-                     FROM entry_texts GROUP BY host_id, metric, series
+                     FROM texts GROUP BY host_id, metric, series
                  ) WHERE newest IS NOT NULL",
             )
             .fetch_all()
@@ -466,14 +465,14 @@ impl ClickHouseStore {
     /// The latest readings go last, so that one is never of a value that wasn't
     /// stored.
     pub(super) async fn write_entries(&self, rows: &Rows) -> Result<()> {
-        self.insert("entry_metrics", &rows.kinds).await?;
-        self.insert("entry_texts", &rows.texts).await?;
-        self.insert("entry_numbers", &rows.numbers).await?;
-        self.insert("entry_flags", &rows.flags).await?;
+        self.insert("metrics", &rows.kinds).await?;
+        self.insert("texts", &rows.texts).await?;
+        self.insert("numbers", &rows.numbers).await?;
+        self.insert("flags", &rows.flags).await?;
         if rows.latest.is_empty() {
             return Ok(());
         }
-        let mut insert = self.client.insert::<LatestRow>("entry_latest").await?;
+        let mut insert = self.client.insert::<LatestRow>("latest").await?;
         for row in rows.latest.values() {
             insert.write(row).await?;
         }
@@ -527,14 +526,14 @@ mod tests {
     fn rows_of(store: &TestStore, host: &str) -> Vec<(String, u64)> {
         let tables = [
             "reports",
-            "entry_numbers",
-            "entry_flags",
-            "entry_texts",
-            "entry_latest",
-            "entry_rollups_five_minute",
-            "entry_rollups_hour",
-            "entry_flag_rollups_five_minute",
-            "entry_flag_rollups_hour",
+            "numbers",
+            "flags",
+            "texts",
+            "latest",
+            "rollups_five_minute",
+            "rollups_hour",
+            "flag_rollups_five_minute",
+            "flag_rollups_hour",
         ];
         let rows = |table: &str| -> u64 {
             let sql = format!("SELECT count() FROM {table} WHERE host_id = ?");
@@ -599,7 +598,7 @@ mod tests {
         let client = &store.client;
         let stored: Vec<(String, String)> = wait(
             client
-                .query("SELECT metric, kind FROM entry_metrics FINAL")
+                .query("SELECT metric, kind FROM metrics FINAL")
                 .fetch_all(),
         )
         .unwrap();
@@ -612,18 +611,16 @@ mod tests {
             .collect();
 
         let numbers: Vec<NumberRead> =
-            wait(client.query(&readings("entry_numbers")).fetch_all()).unwrap();
-        let flags: Vec<FlagRead> =
-            wait(client.query(&readings("entry_flags")).fetch_all()).unwrap();
-        let texts: Vec<TextRead> =
-            wait(client.query(&readings("entry_texts")).fetch_all()).unwrap();
+            wait(client.query(&readings("numbers")).fetch_all()).unwrap();
+        let flags: Vec<FlagRead> = wait(client.query(&readings("flags")).fetch_all()).unwrap();
+        let texts: Vec<TextRead> = wait(client.query(&readings("texts")).fetch_all()).unwrap();
         let latest: Vec<LatestRead> = wait(
             client
                 .query(
                     "SELECT host_id, metric, series, toUnixTimestamp64Milli(time) AS time_ms,
                             number, flag, text,
                             toUnixTimestamp64Milli(previous_time) AS previous_ms, previous_number
-                     FROM entry_latest FINAL",
+                     FROM latest FINAL",
                 )
                 .fetch_all(),
         )
@@ -722,10 +719,10 @@ mod tests {
         }
         let before = held(&store);
 
-        let merge = "OPTIMIZE TABLE entry_latest FINAL";
+        let merge = "OPTIMIZE TABLE latest FINAL";
         wait(store.client.query(merge).execute()).unwrap();
 
-        assert_eq!(count(&store, "SELECT count() FROM entry_latest"), 1);
+        assert_eq!(count(&store, "SELECT count() FROM latest"), 1);
         assert_eq!(held(&store), before);
         assert_eq!(
             before.latest,
@@ -753,10 +750,10 @@ mod tests {
         let mut store = restarted(store);
         say(&mut store, "a", reading(1000));
         assert_eq!(held(&store).flags.len(), 3);
-        let merge = "OPTIMIZE TABLE entry_flags FINAL";
+        let merge = "OPTIMIZE TABLE flags FINAL";
         wait(store.client.query(merge).execute()).unwrap();
 
-        assert_eq!(count(&store, "SELECT count() FROM entry_flags"), 3);
+        assert_eq!(count(&store, "SELECT count() FROM flags"), 3);
     }
 
     /// Before it's merged, an entry written twice still counts once in what's
@@ -764,7 +761,7 @@ mod tests {
     #[test]
     fn an_entry_written_twice_counts_once_before_merging() {
         let mut store = in_memory();
-        let stop = "SYSTEM STOP MERGES entry_numbers";
+        let stop = "SYSTEM STOP MERGES numbers";
         wait(store.client.query(stop).execute()).unwrap();
         let usage = |time_ms, value| vec![entry("cpu.usage", &[], time_ms, number(value))];
         for (time_ms, value) in [(1000, "5"), (2000, "7"), (3000, "9")] {
@@ -774,7 +771,7 @@ mod tests {
         // again.
         let mut store = restarted(store);
         say(&mut store, "a", usage(1000, "5"));
-        assert_eq!(count(&store, "SELECT count() FROM entry_numbers"), 4);
+        assert_eq!(count(&store, "SELECT count() FROM numbers"), 4);
 
         // 5, 7 and 9, not 5, 5, 7 and 9.
         let result = chart(&store, "a", &cpu());

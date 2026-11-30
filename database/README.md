@@ -1004,92 +1004,43 @@ deleted for being old, as its latest reading is current whatever its age.
 ## Metrics store: ClickHouse
 
 ClickHouse keeps the same things without numbering them: each row names its
-metric, host ID and labels in full, which it compresses well. Tables are sorted so
-a query reads only what it asks for, and `ReplacingMergeTree` drops repeated rows
-as it merges them. Every moment is a `DateTime64(3, 'UTC')`.
+metric, host ID and series in full, which it compresses well. A series is an
+`Array(String)` of its values in order on every row. Tables are sorted so a query
+reads only what it asks for, and `ReplacingMergeTree` drops repeated rows as it
+merges them. Every moment is a `DateTime64(3, 'UTC')`.
 
 ```mermaid
 erDiagram
-    samples {
-        string metric "collector and path, like cpu.usage_percent"
-        string host_id "the main database's hosts.id"
-        map labels
-        datetime time
-        double value
-        string data_type "int, float or bool"
-    }
-    texts {
-        string metric
-        string host_id
-        map labels
-        datetime time
-        string value
-    }
-    series {
-        string host_id
-        string metric
-        map labels
-    }
     reports {
         datetime time
-        string host_id
+        string host_id "the main database's hosts.id"
     }
-    rollups_five_minute {
-        string metric
-        string host_id
-        string series
-        datetime time
-        double low
-        double high
-        double summed
-        int samples
-        int version
-    }
-    rollups_hour {
-        string metric
-        string host_id
-        string series
-        datetime time
-        double low
-        double high
-        double summed
-        int samples
-        int version
-    }
-    rollup_progress {
-        string metric
-        datetime done_until "every hour before this is rolled up"
-        int version
-    }
-    rollup_redo {
-        datetime hour "its start"
-    }
-    entry_metrics {
+    metrics {
         string metric "the metric's whole name, like cpu.usage"
         string kind "int, float, flag or text"
     }
-    entry_numbers {
+    numbers {
         string metric
         string host_id
         array series "its values in order, like a disk's mount point"
         datetime time
         double value
     }
-    entry_flags {
+    flags {
         string metric
         string host_id
         array series
         datetime time
         bool value
     }
-    entry_texts {
+    texts {
         string metric
         string host_id
         array series
         datetime time
         string value "NULL when it stopped"
     }
-    entry_latest {
+    latest {
         string host_id
         string metric
         array series
@@ -1100,7 +1051,7 @@ erDiagram
         datetime previous_time "when the number before it was read"
         double previous_number
     }
-    entry_rollups_five_minute {
+    rollups_five_minute {
         string metric
         string host_id
         array series
@@ -1111,7 +1062,7 @@ erDiagram
         int samples
         int version
     }
-    entry_rollups_hour {
+    rollups_hour {
         string metric
         string host_id
         array series
@@ -1122,7 +1073,7 @@ erDiagram
         int samples
         int version
     }
-    entry_flag_rollups_five_minute {
+    flag_rollups_five_minute {
         string metric
         string host_id
         array series
@@ -1131,7 +1082,7 @@ erDiagram
         bool ever_false
         int version
     }
-    entry_flag_rollups_hour {
+    flag_rollups_hour {
         string metric
         string host_id
         array series
@@ -1140,40 +1091,35 @@ erDiagram
         bool ever_false
         int version
     }
-    entry_rollup_progress {
+    rollup_progress {
         datetime done_until "every hour before this is rolled up"
         int version
     }
-    entry_rollup_redo {
+    rollup_redo {
         datetime hour "its start"
     }
 ```
 
-`series` lists what exists, to limit what a host can create without reading the
-samples, and `reports` says when each host last reported. A sample holding only the
-server's reading of an agent's clock isn't a report, as that's saved whether or not
-anything the agent sends is. `schema_migrations` records the migrations that have run.
+`reports` says when each host last reported: each sample is a row, at the time the
+newest of its readings was read. The server's reading of an agent's clock isn't a
+report, as that's saved whether or not anything the agent sends is.
+`schema_migrations` records the migrations that have run.
 
-The `entry_` tables hold what's sent as entries, as DuckDB's do, and take over from
-the tables above, whose names they get once those are gone. A series is an
-`Array(String)` of its values in order on every row. `entry_metrics` says what kind
-each metric is, which is whatever its first value was: a number that's had a
-fraction has a row for `int` and one for `float`, and is a float. Numbers and
-yes-or-nos, which are a real `Bool`, are kept every time they're read, and text only
-when it changes. `entry_latest` has the latest reading of every series, in the
-column for its kind, or in none of them when its run had nothing to say, with the
-number read before it. It's a `ReplacingMergeTree` by `time`: a series' row is
-written again whenever its latest reading changes, and the newest is the one kept,
-so a reading that arrives late never replaces a newer one. It's also the list of
-series there are, which is what limits how many a host can make. It's sorted by
-metric and then host, so what's newest of one metric across every host is read
-without the rest of the table. Errors aren't kept in the metrics store.
+`metrics` says what kind each metric is, which is whatever its first value was: a
+number that's had a fraction has a row for `int` and one for `float`, and is a
+float. Numbers and yes-or-nos, which are a real `Bool`, are kept every time they're
+read, and text only when it changes. `latest` has the latest reading of every
+series, in the column for its kind, or in none of them when its run had nothing to
+say, with the number read before it. It's a `ReplacingMergeTree` by `time`: a
+series' row is written again whenever its latest reading changes, and the newest is
+the one kept, so a reading that arrives late never replaces a newer one. It's also
+the list of series there are, which is what limits how many a host can make. It's
+sorted by metric and then host, so what's newest of one metric across every host is
+read without the rest of the table. Errors aren't kept in the metrics store.
 
-Entries are rolled up as DuckDB's are, every metric an hour at a time, so
-`entry_rollup_progress` says how far for them all, in its row with the highest
-version. Numbers keep their lowest, highest, total and count, a running total as
-its rate, and a yes or no keeps whether it was ever yes and ever no, in real `Bool`
-columns. A span rolled up again is written with a higher version, which replaces
-the old rows. A sample of entries is a row in `reports` too, at the time the newest
-of its entries was read, and deleting a host deletes its rows from every one of
-these tables.
+Readings are rolled up as DuckDB's are, every metric an hour at a time, so
+`rollup_progress` says how far for them all, in its row with the highest version.
+Numbers keep their lowest, highest, total and count, a running total as its rate,
+and a yes or no keeps whether it was ever yes and ever no, in real `Bool` columns.
+A span rolled up again is written with a higher version, which replaces the old
+rows. Deleting a host deletes its rows from every one of these tables.
