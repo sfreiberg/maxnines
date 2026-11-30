@@ -43,6 +43,28 @@ Or a JSON object of up to 32 numbers, so one run can report several:
 {"depth": 12, "oldest_secs": 40}
 ```
 
+A value can say what it's in with a suffix, written as check commands write their
+performance data:
+
+| Suffix | What it is |
+| --- | --- |
+| None | A number |
+| `s`, `ms`, `us` | A time, kept in seconds, so `250ms` is 0.25 |
+| `B`, `KB`, `MB`, `GB`, `TB` | A size, kept in bytes, so `2KB` is 2048 |
+| `%` | A percentage |
+| `c` | A counter, a running total that only goes up, charted as how fast it's changing |
+
+```text
+12MB
+```
+
+```json
+{"depth": 12, "oldest": "40s", "sent": "1200c"}
+```
+
+In a JSON object, a value with a suffix is written as text. What a value is in goes to
+the server with every reading, so changing a command's suffix takes effect at once.
+
 Only the numbers are reported, never anything else the command prints, as it could
 hold secrets. A command that fails, prints nothing it can read, or runs out of time
 reports why, from a fixed set of messages, in place of its values. Up to 4 KiB of what
@@ -53,7 +75,8 @@ it prints is read.
 | Metric | Unit | Series | What it is |
 | --- | --- | --- | --- |
 | `custom.ok` | Yes or no | Each custom metric | Whether its command worked |
-| `custom.value` | Number | Each custom metric, and each name in its JSON object | Its value, or each of them |
+| `custom.value` | Number, or what its suffix says | Each custom metric, and each name in its JSON object | Its value, or each of them |
+| `custom.total` | Per second | Each custom metric, and each name in its JSON object | Each counter, a value written with `c`, as how fast it's changing |
 
 A single number is a series named by the custom metric, such as `queue_depth`. Each
 value of a JSON object is a series under the custom metric and its own name, such as

@@ -97,6 +97,12 @@ impl Entries {
         self.put(metric, series, number_read(value));
     }
 
+    /// A number in what `unit` says, for a metric whose description can't say it,
+    /// as only what read it knows: a check command's or custom metric's value.
+    pub fn number_in(&mut self, metric: &str, series: &[&str], value: f64, unit: Option<Unit>) {
+        self.put_in(metric, series, number_read(Some(value)), unit);
+    }
+
     /// A count, or anything else read as a whole number, or nothing where the
     /// system has none.
     pub fn count<Whole: Into<Number>>(
@@ -183,14 +189,23 @@ impl Entries {
     /// An entry for a series named by an item's name, or by nothing. An item with
     /// an empty name can't be told from the others, so it has no entry.
     fn put(&mut self, metric: &str, series: &[&str], reading: Reading) {
+        self.put_in(metric, series, reading, None);
+    }
+
+    /// As [`Self::put`], with what the value is in where its metric can't say.
+    fn put_in(&mut self, metric: &str, series: &[&str], reading: Reading, unit: Option<Unit>) {
         if series.iter().any(|value| value.trim().is_empty()) {
             return;
         }
-        self.put_row(metric, series, reading);
+        self.put_row_in(metric, series, reading, unit);
     }
 
     /// An entry for a series as it's given, empty values and all.
     fn put_row(&mut self, metric: &str, series: &[&str], reading: Reading) {
+        self.put_row_in(metric, series, reading, None);
+    }
+
+    fn put_row_in(&mut self, metric: &str, series: &[&str], reading: Reading, unit: Option<Unit>) {
         debug_assert!(
             maxnines_protocol::entries::is_metric_name(metric),
             "{metric}"
@@ -220,6 +235,7 @@ impl Entries {
             series,
             time: self.time,
             reading,
+            unit,
         });
     }
 
@@ -697,6 +713,7 @@ mod tests {
             series: Vec::new(),
             time: time(),
             reading,
+            unit: None,
         }
     }
 

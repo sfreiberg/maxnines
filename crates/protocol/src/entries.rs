@@ -16,6 +16,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::descriptions::Unit;
+
 use crate::templates::{is_helper, is_key};
 
 /// The longest a metric's whole name can be.
@@ -114,6 +116,11 @@ pub struct Entry {
     /// When it was read. Everything one run read has the same time.
     pub time: DateTime<Utc>,
     pub reading: Reading,
+    /// What a number is in, for a value whose metric's description can't say, as
+    /// it's only known when it's read: a check command's or custom metric's,
+    /// from the suffix its program printed. None for every other entry, whose
+    /// metric's description says it.
+    pub unit: Option<Unit>,
 }
 
 /// What a run has to say for a metric.
@@ -147,6 +154,8 @@ struct Sent {
     value: Option<EntryValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unit: Option<Unit>,
 }
 
 impl TryFrom<Sent> for Entry {
@@ -183,6 +192,7 @@ impl TryFrom<Sent> for Entry {
             series: sent.series,
             time: sent.time,
             reading,
+            unit: sent.unit,
         })
     }
 }
@@ -200,6 +210,7 @@ impl From<Entry> for Sent {
             time: entry.time,
             value,
             error,
+            unit: entry.unit,
         }
     }
 }
@@ -220,6 +231,7 @@ mod tests {
             series: series.iter().map(|s| s.to_string()).collect(),
             time: at(),
             reading,
+            unit: None,
         }
     }
 

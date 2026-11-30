@@ -293,6 +293,7 @@ struct CurrentRow {
     number: Option<f64>,
     flag: Option<bool>,
     text: Option<String>,
+    unit: Option<String>,
 }
 
 #[derive(Row, Deserialize)]
@@ -534,8 +535,8 @@ pub(super) fn current(client: &Client, host: &str, metrics: &[&Metric]) -> Resul
         )
     };
     let sql = format!(
-        "SELECT metric, series, time, number, flag, text FROM (
-             SELECT metric, series, time, number, flag, text,
+        "SELECT metric, series, time, number, flag, text, unit FROM (
+             SELECT metric, series, time, number, flag, text, unit,
                     max(time) OVER (PARTITION BY metric {item}) AS run
              FROM latest FINAL
              WHERE metric IN ({names}) AND host_id = {host}
@@ -563,6 +564,10 @@ pub(super) fn current(client: &Client, host: &str, metrics: &[&Metric]) -> Resul
                 (None, None, Some(text)) => CurrentValue::Text(text),
                 (None, None, None) => CurrentValue::Nothing,
             },
+            unit: row
+                .unit
+                .as_deref()
+                .and_then(maxnines_protocol::descriptions::Unit::parse),
         })
         .collect();
     current.sort_by(|a, b| (&a.metric, &a.series).cmp(&(&b.metric, &b.series)));

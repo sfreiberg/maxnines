@@ -220,6 +220,7 @@ mod tests {
             series: series.iter().map(|value| value.to_string()).collect(),
             time: from_ms(1000),
             reading,
+            unit: None,
         }
     }
 

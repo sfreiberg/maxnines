@@ -420,7 +420,7 @@ pub const FILE: [Description; 5] = all_per_item([
 
 /// A check command's metrics. A value's series is the command, then the value's
 /// label in its performance data.
-pub const COMMAND: [Description; 4] = all_per_item([
+pub const COMMAND: [Description; 5] = all_per_item([
     Description::new("command.status", "Check command status", Unit::Number)
         .labels(&["command"])
         .described("How the plugin exited: 0 OK, 1 warning, 2 critical, 3 unknown"),
@@ -430,16 +430,26 @@ pub const COMMAND: [Description; 4] = all_per_item([
         .described("The first line the plugin printed"),
     Description::new("command.value", "Check command values", Unit::Number)
         .labels(&["command", "value"])
-        .described("Each value of the plugin's performance data"),
+        .described("Each value of the plugin's performance data, in what its suffix says"),
+    Description::new("command.total", "Check command rates", Unit::Number)
+        .labels(&["command", "value"])
+        .total()
+        .described("Each counter of the plugin's performance data, one written with a c"),
 ]);
 
 /// A custom metric's metrics. A value's series is the custom metric, then the
 /// value's name for a command that gives several.
-pub const CUSTOM: [Description; 2] = all_per_item([
+pub const CUSTOM: [Description; 3] = all_per_item([
     Description::new("custom.ok", "Custom metric working", Unit::YesOrNo)
         .labels(&["metric"])
         .described("Whether its command worked"),
-    Description::new("custom.value", "Custom metrics", Unit::Number).labels(&["metric", "value"]),
+    Description::new("custom.value", "Custom metrics", Unit::Number)
+        .labels(&["metric", "value"])
+        .described("Each value the command printed, in what its suffix says"),
+    Description::new("custom.total", "Custom metric rates", Unit::Number)
+        .labels(&["metric", "value"])
+        .total()
+        .described("Each counter the command printed, one written with a c"),
 ]);
 
 /// An OpenMetrics page's metrics. A line's series is the page, then the line,

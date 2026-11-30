@@ -444,6 +444,7 @@ mod tests {
             series: series.iter().map(|part| part.to_string()).collect(),
             time: at(time),
             reading,
+            unit: None,
         }
     }
 

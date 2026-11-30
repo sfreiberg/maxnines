@@ -98,7 +98,8 @@ CREATE TABLE latest (
     flag            BOOLEAN,
     text            VARCHAR,
     previous_time   TIMESTAMP,
-    previous_number DOUBLE
+    previous_number DOUBLE,
+    unit            VARCHAR
 );
 
 -- What each series of numbers came to, 5 minutes and an hour at a time, so long

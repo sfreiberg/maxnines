@@ -112,7 +112,8 @@ const MIGRATIONS: &[(&str, &[&str])] = &[(
              flag            Nullable(Bool),
              text            Nullable(String),
              previous_time   Nullable(DateTime64(3, 'UTC')),
-             previous_number Nullable(Float64)
+             previous_number Nullable(Float64),
+             unit            Nullable(String)
          )
          ENGINE = ReplacingMergeTree(time)
          ORDER BY (metric, host_id, series)",

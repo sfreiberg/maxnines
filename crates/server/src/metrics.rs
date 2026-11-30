@@ -256,10 +256,9 @@ fn stored_as(description: &Description) -> Stored {
     }
 }
 
-/// A metric as its collector describes it.
-fn described(collector: &str, description: &Description) -> Metric {
-    // A running total is shown as how fast it's changing.
-    let unit = match (description.unit, description.total) {
+/// How a value in `said` is shown: a running total as how fast it's changing.
+pub fn shown_as(said: Said, total: bool) -> Unit {
+    match (said, total) {
         (Said::Bytes, true) => Unit::BytesPerSecond,
         (Said::Number, true) => Unit::PerSecond,
         (Said::Percent, _) => Unit::Percent,
@@ -272,7 +271,12 @@ fn described(collector: &str, description: &Description) -> Metric {
         (Said::YesOrNo, _) => Unit::YesOrNo,
         (Said::Text, _) => Unit::Text,
         (Said::Time, _) => Unit::Time,
-    };
+    }
+}
+
+/// A metric as its collector describes it.
+fn described(collector: &str, description: &Description) -> Metric {
+    let unit = shown_as(description.unit, description.total);
     Metric {
         name: description.name.to_string(),
         title: description.title.to_string(),
@@ -1008,6 +1012,7 @@ mod tests {
             series: vec![service.to_string()],
             time: from_ms(1000),
             value,
+            unit: None,
         };
         let running = |service, yes| read("service.running", service, CurrentValue::Flag(yes));
         let word = |service, word: &str| {

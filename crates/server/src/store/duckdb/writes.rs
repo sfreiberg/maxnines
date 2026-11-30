@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 use duckdb::types::{ToSqlOutput, ValueRef};
 use duckdb::{Connection, Transaction, appender_params_from_iter, params};
+use maxnines_protocol::descriptions::Unit;
 use maxnines_protocol::entries::Entry;
 use tracing::warn;
 
@@ -27,7 +28,8 @@ const CREATE_CHANGES_TABLE: &str = "
         flag            BOOLEAN,
         text            VARCHAR,
         previous_time   TIMESTAMP,
-        previous_number DOUBLE
+        previous_number DOUBLE,
+        unit            VARCHAR
     );
 ";
 
@@ -50,6 +52,9 @@ pub(super) struct Memory {
     latest: HashMap<i64, Latest>,
     /// Text that's current, so that only a change is written.
     texts: HashMap<i64, String>,
+    /// What each series' latest number is in, where only what read it could say,
+    /// for a late reading to leave as it is.
+    units: HashMap<i64, Unit>,
     /// Hosts and metrics already warned about, so a noisy one doesn't fill the log.
     over_limit: HashSet<i32>,
     mismatched: HashSet<i32>,
@@ -65,6 +70,8 @@ struct LatestRow {
     flag: Option<bool>,
     text: Option<String>,
     previous: Option<(Timestamp, f64)>,
+    /// What its number is in, where only what read it could say.
+    unit: Option<Unit>,
 }
 
 /// What a batch's entries add, gathered first so it can be written in one go.
@@ -135,7 +142,7 @@ impl Memory {
         }
 
         let mut statement = connection.prepare(
-            "SELECT series_id, time, number, previous_time, previous_number FROM latest",
+            "SELECT series_id, time, number, previous_time, previous_number, unit FROM latest",
         )?;
         let rows = statement.query_map([], |row| {
             Ok((
@@ -144,10 +151,14 @@ impl Memory {
                 row.get::<_, Option<f64>>(2)?,
                 row.get::<_, Option<Timestamp>>(3)?,
                 row.get::<_, Option<f64>>(4)?,
+                row.get::<_, Option<String>>(5)?,
             ))
         })?;
         for row in rows {
-            let (id, time, number, previous_time, previous_number) = row?;
+            let (id, time, number, previous_time, previous_number, unit) = row?;
+            if let Some(unit) = unit.as_deref().and_then(Unit::parse) {
+                memory.units.insert(id, unit);
+            }
             let latest = Latest {
                 time,
                 number,
@@ -297,6 +308,13 @@ impl Memory {
                     new,
                     time,
                     number,
+                    unit: {
+                        match entry.unit {
+                            Some(unit) => self.units.insert(series, unit),
+                            None => self.units.remove(&series),
+                        };
+                        entry.unit
+                    },
                     flag: match value {
                         Some(Value::Flag(flag)) => Some(flag),
                         _ => None,
@@ -313,6 +331,7 @@ impl Memory {
                     new,
                     time: latest.time,
                     number: latest.number,
+                    unit: self.units.get(&series).copied(),
                     flag: None,
                     text: None,
                     previous: latest.previous,
@@ -456,6 +475,9 @@ fn write_latest(transaction: &Transaction<'_>, rows: &Rows) -> Result<()> {
                 ToSqlOutput::Borrowed(text),
                 moment(latest.previous.map(|(time, _)| time)),
                 double(latest.previous.map(|(_, number)| number)),
+                ToSqlOutput::Borrowed(latest.unit.map_or(ValueRef::Null, |unit| {
+                    ValueRef::Text(unit.as_str().as_bytes())
+                })),
             ];
             appender.append_row(appender_params_from_iter(row))?;
         }
@@ -466,7 +488,7 @@ fn write_latest(transaction: &Transaction<'_>, rows: &Rows) -> Result<()> {
                 "UPDATE latest
                  SET time = changed.time, number = changed.number, flag = changed.flag,
                      text = changed.text, previous_time = changed.previous_time,
-                     previous_number = changed.previous_number
+                     previous_number = changed.previous_number, unit = changed.unit
                  FROM latest_changes changed
                  WHERE latest.series_id = changed.series_id;
                  DELETE FROM latest_changes;",
@@ -1007,7 +1029,7 @@ mod tests {
                 "INSERT INTO metrics VALUES (1, 'cpu.usage', 'float');
                  INSERT INTO hosts VALUES (1, 'host-1');
                  INSERT INTO series VALUES (1, 1, 1);
-                 INSERT INTO latest VALUES (1, TIMESTAMP '1970-01-01', 1, NULL, NULL, NULL, NULL);",
+                 INSERT INTO latest VALUES (1, TIMESTAMP '1970-01-01', 1, NULL, NULL, NULL, NULL, NULL);",
             )
             .unwrap();
         drop(store);

@@ -55,7 +55,8 @@ A plugin says how things are by how it exits:
 |---|---|
 | **Check command status** | The status above, as 0 to 3 |
 | **Check command passing** | Yes while it's OK, no otherwise |
-| **Check command values** | Its performance data, as below |
+| **Check command values** | Its performance data, in what each value's unit says, as below |
+| **Check command rates** | Its counters, values written with `c`, as how fast each is changing |
 
 The first line a plugin prints says why, such as `RAID CRITICAL - md0 degraded`. Up
 to 256 characters of it are sent to the server and shown on the host's metrics page
@@ -72,11 +73,21 @@ DISK OK - free space: / 3326 MB (56%); | /=2643MB;5948;5958;0;5968 'root inodes'
 ```
 
 Each value becomes a series named by the command and its label, joined by a dot as a
-custom metric's values are, such as `disk./` and `disk.root inodes`. Times are kept in
-seconds and sizes in bytes, so `250ms` becomes 0.25 and `2KB` becomes 2048. Percentages and counters (`c`) are kept as they are. The
-warning and critical levels after the value are left out, as an alert rule sets its
-own. A value of `U`, meaning it couldn't be measured, is skipped, and so is anything
-that isn't a number. Up to 32 values are kept from each run.
+custom metric's values are, such as `disk./` and `disk.root inodes`. What comes after
+the number says what it's in, and goes to the server with every reading:
+
+| Unit | What it is |
+| --- | --- |
+| None | A number |
+| `s`, `ms`, `us` | A time, kept in seconds, so `250ms` is 0.25 |
+| `B`, `KB`, `MB`, `GB`, `TB` | A size, kept in bytes, so `2KB` is 2048 |
+| `%` | A percentage |
+| `c` | A counter, a running total, charted as how fast it's changing |
+
+The warning and critical levels after the value are left out, as the plugin has
+already judged them in how it exits. A value of `U`, meaning it couldn't be measured,
+is skipped, and so is anything that isn't a number. Up to 32 values are kept from each
+run.
 
 ## Built-in alert
 

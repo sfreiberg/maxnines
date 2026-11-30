@@ -74,8 +74,7 @@ fn entry(metric: &str, series: &[&str], time_ms: i64, reading: Reading) -> Entry
         metric: metric.to_string(),
         series: series.iter().map(|value| value.to_string()).collect(),
         time: ms(time_ms),
-        reading,
-    }
+        reading, unit: None,}
 }
 
 /// A number as JSON has it, so `5` is whole and `5.5` isn't.

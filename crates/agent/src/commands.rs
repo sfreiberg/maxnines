@@ -25,6 +25,7 @@ use maxnines_collectors::{Reading, Schedule};
 use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::is_custom_metric_name;
+use maxnines_protocol::suffix::{self, Suffixed};
 use serde::Deserialize;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -36,6 +37,10 @@ const MAX_OUTPUT_BYTES: usize = 8192;
 
 /// How much of the first line is kept to say why.
 const MAX_MESSAGE_CHARS: usize = 256;
+
+/// What a plugin's levels are said as, and its counters.
+const VALUE: &str = "command.value";
+const TOTAL: &str = "command.total";
 
 /// How many values one plugin can report. Each one is a series on the server.
 const MAX_VALUES: usize = 32;
@@ -164,22 +169,27 @@ fn ran(name: &str, outcome: &Outcome, time: DateTime<Utc>) -> Vec<Entry> {
     entries.flag("command.ok", &[name], Some(outcome.status == OK));
     entries.text("command.message", &[name], Some(&outcome.message));
     // A label that's only spaces couldn't name a series.
-    let values: Vec<(&String, &f64)> = outcome
+    let values: Vec<(&String, &Suffixed)> = outcome
         .values
         .iter()
         .filter(|(label, _)| !label.trim().is_empty())
         .collect();
     // Why it couldn't be run is the error of the values it didn't give, which the
     // plugin's own series speaks for. One that ran says each of its values, or
-    // that it has none, so the error ends either way.
+    // that it has none, so the error ends either way. A counter, which `c` says,
+    // is a running total, and the rest are levels.
     let why = Some(outcome.message.as_str()).filter(|why| outcome.failed && !why.trim().is_empty());
-    match why {
-        Some(why) => entries.error("command.value", &[name], why),
-        None if !values.is_empty() => {}
-        None => entries.nothing("command.value", &[name]),
+    for (metric, counters) in [(VALUE, false), (TOTAL, true)] {
+        let of_kind = values.iter().any(|(_, value)| value.counter == counters);
+        match why {
+            Some(why) => entries.error(metric, &[name], why),
+            None if of_kind => {}
+            None => entries.nothing(metric, &[name]),
+        }
     }
     for (label, value) in values {
-        entries.number("command.value", &[name, label], Some(*value));
+        let metric = if value.counter { TOTAL } else { VALUE };
+        entries.number_in(metric, &[name, label], value.value, value.unit);
     }
     entries.done()
 }
@@ -191,8 +201,8 @@ struct Outcome {
     /// The first line it printed, or what went wrong running it.
     message: String,
     /// Its performance data, by label, in seconds and bytes where it gave a unit
-    /// of time or size.
-    values: BTreeMap<String, f64>,
+    /// of time or size, each with what it's in.
+    values: BTreeMap<String, Suffixed>,
     /// Whether it couldn't be run at all, where a plugin that ran and said
     /// something is wrong, or that it doesn't know, did its job.
     failed: bool,
@@ -235,7 +245,7 @@ fn interpret(status: ExitStatus, output: &[u8]) -> Outcome {
 }
 
 /// The first line's text, and the performance data from it and any later lines.
-fn parse_output(text: &str) -> (String, BTreeMap<String, f64>) {
+fn parse_output(text: &str) -> (String, BTreeMap<String, Suffixed>) {
     let mut lines = text.lines();
     let first = lines.next().unwrap_or_default();
     let (message, first_data) = first.split_once('|').unwrap_or((first, ""));
@@ -268,7 +278,7 @@ fn parse_output(text: &str) -> (String, BTreeMap<String, f64>) {
 /// `label=value[unit];warn;crit;min;max`, separated by spaces. A label with spaces
 /// is quoted with `'`, and `''` inside the quotes is one quote. Anything that
 /// doesn't fit is left out.
-fn performance_data(text: &str) -> Vec<(String, f64)> {
+fn performance_data(text: &str) -> Vec<(String, Suffixed)> {
     let mut found = Vec::new();
     let mut rest = text.trim();
     while !rest.is_empty() {
@@ -313,7 +323,7 @@ fn performance_data(text: &str) -> Vec<(String, f64)> {
         let field = &after[..end];
         rest = after[end..].trim_start();
         let reading = field.split(';').next().unwrap_or_default();
-        if let Some(value) = reading_value(reading)
+        if let Some(value) = suffix::read(reading)
             && is_label(&label)
         {
             found.push((label, value));
@@ -327,30 +337,6 @@ fn is_label(label: &str) -> bool {
     !label.is_empty() && label.len() <= 128 && label.chars().all(|c| !c.is_control() && c != '=')
 }
 
-/// The number, in seconds or bytes when its unit is one of time or size. `U` and
-/// anything that isn't a number are left out.
-fn reading_value(reading: &str) -> Option<f64> {
-    let split = reading
-        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')))
-        .unwrap_or(reading.len());
-    let (number, unit) = reading.split_at(split);
-    let value: f64 = number
-        .parse()
-        .ok()
-        .filter(|value: &f64| value.is_finite())?;
-    let scale = match unit {
-        "" | "%" | "c" | "s" | "B" => 1.0,
-        "ms" => 1e-3,
-        "us" => 1e-6,
-        "KB" => 1024.0,
-        "MB" => 1024.0 * 1024.0,
-        "GB" => 1024.0 * 1024.0 * 1024.0,
-        "TB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
-        _ => return None,
-    };
-    Some(value * scale)
-}
-
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -358,10 +344,38 @@ mod tests {
     use maxnines_collectors::entries::testing::{
         every_metric_has_an_entry, said, time, try_read_now,
     };
+    use maxnines_protocol::descriptions::Unit;
     use serde_json::{Value, json};
 
     use super::*;
     use crate::running::testing::each_is_for_a_series;
+
+    /// A value with no suffix.
+    fn level(value: f64) -> Suffixed {
+        Suffixed {
+            value,
+            unit: None,
+            counter: false,
+        }
+    }
+
+    /// Each value's number, by label.
+    fn numbers<'a>(
+        values: impl IntoIterator<Item = (&'a String, &'a Suffixed)>,
+    ) -> BTreeMap<String, f64> {
+        values
+            .into_iter()
+            .map(|(label, value)| (label.clone(), value.value))
+            .collect()
+    }
+
+    /// Each label and number, in order.
+    fn pairs(values: Vec<(String, Suffixed)>) -> Vec<(String, f64)> {
+        values
+            .into_iter()
+            .map(|(label, value)| (label, value.value))
+            .collect()
+    }
 
     /// One that runs nothing, as the config defines no plugin.
     fn running_nothing() -> CommandCollector {
@@ -378,7 +392,7 @@ mod tests {
             message: message.to_string(),
             values: values
                 .iter()
-                .map(|(label, value)| (label.to_string(), *value))
+                .map(|(label, value)| (label.to_string(), level(*value)))
                 .collect(),
             failed: false,
         };
@@ -414,25 +428,31 @@ mod tests {
                 (of("command.status[load]"), json!(1)),
                 (of("command.ok[load]"), json!(false)),
                 (of("command.message[load]"), json!("LOAD WARNING")),
-                // Its values are under it, and it says nothing of them itself.
+                // Its values are under it, and it says nothing of them itself, but
+                // it has no counters.
+                (of("command.total[load]"), Value::Null),
                 (of("command.value[load, load1]"), json!(4.5)),
                 // One that ran and gave no values has none.
                 (of("command.status[raid]"), json!(0)),
                 (of("command.ok[raid]"), json!(true)),
                 (of("command.message[raid]"), Value::Null),
                 (of("command.value[raid]"), Value::Null),
+                (of("command.total[raid]"), Value::Null),
                 // Why is the error of the values it didn't give, too.
                 (of("command.status[backup]"), json!(3)),
                 (of("command.ok[backup]"), json!(false)),
                 (of("command.message[backup]"), json!("timed out")),
                 (of("command.value[backup]"), json!({ "error": "timed out" })),
+                (of("command.total[backup]"), json!({ "error": "timed out" })),
                 (of("command.status[ups]"), json!(3)),
                 (of("command.ok[ups]"), json!(false)),
                 (of("command.message[ups]"), json!("UPS UNKNOWN")),
                 (of("command.value[ups]"), Value::Null),
+                (of("command.total[ups]"), Value::Null),
                 (of("command.status[app.v2]"), json!(0)),
                 (of("command.ok[app.v2]"), json!(true)),
                 (of("command.message[app.v2]"), json!("OK")),
+                (of("command.total[app.v2]"), Value::Null),
                 (of("command.value[app.v2, jobs.waiting]"), json!(3.0)),
             ]
         );
@@ -465,7 +485,7 @@ mod tests {
         let worked = Outcome {
             status: OK,
             message: "DISK OK".to_string(),
-            values: BTreeMap::from([("/".to_string(), 2048.0)]),
+            values: BTreeMap::from([("/".to_string(), level(2048.0))]),
             failed: false,
         };
         let entries = entries_of(&[("disk".to_string(), worked)]);
@@ -476,6 +496,7 @@ mod tests {
                 (of("command.status[disk]"), json!(0)),
                 (of("command.ok[disk]"), json!(true)),
                 (of("command.message[disk]"), json!("DISK OK")),
+                (of("command.total[disk]"), Value::Null),
                 (of("command.value[disk, /]"), json!(2048.0)),
             ]
         );
@@ -490,7 +511,7 @@ mod tests {
     fn a_value_with_a_blank_label_is_not_one_of_the_plugins_values() {
         let of = |name: &str| name.to_string();
         let (_, values) = parse_output("LOAD OK | ' '=1");
-        assert_eq!(values, BTreeMap::from([(" ".to_string(), 1.0)]));
+        assert_eq!(numbers(&values), BTreeMap::from([(" ".to_string(), 1.0)]));
         let worked = |values| Outcome {
             status: OK,
             message: "LOAD OK".to_string(),
@@ -504,13 +525,20 @@ mod tests {
                 (of("command.ok[load]"), json!(true)),
                 (of("command.message[load]"), json!("LOAD OK")),
                 (of("command.value[load]"), Value::Null),
+                (of("command.total[load]"), Value::Null),
             ]
         );
         // Beside one that can, the plugin says nothing of its values itself.
-        let values = BTreeMap::from([(" ".to_string(), 1.0), ("load1".to_string(), 0.5)]);
+        let values = BTreeMap::from([
+            (" ".to_string(), level(1.0)),
+            ("load1".to_string(), level(0.5)),
+        ]);
         assert_eq!(
             said(&ran("load", &worked(values), time()))[3..],
-            [(of("command.value[load, load1]"), json!(0.5))]
+            [
+                (of("command.total[load]"), Value::Null),
+                (of("command.value[load, load1]"), json!(0.5))
+            ]
         );
     }
 
@@ -528,12 +556,14 @@ mod tests {
         );
         assert_eq!(message, "DISK OK - free space: / 3326 MB (56%);");
         assert_eq!(
-            values,
+            numbers(&values),
             BTreeMap::from([
                 ("/".to_string(), 2643.0 * 1024.0 * 1024.0),
                 ("root inodes".to_string(), 12.0),
             ])
         );
+        assert_eq!(values["/"].unit, Some(Unit::Bytes));
+        assert_eq!(values["root inodes"].unit, Some(Unit::Percent));
     }
 
     #[test]
@@ -541,41 +571,57 @@ mod tests {
         let output = "PING OK - loss 0% | rta=0.5ms\nline two\nline three | pl=0%\nloss=1;2\n";
         let (message, values) = parse_output(output);
         assert_eq!(message, "PING OK - loss 0%");
-        assert_eq!(values["rta"], 0.0005);
-        assert_eq!(values["pl"], 0.0);
-        assert_eq!(values["loss"], 1.0);
+        assert_eq!(values["rta"].value, 0.0005);
+        assert_eq!(values["pl"].value, 0.0);
+        assert_eq!(values["loss"].value, 1.0);
     }
 
     #[test]
     fn odd_performance_data_is_left_out_but_the_rest_kept() {
-        let values = performance_data("a=U b=12xyz c= 'it''s'=3s d=-1.5 'unclosed=4");
+        let values = pairs(performance_data(
+            "a=U b=12xyz c= 'it''s'=3s d=-1.5 'unclosed=4",
+        ));
         assert_eq!(values, [("it's".to_string(), 3.0), ("d".to_string(), -1.5)]);
         // A word without a value is left out alone, not joined to the next label.
-        let values = performance_data("junk pl=5% rta=0.1ms");
+        let values = pairs(performance_data("junk pl=5% rta=0.1ms"));
         assert_eq!(
             values,
             [("pl".to_string(), 5.0), ("rta".to_string(), 0.0001)]
         );
-        let values = performance_data("'some note' pl=5%");
+        let values = pairs(performance_data("'some note' pl=5%"));
         assert_eq!(values, [("pl".to_string(), 5.0)]);
-        let values = performance_data("'disk /'used=5 pl=5%");
+        let values = pairs(performance_data("'disk /'used=5 pl=5%"));
         assert_eq!(values, [("pl".to_string(), 5.0)]);
         assert!(performance_data("no values here").is_empty());
         // Unquoted spaces give one label twice, which keeps its first value.
         let (_, values) = parse_output("OK | Total Memory=5MB Free Memory=3MB");
         assert_eq!(
-            values,
+            numbers(&values),
             BTreeMap::from([("Memory".to_string(), 5.0 * 1024.0 * 1024.0)])
         );
     }
 
+    /// A counter is a running total, said apart from the levels, and each level
+    /// says what it's in.
     #[test]
-    fn units_of_time_and_size_become_seconds_and_bytes() {
-        assert_eq!(reading_value("250ms"), Some(0.25));
-        assert_eq!(reading_value("2KB"), Some(2048.0));
-        assert_eq!(reading_value("75%"), Some(75.0));
-        assert_eq!(reading_value("1200c"), Some(1200.0));
-        assert_eq!(reading_value("NaN"), None);
+    fn a_counter_is_its_own_metric_and_a_level_says_its_unit() {
+        let (_, values) = parse_output("OK | rta=250ms errors=1200c used=2KB");
+        let outcome = Outcome {
+            status: OK,
+            message: "OK".to_string(),
+            values,
+            failed: false,
+        };
+        let read = ran("net", &outcome, time());
+        let of = |metric: &str, label: &str| {
+            read.iter()
+                .find(|entry| entry.metric == metric && entry.series == ["net", label])
+                .map(|entry| entry.unit)
+        };
+        assert_eq!(of("command.value", "rta"), Some(Some(Unit::Seconds)));
+        assert_eq!(of("command.value", "used"), Some(Some(Unit::Bytes)));
+        assert_eq!(of("command.total", "errors"), Some(None));
+        assert_eq!(of("command.value", "errors"), None);
     }
 
     #[test]
@@ -620,7 +666,7 @@ mod tests {
             let outcome = run(&script.command, script.limit()).await;
             assert_eq!(outcome.status, status, "{code}");
             assert_eq!(outcome.message, "THING CRITICAL - broke");
-            assert_eq!(outcome.values["errors"], 3.0);
+            assert_eq!(outcome.values["errors"].value, 3.0);
         }
     }
 

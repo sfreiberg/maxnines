@@ -29,6 +29,7 @@ use tokio::time::timeout;
 
 use crate::collector::Collector;
 use maxnines_collectors::Schedule;
+use maxnines_protocol::suffix::{self, Suffixed};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TIMEOUT: Duration = Duration::from_secs(60);
@@ -41,6 +42,9 @@ const MAX_OUTPUT_BYTES: usize = 4096;
 const GRACE: Duration = Duration::from_secs(1);
 
 const NOT_DEFINED: &str = "not defined on this agent";
+/// What a custom metric's levels are said as, and its counters.
+const VALUE: &str = "custom.value";
+const TOTAL: &str = "custom.total";
 const TIMED_OUT: &str = "timed out";
 const NOT_STARTED: &str = "couldn't start the command";
 const NOT_READ: &str = "couldn't read the command's output";
@@ -165,22 +169,28 @@ fn measured_entries(
     // that worked says its value, or each of several, or that it has none, so the
     // error ends either way.
     entries.flag("custom.ok", &[name], Some(result.is_ok()));
-    match result {
-        Ok(Reading::One(value)) => entries.number("custom.value", &[name], Some(*value)),
-        Ok(Reading::Several(values)) => {
-            // Each is named by its command and its own name, joined by a dot.
-            let values: Vec<(&str, f64)> = values
-                .iter()
-                .filter_map(|(full, value)| Some((under(full, name, '.')?, *value)))
-                .collect();
-            if values.is_empty() {
-                entries.nothing("custom.value", &[name]);
-            }
-            for (label, value) in values {
-                entries.number("custom.value", &[name, label], Some(value));
-            }
+    // Each is named by its command and, of several, its own name, joined by a dot.
+    let values: Vec<(Option<&str>, Suffixed)> = match result {
+        Ok(Reading::One(value)) => vec![(None, *value)],
+        Ok(Reading::Several(values)) => values
+            .iter()
+            .filter_map(|(full, value)| Some((Some(under(full, name, '.')?), *value)))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    // A counter, which `c` says, is a running total, and the rest are levels.
+    for (metric, counters) in [(VALUE, false), (TOTAL, true)] {
+        let of_kind = values.iter().any(|(_, value)| value.counter == counters);
+        match result {
+            Err(why) => entries.error(metric, &[name], why),
+            Ok(_) if of_kind => {}
+            Ok(_) => entries.nothing(metric, &[name]),
         }
-        Err(why) => entries.error("custom.value", &[name], why),
+    }
+    for (label, value) in values {
+        let metric = if value.counter { TOTAL } else { VALUE };
+        let series: Vec<&str> = [Some(name), label].into_iter().flatten().collect();
+        entries.number_in(metric, &series, value.value, value.unit);
     }
     entries.done()
 }
@@ -188,9 +198,9 @@ fn measured_entries(
 /// What a command printed.
 #[derive(Debug, Clone, PartialEq)]
 enum Reading {
-    One(f64),
+    One(Suffixed),
     /// Full series names and their values.
-    Several(BTreeMap<String, f64>),
+    Several(BTreeMap<String, Suffixed>),
 }
 
 /// Runs a command and gives what it printed.
@@ -379,18 +389,24 @@ fn interpret(name: &str, status: ExitStatus, output: &[u8]) -> Result<Reading, S
 
 fn parse_output(name: &str, output: &[u8]) -> Option<Reading> {
     let text = std::str::from_utf8(output).ok()?.trim();
-    if let Ok(value) = text.parse::<f64>() {
-        return value.is_finite().then_some(Reading::One(value));
+    if let Some(value) = suffix::read(text) {
+        return Some(Reading::One(value));
     }
 
-    let values: BTreeMap<String, f64> = serde_json::from_str(text).ok()?;
+    // Each value a number, or text with a suffix, such as "12MB".
+    let values: BTreeMap<String, serde_json::Value> = serde_json::from_str(text).ok()?;
     if values.is_empty() || values.len() > MAX_VALUES {
         return None;
     }
-    let named: BTreeMap<String, f64> = values
+    let read = |value: serde_json::Value| match value {
+        serde_json::Value::Number(number) => suffix::read(&number.to_string()),
+        serde_json::Value::String(text) => suffix::read(&text),
+        _ => None,
+    };
+    let named: BTreeMap<String, Suffixed> = values
         .into_iter()
-        .map(|(key, value)| (format!("{name}.{key}"), value))
-        .collect();
+        .map(|(key, value)| Some((format!("{name}.{key}"), read(value)?)))
+        .collect::<Option<_>>()?;
     named
         .keys()
         .all(|name| is_custom_metric_name(name))
@@ -416,6 +432,7 @@ pub(crate) fn stop_group(_id: Option<u32>) {}
 
 #[cfg(test)]
 mod tests {
+    use maxnines_protocol::descriptions::Unit;
     #[cfg(unix)]
     use std::time::Instant;
 
@@ -442,11 +459,20 @@ mod tests {
         (name.to_string(), result)
     }
 
+    /// A value with no suffix.
+    fn level(value: f64) -> Suffixed {
+        Suffixed {
+            value,
+            unit: None,
+            counter: false,
+        }
+    }
+
     /// Several values, by their full names.
     fn several(values: &[(&str, f64)]) -> Result<Reading, String> {
         let values = values
             .iter()
-            .map(|(name, value)| (name.to_string(), *value))
+            .map(|(name, value)| (name.to_string(), level(*value)))
             .collect();
         Ok(Reading::Several(values))
     }
@@ -462,7 +488,7 @@ mod tests {
     fn custom_entries_have_a_series_for_each_command_and_each_of_its_values() {
         let collector = running_nothing();
         let runs = [
-            measured("queue", Ok(Reading::One(12.0))),
+            measured("queue", Ok(Reading::One(level(12.0)))),
             // One that gave several values.
             measured("app", several(&[("app.jobs", 3.0)])),
             // A name can hold dots, and so can a value's.
@@ -478,17 +504,22 @@ mod tests {
             said(&entries),
             [
                 (of("custom.ok[queue]"), json!(true)),
+                (of("custom.total[queue]"), Value::Null),
                 (of("custom.value[queue]"), json!(12.0)),
                 // Its values are under it, and it says nothing of them itself.
                 (of("custom.ok[app]"), json!(true)),
+                (of("custom.total[app]"), Value::Null),
                 (of("custom.value[app, jobs]"), json!(3.0)),
                 (of("custom.ok[db.main]"), json!(true)),
+                (of("custom.total[db.main]"), Value::Null),
                 (of("custom.value[db.main, lag.secs]"), json!(0.5)),
                 // Failing is what it found, and why is the error of its values.
                 (of("custom.ok[backup]"), json!(false)),
                 (of("custom.value[backup]"), json!({ "error": "timed out" })),
+                (of("custom.total[backup]"), json!({ "error": "timed out" })),
                 (of("custom.ok[idle]"), json!(true)),
                 (of("custom.value[idle]"), Value::Null),
+                (of("custom.total[idle]"), Value::Null),
             ]
         );
         every_metric_has_an_entry(&collector, &entries);
@@ -499,7 +530,7 @@ mod tests {
     fn what_a_command_reports_becomes_entries() {
         let collector = running_nothing();
         let entries = entries_of(&[
-            measured("queue", Ok(Reading::One(12.0))),
+            measured("queue", Ok(Reading::One(level(12.0)))),
             measured("app", several(&[("app.jobs", 3.0)])),
         ]);
         let of = |name: &str| name.to_string();
@@ -507,8 +538,10 @@ mod tests {
             said(&entries),
             [
                 (of("custom.ok[queue]"), json!(true)),
+                (of("custom.total[queue]"), Value::Null),
                 (of("custom.value[queue]"), json!(12.0)),
                 (of("custom.ok[app]"), json!(true)),
+                (of("custom.total[app]"), Value::Null),
                 (of("custom.value[app, jobs]"), json!(3.0)),
             ]
         );
@@ -527,6 +560,7 @@ mod tests {
             [
                 (of("custom.ok[app]"), json!(true)),
                 (of("custom.value[app]"), Value::Null),
+                (of("custom.total[app]"), Value::Null),
             ]
         );
         // Beside one that can, the command says nothing of its values itself.
@@ -535,6 +569,7 @@ mod tests {
             said(&measured_entries(&run.0, &run.1, time())),
             [
                 (of("custom.ok[app]"), json!(true)),
+                (of("custom.total[app]"), Value::Null),
                 (of("custom.value[app, jobs]"), json!(3.0)),
             ]
         );
@@ -556,7 +591,7 @@ mod tests {
 
     fn one(output: &[u8]) -> Option<f64> {
         match parse_output("m", output)? {
-            Reading::One(value) => Some(value),
+            Reading::One(value) => Some(value.value),
             Reading::Several(_) => None,
         }
     }
@@ -584,12 +619,42 @@ mod tests {
         }
     }
 
+    /// As a check command's values are written: a unit after the number, and `c`
+    /// for a counter.
+    #[test]
+    fn a_value_can_say_what_it_is_in() {
+        let Some(Reading::One(read)) = parse_output("m", b"12MB\n") else {
+            panic!("12MB isn't one value");
+        };
+        assert_eq!(
+            (read.value, read.unit),
+            (12.0 * 1024.0 * 1024.0, Some(Unit::Bytes))
+        );
+        let output = br#"{ "waiting": "250ms", "sent": "40c", "depth": 3 }"#;
+        let Some(Reading::Several(read)) = parse_output("q", output) else {
+            panic!("it isn't several values");
+        };
+        assert_eq!(read["q.waiting"].unit, Some(Unit::Seconds));
+        assert!(read["q.sent"].counter);
+        assert_eq!(read["q.depth"], level(3.0));
+
+        let entries = measured_entries("q", &Ok(Reading::Several(read)), time());
+        let metric_of = |label: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.series == ["q", label])
+                .map(|entry| entry.metric.as_str())
+        };
+        assert_eq!(metric_of("sent"), Some("custom.total"));
+        assert_eq!(metric_of("waiting"), Some("custom.value"));
+    }
+
     #[test]
     fn a_json_object_gives_several_values_under_the_metric_name() {
         let output = br#"{ "depth": 12, "oldest.secs": 3.5 }"#;
         let expected = BTreeMap::from([
-            ("queue.depth".to_string(), 12.0),
-            ("queue.oldest.secs".to_string(), 3.5),
+            ("queue.depth".to_string(), level(12.0)),
+            ("queue.oldest.secs".to_string(), level(3.5)),
         ]);
         assert_eq!(
             parse_output("queue", output),
@@ -703,13 +768,13 @@ mod tests {
 
         #[tokio::test]
         async fn a_command_gives_the_number_it_prints() {
-            assert_eq!(shell("echo 42.5").await, Ok(Reading::One(42.5)));
+            assert_eq!(shell("echo 42.5").await, Ok(Reading::One(level(42.5))));
         }
 
         #[tokio::test]
         async fn a_command_can_give_several_values_in_one_run() {
             let result = shell(r#"echo '{"depth": 3}'"#).await;
-            let expected = BTreeMap::from([("m.depth".to_string(), 3.0)]);
+            let expected = BTreeMap::from([("m.depth".to_string(), level(3.0))]);
             assert_eq!(result, Ok(Reading::Several(expected)));
         }
 
@@ -743,7 +808,10 @@ mod tests {
 
         #[tokio::test]
         async fn only_standard_output_is_read() {
-            assert_eq!(shell("echo noise >&2; echo 7").await, Ok(Reading::One(7.0)));
+            assert_eq!(
+                shell("echo noise >&2; echo 7").await,
+                Ok(Reading::One(level(7.0)))
+            );
         }
 
         #[tokio::test]
@@ -802,7 +870,7 @@ mod tests {
         #[tokio::test]
         async fn output_up_to_the_limit_is_read() {
             let padded = format!("printf '%{MAX_OUTPUT_BYTES}s' 5");
-            assert_eq!(shell(&padded).await, Ok(Reading::One(5.0)));
+            assert_eq!(shell(&padded).await, Ok(Reading::One(level(5.0))));
         }
 
         /// Only the name asked for is a collector, so only its command runs.
@@ -821,7 +889,7 @@ mod tests {
             let mut wanted = collectors.into_iter().next().unwrap();
             let read = read_now(wanted.as_mut(), time());
             assert_eq!(
-                said(&read)[1],
+                said(&read)[2],
                 ("custom.value[wanted]".to_string(), json!(3.0))
             );
             assert!(!marker.exists());

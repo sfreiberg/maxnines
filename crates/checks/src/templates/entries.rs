@@ -290,6 +290,7 @@ pub(crate) fn nothing(metric: &str, series: &[&str], time: DateTime<Utc>) -> Ent
         series: series.iter().map(|value| (*value).to_string()).collect(),
         time,
         reading: maxnines_protocol::entries::Reading::Nothing,
+        unit: None,
     }
 }
 

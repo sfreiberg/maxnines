@@ -15,6 +15,7 @@ pub(super) fn entry(metric: &str, series: &[&str], time: Timestamp, reading: Rea
         series: series.iter().map(|part| part.to_string()).collect(),
         time,
         reading,
+        unit: None,
     }
 }
 

@@ -291,6 +291,9 @@ pub struct Current {
     /// When it was read.
     pub time: Timestamp,
     pub value: CurrentValue,
+    /// What its number is in, where only what read it could say, such as a check
+    /// command's value from the suffix its plugin printed.
+    pub unit: Option<maxnines_protocol::descriptions::Unit>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -984,6 +987,7 @@ mod tests {
             series: Vec::new(),
             time: at(1),
             reading,
+            unit: None,
         };
         let sample = NewSample {
             host_id: "host-1".to_string(),

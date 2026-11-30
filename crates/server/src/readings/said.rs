@@ -16,6 +16,8 @@ use tokio::sync::OnceCell;
 use crate::app_state::AppState;
 use crate::metrics::{self, Currency, Metric};
 use crate::models::MetricError;
+use maxnines_protocol::descriptions::Unit;
+
 use crate::store::{Current, CurrentValue};
 use crate::times::Timestamp;
 
@@ -91,6 +93,16 @@ impl Said {
             .iter()
             .find(|reading| reading.metric == metric && reading.series == series)?;
         Some(&reading.value)
+    }
+
+    /// What the series' number is in, where only what read it could say, such as
+    /// a custom metric's value from the suffix its command printed.
+    pub fn unit(&self, metric: &str, series: &[&str]) -> Option<Unit> {
+        let reading = self
+            .readings
+            .iter()
+            .find(|reading| reading.metric == metric && reading.series == series)?;
+        reading.unit
     }
 
     /// A number, if that's what the series of the metric was last read as.

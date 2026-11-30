@@ -612,7 +612,7 @@ pub(super) fn current(
     };
     let sql = format!(
         "WITH current AS (
-             SELECT m.name, se.id, l.time, l.number, l.flag, l.text
+             SELECT m.name, se.id, l.time, l.number, l.flag, l.text, l.unit
              FROM series se
              JOIN metrics m ON m.id = se.metric_id
              JOIN latest l ON l.series_id = se.id
@@ -621,7 +621,7 @@ pub(super) fn current(
              WHERE se.host_number = {host} AND m.name IN ({names})
              QUALIFY l.time = max(l.time) OVER (PARTITION BY se.metric_id {item})
          )
-         SELECT c.name, c.id, c.time, c.number, c.flag, c.text, v.value
+         SELECT c.name, c.id, c.time, c.number, c.flag, c.text, v.value, c.unit
          FROM current c LEFT JOIN series_values v ON v.series_id = c.id
          ORDER BY c.id, v.position",
         names = listed(metrics.iter().collect()),
@@ -637,11 +637,15 @@ pub(super) fn current(
             (None, None, Some(text)) => CurrentValue::Text(text),
             (None, None, None) => CurrentValue::Nothing,
         };
+        let unit: Option<String> = row.get(7)?;
         let reading = Current {
             metric: row.get(0)?,
             series: Vec::new(),
             time: row.get(2)?,
             value,
+            unit: unit
+                .as_deref()
+                .and_then(maxnines_protocol::descriptions::Unit::parse),
         };
         Ok((
             row.get::<_, i64>(1)?,

@@ -10,6 +10,7 @@ pub mod logging;
 #[cfg(windows)]
 pub mod service;
 pub mod stopping;
+pub mod suffix;
 pub mod templates;
 pub mod time;
 pub mod totals;
@@ -2367,6 +2368,7 @@ mod tests {
                     series: vec!["Memory".to_string()],
                     time: DateTime::from_timestamp_millis(1_789_000_000_000).unwrap(),
                     reading: entries::Reading::Value(entries::EntryValue::Number(61.into())),
+                    unit: None,
                 }],
                 refused: Vec::new(),
             }),

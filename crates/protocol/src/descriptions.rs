@@ -4,10 +4,10 @@
 //! from the crates it shares with agents, so it keeps no list of its own. A metric
 //! nothing describes is shown as it was sent.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// What a metric's values are, as they're sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Unit {
     Percent,
@@ -22,6 +22,42 @@ pub enum Unit {
     Text,
     /// A moment, sent as text: `2026-11-28T09:00:00Z`.
     Time,
+}
+
+impl Unit {
+    /// Its name as it's sent, such as `bytes`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Percent => "percent",
+            Self::Number => "number",
+            Self::Bytes => "bytes",
+            Self::BytesPerSecond => "bytes_per_second",
+            Self::PerSecond => "per_second",
+            Self::Seconds => "seconds",
+            Self::Celsius => "celsius",
+            Self::YesOrNo => "yes_or_no",
+            Self::Text => "text",
+            Self::Time => "time",
+        }
+    }
+
+    /// The unit with this name, as [`Self::as_str`] gives it.
+    pub fn parse(name: &str) -> Option<Self> {
+        [
+            Self::Percent,
+            Self::Number,
+            Self::Bytes,
+            Self::BytesPerSecond,
+            Self::PerSecond,
+            Self::Seconds,
+            Self::Celsius,
+            Self::YesOrNo,
+            Self::Text,
+            Self::Time,
+        ]
+        .into_iter()
+        .find(|unit| unit.as_str() == name)
+    }
 }
 
 /// Whether a host's page charts a metric.

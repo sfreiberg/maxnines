@@ -128,6 +128,7 @@ impl MetricsReader for Script {
                     series: crate::metrics::series_values(&reading.series),
                     time: reading.time,
                     value: crate::store::CurrentValue::Number(reading.value),
+                    unit: None,
                 });
             }
         }
@@ -1519,6 +1520,7 @@ async fn a_stopped_service_alerts_in_its_service_managers_words() {
             series: vec![series.to_string()],
             time,
             value: crate::store::CurrentValue::Text(state.to_string()),
+            unit: None,
         };
         vec![said("nginx.service", state), said("sshd.service", "active")]
     };

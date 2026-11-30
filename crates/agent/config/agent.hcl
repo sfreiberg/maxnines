@@ -42,8 +42,10 @@ state_dir = "data.nosync"
 # }
 
 # Your own metrics, from commands. A command prints one number to standard output,
-# or a JSON object of up to 32 numbers such as {"depth": 12, "oldest_secs": 40},
-# which report as queue_depth.depth and queue_depth.oldest_secs. It runs as the
+# or a JSON object of up to 32 numbers such as {"depth": 12, "oldest": "40s"},
+# which report as queue_depth.depth and queue_depth.oldest. A suffix says what a
+# value is in, as check commands' performance data does: s, ms or us for a time,
+# B, KB, MB, GB or TB for a size, % for a percentage, and c for a counter. It runs as the
 # agent's user, directly rather than through a shell. For pipes, use
 # ["/bin/sh", "-c", "..."].
 #

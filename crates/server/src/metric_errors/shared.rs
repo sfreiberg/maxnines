@@ -171,6 +171,7 @@ mod tests {
             series: Vec::new(),
             time: at(time),
             reading,
+            unit: None,
         }]
     }
 

@@ -16,6 +16,7 @@ fn now(metric: &str, series: &[&str], time_ms: i64, value: CurrentValue) -> Curr
         series: series.iter().map(|value| value.to_string()).collect(),
         time: ms(time_ms),
         value,
+        unit: None,
     }
 }
 
@@ -220,4 +221,38 @@ fn the_metrics_a_host_has_sent_are_listed_with_what_they_hold() {
         [("custom.value".to_string(), Some(StoredKind::Number))]
     );
     assert!(stored_metrics(&store, "nobody").is_empty());
+}
+
+/// What a number is in, where only what read it could say, such as a custom
+/// metric's value from its command's suffix: the newest reading's, which a late
+/// reading leaves as it is.
+#[test]
+fn what_a_number_is_in_goes_with_its_latest_reading() {
+    use maxnines_protocol::descriptions::Unit;
+
+    let mut store = in_memory();
+    let in_bytes = |time_ms, value| Entry {
+        unit: Some(Unit::Bytes),
+        ..entry("custom.value", &["queue"], time_ms, number(value))
+    };
+    say(&mut store, "a", vec![in_bytes(2000, "2048")]);
+    // Late, and the one before the latest, which it leaves as it is.
+    say(
+        &mut store,
+        "a",
+        vec![entry("custom.value", &["queue"], 1000, number("1024"))],
+    );
+    let metric = numbers("custom.value", &["metric"]);
+    let read = current(&store, "a", &[&metric]);
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].value, CurrentValue::Number(2048.0));
+    assert_eq!(read[0].unit, Some(Unit::Bytes));
+
+    // A newer one that says nothing of it is in nothing.
+    say(
+        &mut store,
+        "a",
+        vec![entry("custom.value", &["queue"], 3000, number("12"))],
+    );
+    assert_eq!(current(&store, "a", &[&metric])[0].unit, None);
 }

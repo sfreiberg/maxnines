@@ -82,6 +82,7 @@ fn entry(metric: &str, series: &[&str], time: DateTime<Utc>, value: EntryValue) 
         series: series.iter().map(|part| part.to_string()).collect(),
         time,
         reading: Reading::Value(value),
+        unit: None,
     }
 }
 

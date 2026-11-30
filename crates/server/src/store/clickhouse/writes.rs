@@ -9,6 +9,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use anyhow::{Context, Result};
 use clickhouse::serde::chrono::datetime64::millis;
 use clickhouse::{Client, Row};
+use maxnines_protocol::descriptions::Unit;
 use maxnines_protocol::entries::Entry;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -69,6 +70,8 @@ struct LatestRow {
     #[serde(with = "millis::option")]
     previous_time: Option<Timestamp>,
     previous_number: Option<f64>,
+    /// What its number is in, where only what read it could say.
+    unit: Option<String>,
 }
 
 /// What the writer has to know of a series' latest reading when it starts.
@@ -83,6 +86,7 @@ struct KnownLatest {
     #[serde(with = "millis::option")]
     previous_time: Option<Timestamp>,
     previous_number: Option<f64>,
+    unit: Option<String>,
 }
 
 #[derive(Row, Deserialize)]
@@ -149,6 +153,9 @@ pub(super) struct Memory {
     pub(super) latest: HashMap<String, HashMap<u64, Latest>>,
     /// Text that's current, so that only a change is written.
     texts: HashMap<u64, String>,
+    /// What each series' latest number is in, where only what read it could say,
+    /// for a late reading to leave as it is.
+    units: HashMap<u64, Unit>,
     /// Hosts and metrics already warned about, so a noisy one doesn't fill the log.
     over_limit: HashSet<String>,
     mismatched: HashSet<String>,
@@ -176,13 +183,16 @@ impl Memory {
         // A row at a time, as there's one for every series there is.
         let mut latest = client
             .query(
-                "SELECT host_id, metric, series, time, number, previous_time, previous_number
+                "SELECT host_id, metric, series, time, number, previous_time, previous_number, unit
                  FROM latest FINAL",
             )
             .fetch::<KnownLatest>()
             .context("loading the latest readings")?;
         while let Some(row) = latest.next().await.context("loading the latest readings")? {
             let print = fingerprint(&row.host_id, &row.metric, &row.series);
+            if let Some(unit) = row.unit.as_deref().and_then(Unit::parse) {
+                memory.units.insert(print, unit);
+            }
             let latest = Latest {
                 time: row.time,
                 number: row.number,
@@ -328,6 +338,17 @@ impl Memory {
                     previous,
                 });
             }
+            // A late reading leaves what the latest's number is in as it was.
+            let unit = match arrival {
+                Arrival::Newest => {
+                    match entry.unit {
+                        Some(unit) => self.units.insert(print, unit),
+                        None => self.units.remove(&print),
+                    };
+                    entry.unit
+                }
+                _ => self.units.get(&print).copied(),
+            };
             let row = |number, flag, text| LatestRow {
                 host_id: host.to_string(),
                 metric: entry.metric.clone(),
@@ -338,6 +359,7 @@ impl Memory {
                 text,
                 previous_time: latest.previous.map(|(time, _)| time),
                 previous_number: latest.previous.map(|(_, number)| number),
+                unit: unit.map(|unit| unit.as_str().to_string()),
             };
             match arrival {
                 Arrival::Repeat => continue,

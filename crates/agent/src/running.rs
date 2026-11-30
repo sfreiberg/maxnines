@@ -280,6 +280,7 @@ mod tests {
             series: series.iter().map(ToString::to_string).collect(),
             time,
             reading: Reading::Value(EntryValue::Number(value.into())),
+            unit: None,
         }
     }
 

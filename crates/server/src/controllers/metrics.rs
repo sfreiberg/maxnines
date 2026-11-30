@@ -221,20 +221,27 @@ impl Readings {
     /// wrong reading its values.
     fn said(&self, said: &Said) -> Vec<CustomRow> {
         let mut rows = Vec::new();
-        let shown = |value| metric_charts::format_value(Unit::Number, value);
+        // In what its suffix said, where it said, as only the command knew.
+        let shown = |series: &[&str], value| {
+            let unit = said.unit(self.value, series);
+            let unit = unit.map_or(Unit::Number, |unit| crate::metrics::shown_as(unit, false));
+            metric_charts::format_value(unit, value)
+        };
         for name in said.items_and_failing() {
             rows.push(CustomRow {
                 name: name.to_string(),
                 working: said.flag(self.ok, &[name]) != Some(false),
                 error: said.error_of(self.value, &[name]),
-                value: said.number(self.value, &[name]).map(shown),
+                value: said
+                    .number(self.value, &[name])
+                    .map(|value| shown(&[name], value)),
             });
             for (part, value) in said.under(self.value, name) {
                 rows.push(CustomRow {
                     name: (self.under)(name, part),
                     working: true,
                     error: None,
-                    value: Some(shown(value)),
+                    value: Some(shown(&[name, part], value)),
                 });
             }
         }
