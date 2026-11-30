@@ -68,7 +68,7 @@ fn a_template_knows_its_own_metrics_and_what_they_are() {
     let postgres = own(&parse(&postgres_as_pg()).unwrap());
     let kind = |name: &str| postgres[name].kind;
     assert_eq!(postgres["lag"].name, "pg.lag");
-    assert_eq!(postgres["lag"].collector, "template.pg");
+    assert_eq!(postgres["lag"].collector, "pg");
     assert_eq!(postgres["lag"].template.as_deref(), Some("pg"));
     assert_eq!(kind("up"), Kind::Flag);
     assert_eq!(kind("lag"), Kind::Seconds);

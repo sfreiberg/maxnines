@@ -7,10 +7,9 @@
 //! picked by version, so an agent runs only what it's sent, with no CEL and no
 //! templates of its own.
 //!
-//! What an agent reads goes back in its samples: the rows of each template under
-//! `template.<key>`, labelled with the database they're from, if any, what discovery
-//! found under [`DISCOVERED`], and what the account each database is read with may
-//! do beyond reading under [`ACCOUNTS`].
+//! What an agent reads goes back as entries, each metric named `<key>.<metric>`
+//! with the database it's from first in its series, if any, and what discovery
+//! found goes back in a message of its own.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -30,24 +29,8 @@ pub const MAX_STATEMENTS: usize = 64;
 pub const MAX_SQL_LEN: usize = 64 * 1024;
 /// The most labels or running totals a query has.
 pub const MAX_COLUMNS: usize = 256;
-/// What a sample calls what discovery found.
-pub const DISCOVERED: &str = "discovered";
-/// The collector a sample has what each database's account may do beyond reading
-/// under: one item for each database a template reads, with its `name` and a 1 or 0
-/// for each of `overprivileged`, `superuser`, `writes`, `manages` and
-/// `server_files`.
-pub const ACCOUNTS: &str = "database_accounts";
 /// The longest an error is sent.
 pub const MAX_ERROR_LEN: usize = 1024;
-/// What each of a template's rows says it's from: the key of the query or counters
-/// block. It can't be a metric's, as a key starts with a letter, and the server takes
-/// it out before the rows are stored.
-pub const QUERY_FIELD: &str = "_query";
-/// The collector a template's samples are under, which no collector an agent has
-/// built in can be called, as a key has no dot.
-pub fn collector_of(key: &str) -> String {
-    format!("template.{key}")
-}
 
 /// The most metrics one template is sent as waiting for discovery.
 pub const MAX_AWAITING: usize = 1024;
@@ -183,7 +166,8 @@ pub struct CounterWork {
     pub key: String,
     /// The counter, by its English name, such as `Current Connections`.
     pub counter: String,
-    /// A running total, sent as the change since the last read.
+    /// A running total, sent as the total read, which the server shows as how fast
+    /// it changes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub total: bool,
     /// Instances with the same labels take the highest, as a percentage does,
@@ -218,7 +202,8 @@ pub struct QueryWork {
     /// and Redis, each by where in a row it is.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub columns: IndexMap<String, String>,
-    /// The columns that are running totals, sent as the change since the last read.
+    /// The columns that are running totals, sent as the totals read, which the
+    /// server shows as how fast they change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub totals: Vec<String>,
     /// The columns it reads as metrics, as far as the server can tell from the

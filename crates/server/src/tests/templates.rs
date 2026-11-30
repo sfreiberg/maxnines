@@ -1916,7 +1916,7 @@ async fn a_templates_metrics_are_listed_charted_and_alerted_on_like_any_other() 
         .find(|metric| metric["name"] == "shop.waiting")
         .unwrap();
     assert_eq!(waiting["template"], "shop");
-    assert_eq!(waiting["collector"], "template.shop");
+    assert_eq!(waiting["collector"], "shop");
 
     // Charted on the host's page and read through the API, a series for each region.
     let path = format!("/api/v1/hosts/{}/metrics/shop.waiting", host.id());

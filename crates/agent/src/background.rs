@@ -613,7 +613,7 @@ mod tests {
         let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         // Each database's account is read by the task that reads that database,
         // in `maxnines_checks`, which nothing here runs.
-        let mut apart = vec![maxnines_protocol::templates::work::ACCOUNTS];
+        let mut apart = vec![maxnines_checks::descriptions::ACCOUNTS];
         let mut together = Vec::new();
         for file in std::fs::read_dir(&folder).unwrap() {
             let path = file.unwrap().path();

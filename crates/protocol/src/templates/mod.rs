@@ -452,10 +452,9 @@ pub fn parse_path(text: &str) -> Result<Path, String> {
 }
 
 /// Whether a column's name is one only for working other metrics out, which
-/// isn't kept: `_` and then what a key can be, but for what says which query a row
-/// is from.
+/// nothing lists: `_` and then what a key can be.
 pub fn is_helper(name: &str) -> bool {
-    name.strip_prefix('_').is_some_and(is_key) && name != work::QUERY_FIELD
+    name.strip_prefix('_').is_some_and(is_key)
 }
 
 /// A piece of SQL picked by version, filling `{{ key }}` in a query.

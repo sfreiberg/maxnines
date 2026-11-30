@@ -627,12 +627,6 @@ fn unit_of(metric: Option<&maxnines_protocol::templates::Metric>) -> Unit {
     }
 }
 
-/// The collector a template's samples are stored under, which no collector an
-/// agent has built in can be called, as a key has no dot.
-pub fn collector_of(key: &str) -> String {
-    maxnines_protocol::templates::work::collector_of(key)
-}
-
 /// The template's metrics, as they're read, each with whether it's on: each query's
 /// columns that aren't labels, the metrics worked out from them, each counter, and
 /// whether a database template's database is answering. One is on if the template
@@ -770,7 +764,7 @@ pub fn metrics_of(template: &Template) -> Vec<(Metric, bool)> {
                     format!("{} {}", template.name, metric.key.replace('_', " "))
                 }),
                 unit: metric.unit,
-                collector: collector_of(&template.key),
+                collector: template.key.clone(),
                 description: metric.description,
                 template: Some(template.key.clone()),
                 kind: metric.kind,

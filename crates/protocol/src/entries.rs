@@ -461,8 +461,6 @@ mod tests {
             "cpu._",
             "cpu.__usage",
             "cpu._9lives",
-            // What says which query a row is from, which is never a metric.
-            "cpu._query",
             "cpu.usage ",
             too_long_a_part.as_str(),
             too_long.as_str(),

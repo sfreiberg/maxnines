@@ -28,9 +28,10 @@ mod shared;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
+use maxnines_checks::descriptions::ACCOUNTS;
 use maxnines_protocol::entries::{Entry, Reading, split_metric};
 use maxnines_protocol::templates::Target;
-use maxnines_protocol::templates::work::{ACCOUNTS, MAX_ERROR_LEN};
+use maxnines_protocol::templates::work::MAX_ERROR_LEN;
 use serde::Serialize;
 
 use crate::models::{MetricError, MetricErrorChanges};

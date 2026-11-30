@@ -4,8 +4,6 @@
 
 use maxnines_protocol::descriptions::{Description, Unit, all_per_item};
 
-use maxnines_protocol::templates::work::ACCOUNTS;
-
 use crate::templates::entries::ACCOUNT_DESCRIPTIONS;
 
 /// A check's metrics, each with a series for every check. A check has the ones its
@@ -119,6 +117,10 @@ pub const CHECKS: &str = "checks";
 pub fn all() -> impl Iterator<Item = &'static Description> {
     CHECK.iter().chain(&ACCOUNT_DESCRIPTIONS)
 }
+
+/// What the metrics of what each database's account may do are listed under, as
+/// a collector's are.
+pub const ACCOUNTS: &str = "database_accounts";
 
 /// What's described here by the collector that reads it, as
 /// [`maxnines_collectors::descriptions::by_collector`] has the collectors': checks,

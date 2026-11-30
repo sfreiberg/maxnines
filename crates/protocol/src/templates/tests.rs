@@ -638,7 +638,6 @@ fn a_column_only_for_working_others_out_starts_with_an_underscore() {
     assert!(!is_helper("_Leader"));
     assert!(!is_helper("_"));
     // That's what says which query a row is from.
-    assert!(!is_helper(work::QUERY_FIELD));
     let wrong = MONGO.replace("_leader = \"$.members", "_Leader = \"$.members");
     assert!(
         problems(&wrong)

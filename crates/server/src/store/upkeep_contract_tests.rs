@@ -211,8 +211,7 @@ fn stats_work_on_a_store_with_no_entries() {
     assert_eq!(store.reader().unwrap().series_count().unwrap(), 0);
 }
 
-/// Entries are counted under what their metrics' names start with, which is what a
-/// collector's output is counted under too, so both count together for now.
+/// Readings are counted under what their metrics' names start with.
 #[test]
 fn stats_count_the_last_hour_of_entries_by_what_their_metrics_start_with() {
     let mut store = in_memory();
