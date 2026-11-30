@@ -141,6 +141,20 @@ impl MetricsReader for Script {
         Ok(Vec::new())
     }
 
+    fn points(
+        &self,
+        query: &crate::store::PointsQuery,
+    ) -> anyhow::Result<crate::store::StoredPoints> {
+        Ok(crate::store::StoredPoints::none(query.from))
+    }
+
+    fn latest_points(
+        &self,
+        _query: &crate::store::LatestQuery,
+    ) -> anyhow::Result<Vec<crate::store::LatestPoint>> {
+        Ok(Vec::new())
+    }
+
     fn series(
         &self,
         query: &crate::metrics::SeriesQuery,

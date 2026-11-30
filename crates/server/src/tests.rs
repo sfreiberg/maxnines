@@ -4372,6 +4372,20 @@ impl MetricsReader for BrokenReader {
         anyhow::bail!("deliberate test failure with a secret in it");
     }
 
+    fn points(
+        &self,
+        _query: &crate::store::PointsQuery,
+    ) -> anyhow::Result<crate::store::StoredPoints> {
+        anyhow::bail!("deliberate test failure with a secret in it");
+    }
+
+    fn latest_points(
+        &self,
+        _query: &crate::store::LatestQuery,
+    ) -> anyhow::Result<Vec<crate::store::LatestPoint>> {
+        anyhow::bail!("deliberate test failure with a secret in it");
+    }
+
     fn series(
         &self,
         _query: &crate::metrics::SeriesQuery,

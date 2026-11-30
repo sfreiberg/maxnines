@@ -801,7 +801,7 @@ impl Metrics {
 
     /// The newest value of each series, across every host.
     ///
-    /// What was said as entries is current however long ago it was read: a
+    /// A reading is current however long ago it was read: a
     /// collector that reads once an hour has said how things are until it reads
     /// again. So what makes a reading stale isn't its age. A host that isn't
     /// reporting has none, and nor has a check, command, file or page that its
@@ -880,7 +880,7 @@ impl Metrics {
         tokio::task::spawn_blocking(move || reader.series_count()).await?
     }
 
-    /// The metrics a host has said as entries, in order of name.
+    /// The metrics a host has sent, in order of name.
     pub async fn stored_metrics(&self, host_id: &str) -> Result<Vec<StoredMetric>> {
         let reader = self.reader.clone();
         let host_id = host_id.to_string();
@@ -890,11 +890,10 @@ impl Metrics {
     }
 
     /// What each series of these metrics was last read as on one host, by the
-    /// metrics' names and as whatever kind of value each holds, from what the
-    /// host said as entries. It's what's current, however long ago it was read,
-    /// so a host that isn't reporting has none, which is also what a host that
-    /// has said no entries has. Nor has a check, command, file or page the host
-    /// is no longer told to read.
+    /// metrics' names and as whatever kind of value each holds. It's what's
+    /// current, however long ago it was read, so a host that isn't reporting has
+    /// none. Nor has a check, command, file or page the host is no longer told to
+    /// read.
     pub async fn current_of(
         &self,
         host_id: &str,

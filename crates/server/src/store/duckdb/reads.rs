@@ -1,5 +1,4 @@
-//! Reading what was said as entries from DuckDB, for a metric whose description
-//! says how it's stored. A running total is kept as the total and read here as how
+//! Reading metrics from DuckDB, each as its description says it's stored. A running total is kept as the total and read here as how
 //! fast it was changing, a yes or no is never averaged, and what's newest comes from
 //! the table of latest readings rather than from every reading there is.
 

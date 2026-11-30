@@ -147,8 +147,8 @@ pub trait MetricsReader: Send + Sync {
     /// `avg`, `min` and `max` are all the calculated value.
     fn calculate(&self, query: &CalculationQuery) -> Result<SeriesResult>;
 
-    /// What each series of these metrics was last read as on one host, from what
-    /// was said as entries: by the metrics' names, and whatever kind of value each
+    /// What each series of these metrics was last read as on one host: by the
+    /// metrics' names, and whatever kind of value each
     /// holds. However old a reading is, it's current, and a series its metric's
     /// newest run left out isn't. In order of metric and then series.
     fn current(&self, host_id: &str, metrics: &[&Metric]) -> Result<Vec<Current>>;
@@ -164,10 +164,8 @@ pub trait MetricsReader: Send + Sync {
     /// numbers, so it has no readings here. Where a chart of a stored metric would
     /// be read from what's rolled up, these are too: what each span came to, up to
     /// where the readings take over. Each list is in order of host, series, time
-    /// and then metric. A store that keeps no entries has none.
-    fn points(&self, query: &PointsQuery) -> Result<StoredPoints> {
-        Ok(StoredPoints::none(query.from))
-    }
+    /// and then metric.
+    fn points(&self, query: &PointsQuery) -> Result<StoredPoints>;
 
     /// What each series of these metrics was last read as, across every host, as
     /// it was stored, with the number read before it, from the table of latest
@@ -175,11 +173,8 @@ pub trait MetricsReader: Send + Sync {
     /// it's read is worked out from, so the metrics are asked for by name alone.
     /// A series is left out when its metric's newest run didn't have it, as
     /// [`Self::newest`] leaves it out, and one whose run had nothing to say, or
-    /// that holds text, has no value. In order of host, series and then metric. A
-    /// store that keeps no entries has none.
-    fn latest_points(&self, _query: &LatestQuery) -> Result<Vec<LatestPoint>> {
-        Ok(Vec::new())
-    }
+    /// that holds text, has no value. In order of host, series and then metric.
+    fn latest_points(&self, query: &LatestQuery) -> Result<Vec<LatestPoint>>;
 }
 
 /// Which series' latest readings to hand over as they are.
@@ -786,6 +781,14 @@ pub mod testing {
         }
 
         fn last_reports(&self, _until: Timestamp) -> Result<Vec<LastSample>> {
+            Ok(Vec::new())
+        }
+
+        fn points(&self, query: &PointsQuery) -> Result<StoredPoints> {
+            Ok(StoredPoints::none(query.from))
+        }
+
+        fn latest_points(&self, _query: &LatestQuery) -> Result<Vec<LatestPoint>> {
             Ok(Vec::new())
         }
     }
