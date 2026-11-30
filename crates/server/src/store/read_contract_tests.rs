@@ -880,6 +880,34 @@ fn a_metrics_own_series_can_each_have_a_line() {
     assert_eq!(averages(&result.series[0]), [60.0]);
 }
 
+/// Memory and swap are different measures, so combining hosts' memory use is of
+/// memory alone, unless each is a line of its own.
+#[test]
+fn a_metrics_different_measures_are_not_mixed_together() {
+    let mut store = in_memory();
+    for (host, memory, swap) in [("a", "90", "0"), ("b", "70", "10")] {
+        say(
+            &mut store,
+            host,
+            vec![
+                entry("memory.usage", &["Memory"], 1000, number(memory)),
+                entry("memory.usage", &["Swap"], 1000, number(swap)),
+            ],
+        );
+    }
+    let mut metric = numbers("memory.usage", &["kind"]);
+    metric.series = &["Memory", "Swap"];
+    let everyone = [("a", "All"), ("b", "All")];
+
+    let result = calculate(&store, &metric, Calculation::Avg, &everyone, false);
+    assert_eq!(result.series.len(), 1);
+    assert_eq!(averages(&result.series[0]), [80.0]);
+
+    let result = calculate(&store, &metric, Calculation::Avg, &everyone, true);
+    assert_eq!(names(&result), ["Memory", "Swap"]);
+    assert_eq!(averages(&result.series[1]), [5.0]);
+}
+
 #[test]
 fn hosts_reporting_at_different_moments_still_add_up() {
     let mut store = in_memory();

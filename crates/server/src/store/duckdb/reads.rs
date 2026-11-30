@@ -248,6 +248,13 @@ impl Read {
             Calculation::Max => "max(v)",
             Calculation::Count => "count(*)::DOUBLE",
         };
+        // A metric with a fixed set of measures, such as memory and swap, is
+        // combined by its first, as the others measure something else, unless each
+        // is a line of its own.
+        let main_line = match (query.by_series, query.metric.series.first()) {
+            (false, Some(first)) => format!("AND coalesce(named.series, '') = {}", quoted(first)),
+            _ => String::new(),
+        };
         format!(
             "WITH members(host_number, grp) AS (VALUES {members}),
              {cells},
@@ -277,7 +284,7 @@ impl Read {
             members = members.join(", "),
             cells = self.cells(
                 "AND host_number IN (SELECT host_number FROM members)",
-                "",
+                &main_line,
                 tier,
             ),
             mean = self.mean(),

@@ -728,6 +728,13 @@ impl MetricsReader for ClickHouseReader {
             return Ok(SeriesResult::default());
         };
         let (cells, mean) = (read.cells(chosen, span, tier), read.mean());
+        // A metric with a fixed set of measures, such as memory and swap, is
+        // combined by its first, as the others measure something else, unless each
+        // is a line of its own.
+        let main_line = match (query.by_series, query.metric.series.first()) {
+            (false, Some(first)) => format!("WHERE series = {}", quoted(first)),
+            _ => String::new(),
+        };
         let combined = match query.calculation {
             Calculation::Avg => "avg(v)",
             Calculation::Sum => "sum(v)",
@@ -750,7 +757,7 @@ impl MetricsReader for ClickHouseReader {
                                  SELECT {line} AS line, host_id, series,
                                         {bucket} AS bucket,
                                         {mean} AS v
-                                 FROM ({cells})
+                                 FROM ({cells}) {main_line}
                                  GROUP BY line, host_id, series, bucket
                              )
                              WHERE bucket + {step} <= {to}
