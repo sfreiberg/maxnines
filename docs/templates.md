@@ -213,16 +213,22 @@ alerts with `when` or `since` are checked on the hosts where what was found fits
   is from;
 - a NULL gives no sample, rather than zero;
 - a column whose name starts with `_`, which only a SHOW statement's, MongoDB's or
-  Redis' `columns` can name, is only there to work other metrics out with `value`, and isn't
-  kept. `metrics` can say one is a running total, `_reads = { total = true }`, so
-  `rate(_reads)` works.
+  Redis' `columns` can name, is a helper: it's there to work other metrics out with
+  `value`. It's stored like any column, as that's what a `value` is worked out from,
+  but never listed or charted. `metrics` can say one is a running total,
+  `_reads = { total = true }`, so `rate(_reads)` works;
+- a metric, helpers included, that two queries or counters blocks give has the same
+  labels in both, as every series of one metric is named by the same labels. Two
+  queries for different versions or roles can each give it, but where they'd tell
+  their rows apart differently, such as a standby's lag by standby and a replica's
+  own with no labels, they're two metrics with two names. A template where they
+  aren't is refused.
 
 `metrics = { … }` only says what can't be worked out from the column: `total = true`
 for a running total, which is kept as a rate; a `unit`, which is `%`, `s`, `bytes`,
 `bytes/s`, `/s` or `°C`; a `title`, up to 100 characters, which charts and lists call it,
 such as `PostgreSQL replication lag`, rather than the template's name and the metric's
-key in words; a `description`; or `value`, CEL working a metric out from the others as
-each sample arrives. Whether a database template's database answers, `<key>.up`, is
+key in words; a `description`; or `value`, CEL working a metric out from the others. Whether a database template's database answers, `<key>.up`, is
 titled with the template's name, such as `PostgreSQL up`.
 
 ```hcl
@@ -235,10 +241,10 @@ query "throughput" {
 }
 ```
 
-A `value` is worked out by the server as each sample arrives, for each row of its
-query, from that row's numbers by their columns' names, with the host's facts under
-`facts` on a host with an agent. `rate(x)` is a running total's
-change each second since the query last sent that row's series, so a series' first
+A `value` is worked out by the server whenever it's read, so changing its CEL changes
+what it says for all the time there is. It's worked out for each row of its query,
+from that row's numbers by their columns' names, with the host's facts under `facts`
+on a host with an agent. `rate(x)` is a running total's change each second since the query last sent that row's series, so a series' first
 row has no rate, and nor does a sample the agent kept while away and sent after newer
 ones. Nothing is worked out from a column the row doesn't have. A metric with
 `since = "15"` is only read, or worked out, where the version discovery found is 15
@@ -452,7 +458,7 @@ instances its pattern matches, and an instance with no match, or no value for a
 `groups` counter, is left out; with `groups` and no `pattern`, every instance is read.
 Up to 256 series are read from a counters block.
 
-A `value` is worked out by the server as each sample arrives, from the counter's own
+A `value` is worked out by the server whenever it's read, from the counter's own
 reading, `value`, and the host's facts, so `value / facts.cpu.logical_cores` is a
 share of the whole host. What it works out takes the reading's place.
 

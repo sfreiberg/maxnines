@@ -31,7 +31,7 @@ use maxnines_protocol::descriptions::Chart;
 use maxnines_protocol::entries::is_metric_name;
 use maxnines_protocol::templates::{
     Alert, Asked, Place, Problem, Problems, Target, Template, check_command, filled_sql, is_key,
-    is_show, parse_duration, redis_command,
+    is_show, list_or_none, parse_duration, redis_command,
 };
 
 use crate::alert_conditions::{Names, Variable};
@@ -261,6 +261,7 @@ pub fn check(template: &Template, facts: &Value, catalog: &Catalog) -> Vec<Probl
             ),
         ));
     }
+    problems.extend(labelled_apart(template));
     let catalog = catalog.with_template(template);
     let names = Names {
         catalog: &catalog,
@@ -284,6 +285,77 @@ pub fn check(template: &Template, facts: &Value, catalog: &Catalog) -> Vec<Probl
             let message = format!("{error:#}");
             let (field, message) = field_of(&message);
             problems.push(Problem::new(Place::Alert(index), field, message));
+        }
+    }
+    problems
+}
+
+/// A metric that two of a template's queries or counters blocks give with different
+/// labels. A metric's series are named by its labels' values, in order, so each of
+/// the two would name its series its own way. A column only for working others out,
+/// whose name starts with `_`, counts, as it's stored too. Parts that never run
+/// together count as well, as each names the same metric's series.
+fn labelled_apart(template: &Template) -> Vec<Problem> {
+    let own = |labels: Vec<String>| -> Vec<String> {
+        labels
+            .into_iter()
+            .filter(|label| label != INSTANCE_LABEL)
+            .collect()
+    };
+    // Each metric a part gives, where the part says so, and its labels.
+    let mut given: Vec<(String, Place, &'static str, String, Vec<String>)> = Vec::new();
+    for (index, query) in template.queries.iter().enumerate() {
+        let part = format!("query {:?}", query.key);
+        let columns = query_columns(template, query).unwrap_or_default();
+        let field = |column: &String| match query.columns.contains_key(column) {
+            true => "columns",
+            false => "sql",
+        };
+        for column in columns
+            .iter()
+            .filter(|column| !query.labels.contains(column))
+        {
+            let labels = own(query.labels.clone());
+            given.push((
+                column.clone(),
+                Place::Query(index),
+                field(column),
+                part.clone(),
+                labels,
+            ));
+        }
+        for (number, metric) in query.metrics.iter().enumerate() {
+            if !columns.contains(&metric.key) {
+                let place = Place::QueryMetric(index, number);
+                let labels = own(query.labels.clone());
+                given.push((metric.key.clone(), place, "key", part.clone(), labels));
+            }
+        }
+    }
+    for (index, counters) in template.counters.iter().enumerate() {
+        let part = format!("counters {:?}", counters.key);
+        for (number, metric) in counters.metrics.iter().enumerate() {
+            let place = Place::CountersMetric(index, number);
+            let labels = own(counters.labels());
+            given.push((metric.key.clone(), place, "key", part.clone(), labels));
+        }
+    }
+
+    let mut problems = Vec::new();
+    for (at, (key, place, field, _, labels)) in given.iter().enumerate() {
+        let first = given[..at].iter().find(|(other, ..)| other == key);
+        let Some((_, _, _, other, theirs)) = first else {
+            continue;
+        };
+        if theirs != labels {
+            let message = format!(
+                "{key:?} is given by {other} too, with other labels ({} there, {} here): a \
+                 metric's series are all named by the same labels, in the same order, so \
+                 give the two the same labels or one of them another name",
+                list_or_none(theirs),
+                list_or_none(labels),
+            );
+            problems.push(Problem::new(*place, field, message));
         }
     }
     problems
@@ -634,8 +706,8 @@ fn unit_of(metric: Option<&maxnines_protocol::templates::Metric>) -> Unit {
 /// and a query or counters block that gives it are.
 ///
 /// A database template runs once for each database, so each of its series is
-/// labelled with which, before the query's own labels. A metric that several
-/// queries give has the labels of them all.
+/// labelled with which, before the query's own labels. Every part that gives a
+/// metric has the same labels, which [`check`] makes sure of.
 ///
 /// Each says how it's stored when it's said as entries: with those labels in that
 /// order, as a running total if the template says it's one, a database at a time
@@ -657,11 +729,6 @@ pub fn metrics_of(template: &Template) -> Vec<(Metric, bool)> {
     let mut found: Vec<Found> = Vec::new();
     let mut add = |new: Found| match found.iter_mut().find(|seen| seen.key == new.key) {
         Some(seen) => {
-            for label in new.labels {
-                if !seen.labels.contains(&label) {
-                    seen.labels.push(label);
-                }
-            }
             seen.on |= new.on;
             seen.title = seen.title.take().or(new.title);
         }

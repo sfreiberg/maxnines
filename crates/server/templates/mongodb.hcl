@@ -210,12 +210,12 @@ template "mongodb" {
       { "replSetGetStatus": 1 }
     JSON
     columns = {
-      _leader = "members[state=1].optimeDate"
-      _own    = "members[self=true].optimeDate"
-      _source = "syncSourceId"
+      _primary = "members[state=1].optimeDate"
+      _own     = "members[self=true].optimeDate"
+      _source  = "syncSourceId"
     }
     metrics = {
-      lag       = { title = "MongoDB replication lag", value = "_leader > _own ? _leader - _own : 0", unit = "s" }
+      lag       = { title = "MongoDB replication lag", value = "_primary > _own ? _primary - _own : 0", unit = "s" }
       receiving = { title = "MongoDB replica receiving", value = "_source >= 0" }
     }
   }

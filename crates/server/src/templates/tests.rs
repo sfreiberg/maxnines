@@ -1253,3 +1253,100 @@ fn a_column_only_there_to_work_others_out_is_stored_and_never_listed() {
     without.queries.clear();
     assert!(!catalog.with_template(&without).describes(hidden));
 }
+
+/// A metric's series are all named by its labels, so every part that gives it has
+/// to have the same ones, whether or not the parts ever run together.
+#[test]
+fn a_metric_two_parts_give_has_the_same_labels_in_both() {
+    const APART: &str = "a metric's series are all named by the same labels, in the same \
+                         order, so give the two the same labels or one of them another name";
+    let found = problems(
+        r#"template "app" {
+             name     = "App"
+             database = "postgres"
+             query "standbys" {
+               when   = "role == 'primary'"
+               sql    = "SELECT application_name AS standby, replay_lag AS lag FROM pg_stat_replication"
+               labels = ["standby"]
+             }
+             query "replay" {
+               when = "role == 'replica'"
+               sql  = "SELECT now() - pg_last_xact_replay_timestamp() AS lag"
+             }
+           }"#,
+    );
+    assert_eq!(
+        found,
+        [format!(
+            r#"template "app", query "replay", sql: "lag" is given by query "standbys" too, with other labels (standby there, none here): {APART}"#
+        )]
+    );
+
+    // A column only for working others out is stored too.
+    let found = problems(
+        r#"template "set" {
+             name     = "Set"
+             database = "mongodb"
+             query "members" {
+               command = "{ \"replSetGetStatus\": 1 }"
+               rows    = "members"
+               labels  = ["member"]
+               columns = {
+                 member  = "name"
+                 _leader = "$.members[state=1].optimeDate"
+               }
+               metrics = { leader = { value = "_leader" } }
+             }
+             query "replication" {
+               command = "{ \"replSetGetStatus\": 1 }"
+               columns = { _leader = "members[state=1].optimeDate" }
+               metrics = { primary = { value = "_leader" } }
+             }
+           }"#,
+    );
+    assert_eq!(
+        found,
+        [format!(
+            r#"template "set", query "replication", columns: "_leader" is given by query "members" too, with other labels (member there, none here): {APART}"#
+        )]
+    );
+
+    // With the same labels, they're two ways of reading one thing, such as one
+    // version's and another's.
+    let same = r#"template "app" {
+             name     = "App"
+             database = "postgres"
+             query "old" {
+               sql    = "SELECT datname AS name, 1 AS size FROM pg_database"
+               labels = ["name"]
+             }
+             query "new" {
+               sql    = "SELECT datname AS name, 2 AS size FROM pg_database"
+               labels = ["name"]
+             }
+           }"#;
+    assert_eq!(problems(same), Vec::<String>::new());
+
+    // Counters blocks are parts too.
+    let found = problems(
+        r#"template "web" {
+             name = "Web"
+             os   = ["windows"]
+             counters "pools" {
+               object  = "APP_POOL_WAS"
+               label   = "pool"
+               metrics = { recycles = { counter = "Total Application Pool Recycles" } }
+             }
+             counters "site" {
+               object  = "Web Service"
+               metrics = { recycles = { counter = "Total Method Requests" } }
+             }
+           }"#,
+    );
+    assert_eq!(
+        found,
+        [format!(
+            r#"template "web", counters "site", metric "recycles", key: "recycles" is given by counters "pools" too, with other labels (pool there, none here): {APART}"#
+        )]
+    );
+}

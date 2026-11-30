@@ -1586,7 +1586,8 @@ fn check_counters(index: usize, counters: &Counters, say: &mut dyn FnMut(Place, 
     }
 }
 
-fn list_or_none(names: &[String]) -> String {
+/// Names as a list for a message, or "none".
+pub fn list_or_none(names: &[String]) -> String {
     match names {
         [] => "none".to_string(),
         names => names.join(", "),
