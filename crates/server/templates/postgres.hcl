@@ -151,17 +151,17 @@ template "postgres" {
       SELECT coalesce(nullif(application_name, ''), 'unnamed') AS application,
              coalesce(host(client_addr), 'local')              AS address,
              state = 'streaming'                               AS streaming,
-             pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS lag_bytes,
+             pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS standby_repl_lag_bytes,
              replay_lag                                        AS standby_repl_lag
       FROM pg_stat_replication
     SQL
     labels = ["application", "address"]
     metrics = {
-      lag_bytes        = { title = "PostgreSQL standby lag in bytes", unit = "bytes" }
+      standby_repl_lag_bytes = { title = "PostgreSQL standby replication lag in bytes", unit = "bytes" }
       # Unknown until a standby has replayed something, and again once it's caught
       # up with nothing new, when its bytes behind say it's caught up.
-      standby_repl_lag = { title = "PostgreSQL standby replication lag", unit = "s", description = "How far behind each standby is, as its primary sees it" }
-      streaming        = { title = "PostgreSQL standby streaming" }
+      standby_repl_lag       = { title = "PostgreSQL standby replication lag", unit = "s", description = "How far behind each standby is, as its primary sees it" }
+      streaming              = { title = "PostgreSQL standby streaming" }
     }
   }
 

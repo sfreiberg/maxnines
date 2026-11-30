@@ -79,7 +79,7 @@ fn a_template_knows_its_own_metrics_and_what_they_are() {
     assert_eq!(postgres["up"].labels(), ["instance"]);
     assert_eq!(postgres["slot_retained"].labels(), ["instance", "slot"]);
     assert_eq!(
-        postgres["lag_bytes"].labels(),
+        postgres["standby_repl_lag_bytes"].labels(),
         ["instance", "application", "address"]
     );
     // A standby's lag, as its primary sees it, is named apart from a replica's own.
@@ -138,10 +138,10 @@ fn a_metric_is_on_while_its_template_and_a_part_that_gives_it_are() {
     assert!(on(&template, "pg.connections"));
     // The sizes ship turned off.
     assert!(!on(&template, "pg.size"));
-    // Both queries that give a lag have to be off for it to be.
+    // Turning a query off turns off what it gives, and nothing else.
     let standbys = template.queries.iter().position(|q| q.key == "standbys");
     template.queries[standbys.unwrap()].enabled = false;
-    assert!(on(&template, "pg.lag") && !on(&template, "pg.lag_bytes"));
+    assert!(on(&template, "pg.lag") && !on(&template, "pg.standby_repl_lag_bytes"));
     template.enabled = false;
     assert!(!on(&template, "pg.connections") && !on(&template, "pg.up"));
 }

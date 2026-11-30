@@ -243,8 +243,12 @@ mod tests {
     fn an_entry_is_sent_with_its_value_its_error_or_neither() {
         let cases = [
             (
-                entry("postgres.lag_bytes", &["main", "replica1"], number(4096)),
-                json!({ "metric": "postgres.lag_bytes", "series": ["main", "replica1"],
+                entry(
+                    "postgres.standby_repl_lag_bytes",
+                    &["main", "replica1"],
+                    number(4096),
+                ),
+                json!({ "metric": "postgres.standby_repl_lag_bytes", "series": ["main", "replica1"],
                         "time": "2026-11-27T18:41:10.311Z", "value": 4096 }),
             ),
             (
