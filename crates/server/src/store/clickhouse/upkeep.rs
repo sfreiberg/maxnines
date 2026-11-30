@@ -284,8 +284,6 @@ impl ClickHouseStore {
         let after_1970 = |cutoff: &Timestamp| *cutoff > DateTime::UNIX_EPOCH;
         if let Some(cutoff) = cutoff.filter(after_1970) {
             let before = format!("time < {}", moment(cutoff));
-            // When a host reported is kept as long as what it said then.
-            statements.push(format!("DELETE FROM reports WHERE {before}"));
             statements.push(format!("DELETE FROM numbers WHERE {before}"));
             statements.push(format!("DELETE FROM flags WHERE {before}"));
             statements.push(format!(

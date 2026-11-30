@@ -49,14 +49,6 @@ const MAX_QUERY_BYTES: &str = "67108864";
 const MIGRATIONS: &[(&str, &[&str])] = &[(
     "0001_create_tables",
     &[
-        // When each host reported, so asking who's current doesn't read the readings.
-        "CREATE TABLE IF NOT EXISTS reports (
-             time    DateTime64(3, 'UTC') CODEC(Delta, ZSTD(1)),
-             host_id String
-         )
-         ENGINE = ReplacingMergeTree
-         PARTITION BY toStartOfMonth(time)
-         ORDER BY (time, host_id)",
         // What hosts read, one reading of one metric for one series at a time. A
         // series is its values in order, which is all there is to tell it by.
         //
@@ -226,17 +218,9 @@ fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
-#[derive(Row, Serialize)]
-struct ReportRow {
-    #[serde(with = "millis")]
-    time: Timestamp,
-    host_id: String,
-}
-
 /// What a batch of samples adds, gathered first so it can be written in one go.
 #[derive(Default)]
 struct Rows {
-    reports: Vec<ReportRow>,
     entries: writes::Rows,
 }
 
@@ -255,18 +239,8 @@ impl Memory {
 
     fn add_sample(&mut self, new: &NewSample, rows: &mut Rows, catalog: &Catalog) -> Result<()> {
         anyhow::ensure!(can_store(new.time), "a sample's time is out of range");
-        let host = new.host_id.as_str();
-        // The newest of what the host said is when it last reported.
-        let added = self
-            .entries
-            .add(host, &new.entries, &mut rows.entries, catalog)?;
-        if let Some(time) = added {
-            rows.reports.push(ReportRow {
-                time,
-                host_id: host.to_string(),
-            });
-        }
-        Ok(())
+        self.entries
+            .add(&new.host_id, &new.entries, &mut rows.entries, catalog)
     }
 
     /// For a batch that may never have reached the database.
@@ -419,7 +393,6 @@ impl ClickHouseStore {
     /// again.
     async fn delete_rows(&self, host_id: &str) -> Result<()> {
         let tables = [
-            "reports",
             "numbers",
             "flags",
             "texts",
@@ -441,7 +414,6 @@ impl ClickHouseStore {
     }
 
     async fn write_rows(&self, rows: &Rows) -> Result<()> {
-        self.insert("reports", &rows.reports).await?;
         self.write_entries(&rows.entries).await
     }
 }
@@ -681,21 +653,6 @@ impl MetricsReader for ClickHouseReader {
         Ok(result)
     }
 
-    fn last_samples(&self, since: Timestamp, until: Timestamp) -> Result<Vec<LastSample>> {
-        let sql = format!(
-            "SELECT host_id, max(time) AS newest FROM reports WHERE {} GROUP BY host_id",
-            time_between(since, until, "<=")
-        );
-        let rows: Vec<LastRow> = wait(self.client.query_raw(&sql).fetch_all())?;
-        Ok(rows
-            .into_iter()
-            .map(|row| LastSample {
-                host_id: row.host_id,
-                time: row.newest,
-            })
-            .collect())
-    }
-
     fn newest(
         &self,
         metric: &Metric,
@@ -855,10 +812,6 @@ impl MetricsReader for ClickHouseReader {
 
     fn last_reports(&self, until: Timestamp) -> Result<Vec<LastSample>> {
         reads::last_reports(&self.client, until)
-    }
-
-    fn said_as_entries(&self, metric: &Metric) -> Result<bool> {
-        Ok(reads::Read::of(&self.client, metric, None)?.is_some())
     }
 
     fn stored_metrics(&self, host_id: &str) -> Result<Vec<StoredMetric>> {

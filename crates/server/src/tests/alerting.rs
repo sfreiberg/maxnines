@@ -104,10 +104,6 @@ impl MetricsReader for Script {
             .collect())
     }
 
-    fn said_as_entries(&self, _metric: &crate::metrics::Metric) -> anyhow::Result<bool> {
-        Ok(true)
-    }
-
     fn current(
         &self,
         host_id: &str,
@@ -157,15 +153,6 @@ impl MetricsReader for Script {
                 .unwrap_or_default(),
             hidden: 0,
         })
-    }
-
-    /// Nothing is said as collectors' output.
-    fn last_samples(
-        &self,
-        _since: Timestamp,
-        _until: Timestamp,
-    ) -> anyhow::Result<Vec<crate::metrics::LastSample>> {
-        Ok(Vec::new())
     }
 
     fn newest(

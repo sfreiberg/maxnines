@@ -1,7 +1,7 @@
 // What every metrics store has to answer about metrics that are worked out when
 // they're read, the same way: the readings they're worked out from, as stored, and
 // through a `WorkedOutReader`, the metrics themselves. Each store's tests include
-// this after `entry_upkeep_contract_tests.rs`, and it uses the functions of the
+// this after `upkeep_contract_tests.rs`, and it uses the functions of the
 // files before it.
 
 use std::collections::HashMap;

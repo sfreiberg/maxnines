@@ -3041,8 +3041,7 @@ impl Metrics {
         }
     }
 
-    /// When each host that says entries last said anything, and which of them
-    /// are reporting.
+    /// When each host last said anything, and which of them are reporting.
     async fn reported<'a>(&self, currency: &'a Currency) -> Result<&'a Reported> {
         let find = || async {
             let reader = self.reader.clone();
@@ -3092,18 +3091,11 @@ impl Metrics {
         let now = currency.now;
         let reader = self.reader.clone();
         let read = metric.clone();
-        let (mut newest, said) = tokio::task::spawn_blocking(move || {
-            let said = reader.said_as_entries(&read)?;
-            let newest = reader.newest(&read, now - CURRENT_WINDOW, now + CLOCK_SKEW)?;
-            anyhow::Ok((newest, said))
+        let mut newest = tokio::task::spawn_blocking(move || {
+            reader.newest(&read, now - CURRENT_WINDOW, now + CLOCK_SKEW)
         })
         .await
         .context("reading metrics")??;
-        // What's read from collectors' output is current for a few minutes after
-        // it was sent, whoever sent it, as it always was.
-        if !said {
-            return Ok(newest);
-        }
         let reported = self.reported(currency).await?;
         newest.retain(|reading| reported.reporting.contains(&reading.host_id));
         let Some(collector) = configured(metric) else {
@@ -3120,25 +3112,12 @@ impl Metrics {
         Ok(current)
     }
 
-    /// When each host last said anything, by the host's clock: as entries,
-    /// however long ago, and in collectors' output, if that's still current.
+    /// When each host last said anything, by the host's clock, however long ago.
     pub async fn last_samples(&self, now: Timestamp) -> Result<Vec<LastSample>> {
         let reader = self.reader.clone();
-        tokio::task::spawn_blocking(move || {
-            let until = now + CLOCK_SKEW;
-            let mut newest: HashMap<String, Timestamp> = HashMap::new();
-            let collected = reader.last_samples(now - CURRENT_WINDOW, until)?;
-            for last in collected.into_iter().chain(reader.last_reports(until)?) {
-                let time = newest.entry(last.host_id).or_insert(last.time);
-                *time = (*time).max(last.time);
-            }
-            let last = newest.into_iter();
-            Ok(last
-                .map(|(host_id, time)| LastSample { host_id, time })
-                .collect())
-        })
-        .await
-        .context("reading metrics")?
+        tokio::task::spawn_blocking(move || reader.last_reports(now + CLOCK_SKEW))
+            .await
+            .context("reading metrics")?
     }
 
     /// Which way each series of a metric has been heading between two times,
@@ -3224,19 +3203,9 @@ impl Metrics {
     /// current.
     pub async fn current(&self, now: Timestamp) -> Result<BTreeMap<String, CurrentValues>> {
         let currency = self.as_of(now);
-        let reader = self.reader.clone();
-        let collected = tokio::task::spawn_blocking(move || {
-            reader.last_samples(now - CURRENT_WINDOW, now + CLOCK_SKEW)
-        })
-        .await
-        .context("reading metrics")??;
-        // A host that says entries has values while it's reporting, and one that
-        // only sends collectors' output while what it sent is still current.
+        // A host has values while it's reporting.
         let reported = self.reported(&currency).await?;
-        let mut last: Vec<LastSample> = collected
-            .into_iter()
-            .filter(|last| !reported.last.contains_key(&last.host_id))
-            .collect();
+        let mut last = Vec::new();
         for host_id in &reported.reporting {
             if let Some(time) = reported.last.get(host_id) {
                 last.push(LastSample {
@@ -3272,7 +3241,7 @@ pub struct Currency {
     items: tokio::sync::Mutex<HashMap<String, Arc<Items>>>,
 }
 
-/// The hosts that say entries.
+/// The hosts that have said anything.
 struct Reported {
     /// When each last said anything.
     last: HashMap<String, Timestamp>,

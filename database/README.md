@@ -1011,17 +1011,13 @@ merges them. Every moment is a `DateTime64(3, 'UTC')`.
 
 ```mermaid
 erDiagram
-    reports {
-        datetime time
-        string host_id "the main database's hosts.id"
-    }
     metrics {
         string metric "the metric's whole name, like cpu.usage"
         string kind "int, float, flag or text"
     }
     numbers {
         string metric
-        string host_id
+        string host_id "the main database's hosts.id"
         array series "its values in order, like a disk's mount point"
         datetime time
         double value
@@ -1100,10 +1096,9 @@ erDiagram
     }
 ```
 
-`reports` says when each host last reported: each sample is a row, at the time the
-newest of its readings was read. The server's reading of an agent's clock isn't a
-report, as that's saved whether or not anything the agent sends is.
-`schema_migrations` records the migrations that have run.
+When each host last reported is the newest time in `latest`, leaving out the
+server's own readings of its clock, which are saved whether or not anything the
+host sends is. `schema_migrations` records the migrations that have run.
 
 `metrics` says what kind each metric is, which is whatever its first value was: a
 number that's had a fraction has a row for `int` and one for `float`, and is a

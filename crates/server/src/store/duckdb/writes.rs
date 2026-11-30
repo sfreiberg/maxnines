@@ -515,12 +515,12 @@ mod tests {
 
     type TestStore = DuckDbStore;
 
-    include!("../entry_contract_tests.rs");
-    include!("../entry_read_contract_tests.rs");
-    include!("../entry_rollup_contract_tests.rs");
-    include!("../entry_current_contract_tests.rs");
-    include!("../entry_upkeep_contract_tests.rs");
-    include!("../entry_worked_out_contract_tests.rs");
+    include!("../contract_tests.rs");
+    include!("../read_contract_tests.rs");
+    include!("../rollup_contract_tests.rs");
+    include!("../current_contract_tests.rs");
+    include!("../upkeep_contract_tests.rs");
+    include!("../worked_out_contract_tests.rs");
 
     fn in_memory() -> TestStore {
         with_retention(Retention::KEEP_EVERYTHING)
@@ -951,7 +951,7 @@ mod tests {
         store.close().unwrap();
 
         assert!(!path.with_extension("duckdb.wal").exists());
-        let reported = reader.last_samples(ms(0), ms(HOUR_MS)).unwrap();
+        let reported = reader.last_reports(ms(HOUR_MS)).unwrap();
         assert_eq!(reported.len(), 1);
     }
 

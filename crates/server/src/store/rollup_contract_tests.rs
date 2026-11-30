@@ -1,6 +1,6 @@
 // How every metrics store has to keep entries over time, the same way: rolled up an
 // hour at a time, so long ranges are quick and outlast the readings. Each store's
-// tests include this after `entry_read_contract_tests.rs`, whose functions it uses,
+// tests include this after `read_contract_tests.rs`, whose functions it uses,
 // with a `with_retention` of their own that makes an empty store keeping things
 // that long.
 

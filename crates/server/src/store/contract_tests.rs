@@ -3,7 +3,7 @@
 // `in_memory` makes an empty store, `restarted` opens a store's database again as
 // a server starting up would, `stored_entries` reads back everything its entry
 // tables hold, and `at_its_limit` leaves a host with as many series as it may have.
-// What a store answers from entries is in `entry_read_contract_tests.rs`.
+// What a store answers from entries is in `read_contract_tests.rs`.
 
 use maxnines_protocol::entries::{Entry, EntryValue, Reading};
 use serde_json::json;

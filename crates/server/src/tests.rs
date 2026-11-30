@@ -4360,10 +4360,6 @@ impl MetricsReader for BrokenReader {
         Ok(Vec::new())
     }
 
-    fn said_as_entries(&self, _metric: &crate::metrics::Metric) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-
     fn current(
         &self,
         _host_id: &str,
@@ -4381,14 +4377,6 @@ impl MetricsReader for BrokenReader {
         _query: &crate::metrics::SeriesQuery,
     ) -> anyhow::Result<crate::metrics::SeriesResult> {
         panic!("deliberate test panic");
-    }
-
-    fn last_samples(
-        &self,
-        _since: Timestamp,
-        _until: Timestamp,
-    ) -> anyhow::Result<Vec<crate::metrics::LastSample>> {
-        anyhow::bail!("deliberate test failure with a secret in it");
     }
 
     fn newest(

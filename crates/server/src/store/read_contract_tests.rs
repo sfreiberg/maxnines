@@ -1,5 +1,5 @@
 // What every metrics store has to answer from entries, the same way. Each store's
-// tests include this after `entry_contract_tests.rs`, whose functions it uses. A
+// tests include this after `contract_tests.rs`, whose functions it uses. A
 // metric here is described by hand, as the catalog doesn't describe any yet.
 
 use crate::calculations::{Calculation, CalculationQuery, Member};

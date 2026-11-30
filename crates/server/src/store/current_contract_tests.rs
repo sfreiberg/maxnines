@@ -1,6 +1,6 @@
 // What every metrics store has to say is current of a host's metrics, by their
 // names, whatever kind of value each holds. Each store's tests include this after
-// `entry_read_contract_tests.rs`, whose functions it uses.
+// `read_contract_tests.rs`, whose functions it uses.
 
 use crate::store::{Current, CurrentValue, StoredMetric};
 

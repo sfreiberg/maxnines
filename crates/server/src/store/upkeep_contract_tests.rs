@@ -1,23 +1,24 @@
 // What every metrics store has to do about the entries it holds, the same way:
 // count them, say when each host last sent any, forget a host, and keep a reading
 // once however often it was sent. Each store's tests include this after the other
-// entry tests, whose functions it uses, with a `rows_of` of their own that counts a
-// host's rows in every entry table, by the table's name, along with any rows left
-// that belong to no host at all.
+// contract tests, whose functions it uses, with a `rows_of` of their own that counts
+// a host's rows in every table, by the table's name, along with any rows left that
+// belong to no host at all.
 
 use crate::metrics::LastSample;
 use crate::store::CollectorStats;
 
-fn last_samples(store: &TestStore, since_ms: i64, until_ms: i64) -> Vec<(String, i64)> {
+/// When each host last reported, as of `until_ms`.
+fn last_reports(store: &TestStore, until_ms: i64) -> Vec<(String, i64)> {
     let reader = store.reader().unwrap();
-    let mut last: Vec<LastSample> = reader.last_samples(ms(since_ms), ms(until_ms)).unwrap();
+    let mut last: Vec<LastSample> = reader.last_reports(ms(until_ms)).unwrap();
     last.sort_by(|a, b| a.host_id.cmp(&b.host_id));
     last.into_iter()
         .map(|last| (last.host_id, last.time.timestamp_millis()))
         .collect()
 }
 
-/// Something in every entry table for a host: numbers, a running total, a yes or
+/// Something in every table for a host: numbers, a running total, a yes or
 /// no and text, over two finished hours and the current one, and a run with
 /// nothing to say.
 fn everything(store: &mut TestStore, host: &str, start: Timestamp) {
@@ -37,7 +38,7 @@ fn everything(store: &mut TestStore, host: &str, start: Timestamp) {
 }
 
 #[test]
-fn deleting_a_host_leaves_nothing_of_it_in_any_entry_table() {
+fn deleting_a_host_leaves_nothing_of_it_in_any_table() {
     let mut store = with_retention(Retention::KEEP_EVERYTHING);
     let start = hours_ago(5);
     for host in ["gone", "kept"] {
@@ -65,7 +66,7 @@ fn deleting_a_host_leaves_nothing_of_it_in_any_entry_table() {
     assert!(stored_metrics(&store, "gone").is_empty());
     let tomorrow = crate::times::now().timestamp_millis() + DAY_MS;
     assert_eq!(
-        last_samples(&store, 0, tomorrow),
+        last_reports(&store, tomorrow),
         [("kept".to_string(), hours_ago(0).timestamp_millis())]
     );
 
@@ -267,7 +268,7 @@ fn series_of_entries_are_counted_once_however_often_they_report() {
 /// When a host last sent anything is the newest time any entry of its was read
 /// at, whichever metric it was for.
 #[test]
-fn last_samples_give_each_hosts_newest_entry() {
+fn last_reports_give_each_hosts_newest_entry() {
     let mut store = in_memory();
     let entries = vec![
         entry("cpu.usage", &[], 1000, number("1.5")),
@@ -281,24 +282,19 @@ fn last_samples_give_each_hosts_newest_entry() {
     say(&mut store, "e", vec![entry("postgres.lag", &["main"], 7000, Reading::Nothing)]);
 
     assert_eq!(
-        last_samples(&store, 0, HOUR_MS),
+        last_reports(&store, HOUR_MS),
         [
             ("a".to_string(), 3000),
             ("b".to_string(), 4000),
             ("e".to_string(), 7000),
         ]
     );
-    // Only those heard from since.
-    assert_eq!(
-        last_samples(&store, 3500, HOUR_MS),
-        [("b".to_string(), 4000), ("e".to_string(), 7000)]
-    );
 }
 
 /// The server's readings of an agent's clock are saved whether or not anything the
 /// agent sends is, so they don't say the host reported.
 #[test]
-fn last_samples_leave_out_the_servers_readings_of_a_hosts_clock() {
+fn last_reports_leave_out_the_servers_readings_of_a_hosts_clock() {
     let mut store = in_memory();
     say(&mut store, "a", vec![entry("cpu.usage", &[], 1000, number("1.5"))]);
     for host in ["a", "quiet"] {
@@ -312,14 +308,14 @@ fn last_samples_leave_out_the_servers_readings_of_a_hosts_clock() {
         );
     }
 
-    assert_eq!(last_samples(&store, 0, HOUR_MS), [("a".to_string(), 1000)]);
+    assert_eq!(last_reports(&store, HOUR_MS), [("a".to_string(), 1000)]);
 }
 
-/// When a host last said anything as entries is known however long ago it was,
+/// When a host last said anything is known however long ago it was,
 /// as what it said is current until something newer is. The server's reading of a
 /// clock isn't among it.
 #[test]
-fn when_each_host_last_said_anything_as_entries_is_known_however_long_ago() {
+fn when_each_host_last_said_anything_is_known_however_long_ago() {
     let mut store = in_memory();
     say(
         &mut store,
@@ -345,23 +341,4 @@ fn when_each_host_last_said_anything_as_entries_is_known_however_long_ago() {
     // A reading dated after now isn't when it last said anything.
     assert_eq!(reports(4000), [("a".to_string(), 3000)]);
     assert_eq!(reports(500), []);
-}
-
-/// A metric is read from entries once any host has said it as them, which is
-/// what whoever reads its newest values goes by.
-#[test]
-fn a_store_says_whether_a_metric_is_read_from_entries() {
-    let mut store = in_memory();
-    let said = |store: &TestStore, metric: &Metric| {
-        store.reader().unwrap().said_as_entries(metric).unwrap()
-    };
-    assert!(!said(&store, &cpu()));
-
-    say(&mut store, "a", vec![entry("cpu.usage", &[], 1000, number("1"))]);
-    assert!(said(&store, &cpu()));
-    assert!(!said(&store, &numbers("memory.usage", &["kind"])));
-    // One nothing says how to read from entries never is.
-    let mut undescribed = cpu();
-    undescribed.stored = None;
-    assert!(!said(&store, &undescribed));
 }

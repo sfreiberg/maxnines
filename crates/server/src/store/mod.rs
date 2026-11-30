@@ -120,21 +120,10 @@ pub trait MetricsReader: Send + Sync {
     /// that aren't usable numbers are skipped.
     fn series(&self, query: &SeriesQuery) -> Result<SeriesResult>;
 
-    /// When each host last reported anything, between two times. The server's
-    /// readings of an agent's clock don't count, as they're saved whether or not
-    /// anything the agent sends is.
-    fn last_samples(&self, since: Timestamp, until: Timestamp) -> Result<Vec<LastSample>>;
-
     /// When each host's newest entry was read, however long ago that was, leaving
     /// out any dated after `until`. The server's readings of a host's clock don't
     /// count, as they're saved whether or not anything the host sends is.
     fn last_reports(&self, until: Timestamp) -> Result<Vec<LastSample>>;
-
-    /// Whether a metric is read from what was said as entries, as it is once any
-    /// host has entries for it, rather than from collectors' output. Only what's
-    /// read from entries is current however old it is, so whoever asks what's
-    /// newest has to know which it was given.
-    fn said_as_entries(&self, metric: &Metric) -> Result<bool>;
 
     /// The newest value of each series of a metric, across every agent, between
     /// two times. Values that aren't usable numbers are skipped. What was said as
@@ -769,10 +758,6 @@ pub mod testing {
             Ok(SeriesResult::default())
         }
 
-        fn last_samples(&self, _since: Timestamp, _until: Timestamp) -> Result<Vec<LastSample>> {
-            Ok(Vec::new())
-        }
-
         fn newest(
             &self,
             _metric: &Metric,
@@ -813,10 +798,6 @@ pub mod testing {
 
         fn last_reports(&self, _until: Timestamp) -> Result<Vec<LastSample>> {
             Ok(Vec::new())
-        }
-
-        fn said_as_entries(&self, _metric: &Metric) -> Result<bool> {
-            Ok(false)
         }
     }
 

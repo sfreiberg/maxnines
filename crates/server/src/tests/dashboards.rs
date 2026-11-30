@@ -1257,10 +1257,6 @@ impl MetricsReader for FailingReader {
         Ok(Vec::new())
     }
 
-    fn said_as_entries(&self, _metric: &crate::metrics::Metric) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-
     fn current(
         &self,
         _host_id: &str,
@@ -1278,14 +1274,6 @@ impl MetricsReader for FailingReader {
         _query: &crate::metrics::SeriesQuery,
     ) -> anyhow::Result<crate::metrics::SeriesResult> {
         anyhow::bail!("a secret");
-    }
-
-    fn last_samples(
-        &self,
-        _since: Timestamp,
-        _until: Timestamp,
-    ) -> anyhow::Result<Vec<crate::metrics::LastSample>> {
-        Ok(Vec::new())
     }
 
     fn newest(

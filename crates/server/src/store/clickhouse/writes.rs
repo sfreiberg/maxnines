@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::super::can_store;
-use super::super::entries::{Arrival, Kept, Kind, Latest, Value, described_kind, is_clock, kept};
+use super::super::entries::{Arrival, Kept, Kind, Latest, Value, described_kind, kept};
 use super::super::shared::MAX_SERIES_PER_HOST;
 use super::ClickHouseStore;
 use crate::catalog::Catalog;
@@ -254,18 +254,15 @@ impl Memory {
         self.over_limit.remove(host);
     }
 
-    /// Turns a host's entries into rows, and says when the newest of them was
-    /// read, which is when the host last reported. The server's readings of its
-    /// clock don't count. Each entry has a time of its own, and one no store can
-    /// keep is refused outright, as a sample's is.
+    /// Turns a host's entries into rows. Each entry has a time of its own, and one
+    /// no store can keep is refused outright, as a sample's is.
     pub(super) fn add(
         &mut self,
         host: &str,
         entries: &[Entry],
         rows: &mut Rows,
         catalog: &Catalog,
-    ) -> Result<Option<Timestamp>> {
-        let mut reported = None;
+    ) -> Result<()> {
         for entry in entries {
             let time = entry.time;
             anyhow::ensure!(can_store(time), "an entry's time is out of range");
@@ -324,9 +321,6 @@ impl Memory {
                     (Arrival::Newest, latest, None)
                 }
             };
-            if !is_clock(&entry.metric) {
-                reported = reported.max(Some(time));
-            }
             if matches!(arrival, Arrival::Newest | Arrival::Before) {
                 rows.undo.push(Undo::Latest {
                     host: host.to_string(),
@@ -415,7 +409,7 @@ impl Memory {
                 }
             }
         }
-        Ok(reported)
+        Ok(())
     }
 
     /// Forgets what a batch taught it, latest first, so that things end up as
@@ -490,12 +484,12 @@ mod tests {
 
     type TestStore = ClickHouseStore;
 
-    include!("../entry_contract_tests.rs");
-    include!("../entry_read_contract_tests.rs");
-    include!("../entry_rollup_contract_tests.rs");
-    include!("../entry_current_contract_tests.rs");
-    include!("../entry_upkeep_contract_tests.rs");
-    include!("../entry_worked_out_contract_tests.rs");
+    include!("../contract_tests.rs");
+    include!("../read_contract_tests.rs");
+    include!("../rollup_contract_tests.rs");
+    include!("../current_contract_tests.rs");
+    include!("../upkeep_contract_tests.rs");
+    include!("../worked_out_contract_tests.rs");
 
     fn in_memory() -> TestStore {
         opened(&new_database())
@@ -525,7 +519,6 @@ mod tests {
     /// names its host, so none can belong to no host at all.
     fn rows_of(store: &TestStore, host: &str) -> Vec<(String, u64)> {
         let tables = [
-            "reports",
             "numbers",
             "flags",
             "texts",

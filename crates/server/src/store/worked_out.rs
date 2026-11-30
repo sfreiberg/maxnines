@@ -610,10 +610,6 @@ impl MetricsReader for WorkedOutReader {
         }
     }
 
-    fn last_samples(&self, since: Timestamp, until: Timestamp) -> Result<Vec<LastSample>> {
-        self.stored.last_samples(since, until)
-    }
-
     fn newest(
         &self,
         metric: &Metric,
@@ -681,21 +677,6 @@ impl MetricsReader for WorkedOutReader {
 
     fn last_reports(&self, until: Timestamp) -> Result<Vec<LastSample>> {
         self.stored.last_reports(until)
-    }
-
-    fn said_as_entries(&self, metric: &Metric) -> Result<bool> {
-        let Some(worked) = Worked::of(metric) else {
-            return self.stored.said_as_entries(metric);
-        };
-        // It's worked out from entries once any of what it's worked out from is
-        // said as them, and until then it's read from collectors' output.
-        for input in worked.stored_as() {
-            let said = crate::metrics::raw(input, None);
-            if said.is_some_and(|input| self.stored.said_as_entries(&input).unwrap_or(false)) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     fn points(&self, query: &PointsQuery) -> Result<StoredPoints> {
