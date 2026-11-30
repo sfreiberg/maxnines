@@ -1046,6 +1046,10 @@ struct MetricView {
     step_secs: i64,
     #[serde(flatten)]
     result: SeriesResult,
+    /// What each series is in, by its name, where only what read it could say,
+    /// such as a check command's values: in place of `unit` for that series.
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    units: std::collections::HashMap<String, Unit>,
 }
 
 impl MetricView {
@@ -1057,6 +1061,7 @@ impl MetricView {
             to: range.to,
             step_secs: range.step.num_seconds(),
             result,
+            units: std::collections::HashMap::new(),
         }
     }
 }
@@ -1109,13 +1114,17 @@ async fn host_metric(
         return StatusCode::BAD_REQUEST.into_response();
     };
 
-    match state
+    let read = state
         .metrics
         .series(&host.id, metric, range, MAX_SERIES)
-        .await
-    {
-        Ok(result) => {
-            Json(MetricView::new(&metric.name, metric.unit, range, result)).into_response()
+        .await;
+    let units = state.metrics.units_of(&host.id, metric).await;
+    match read.and_then(|result| Ok((result, units?))) {
+        Ok((result, mut units)) => {
+            units.retain(|name, _| result.series.iter().any(|series| series.name == *name));
+            let mut view = MetricView::new(&metric.name, metric.unit, range, result);
+            view.units = units;
+            Json(view).into_response()
         }
         Err(error) => server_error(&error),
     }

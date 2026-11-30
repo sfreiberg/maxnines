@@ -820,3 +820,57 @@ async fn a_hosts_latest_results_are_read_by_metric_name() {
         ]
     );
 }
+
+/// What a command's suffix said its values are in goes with them: a chart for each
+/// unit, the host page's values in it, and each series' unit in the API.
+#[tokio::test]
+async fn custom_metrics_are_shown_in_what_their_suffixes_say() {
+    use maxnines_protocol::descriptions::Unit as Said;
+
+    let (server, _reader) = start_storing().await;
+    let host = identity();
+    let mut client = server.connect_approved(&host, "web-1").await;
+    server
+        .tell_to_read(json!({ "custom": { "names": ["queue", "lag", "jobs"] } }))
+        .await;
+    let time = lately(5);
+    let in_unit = |name: &str, value: &str, unit| maxnines_protocol::entries::Entry {
+        unit,
+        ..entry("custom.value", &[name], time, number(value))
+    };
+    say(
+        &mut client,
+        vec![
+            entry("custom.ok", &["queue"], time, flag(true)),
+            in_unit("queue", "2048", Some(Said::Bytes)),
+            entry("custom.ok", &["lag"], time, flag(true)),
+            in_unit("lag", "0.25", Some(Said::Seconds)),
+            entry("custom.ok", &["jobs"], time, flag(true)),
+            in_unit("jobs", "7", None),
+        ],
+    )
+    .await;
+
+    let api = server.host_api(&host, "metrics/custom.value").await;
+    assert_eq!(api["unit"], "number", "{api}");
+    assert_eq!(
+        api["units"],
+        json!({ "queue": "bytes", "lag": "seconds" }),
+        "{api}"
+    );
+
+    let path = format!("/hosts/{}/metrics", host.id());
+    let page = Browser::default().get(&server, &path).await.body;
+    assert!(page.contains("Custom metrics in bytes"), "{page}");
+    assert!(page.contains("Custom metrics in seconds"), "{page}");
+    let rows = table_rows(&page);
+    assert!(
+        rows.iter().any(|row| row == "queue Working 2 KiB"),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter().any(|row| row == "lag Working 250 ms"),
+        "{rows:?}"
+    );
+    assert!(rows.iter().any(|row| row == "jobs Working 7"), "{rows:?}");
+}

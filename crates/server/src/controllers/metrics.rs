@@ -375,18 +375,45 @@ pub(super) fn time_range(length: TimeDelta) -> Option<TimeRange> {
     TimeRange::ending(times::now(), length)
 }
 
-async fn chart(
+/// A metric's chart, or one for each unit its series are in, where only what
+/// read them could say what that is, such as a check command's values: a chart's
+/// scale is in one unit.
+async fn charts(
     state: &AppState,
     host_id: &str,
     metric: &Arc<Metric>,
     range: TimeRange,
     zone: Tz,
-) -> anyhow::Result<Chart> {
+) -> anyhow::Result<Vec<Chart>> {
     let result = state
         .metrics
         .series(host_id, metric, range, MAX_SERIES)
         .await?;
-    Ok(metric_charts::build(metric, &result, range, zone))
+    let units = state.metrics.units_of(host_id, metric).await?;
+    if units.is_empty() {
+        return Ok(vec![metric_charts::build(metric, &result, range, zone)]);
+    }
+    // In the order each unit is first met, the metric's own first.
+    let mut by_unit: Vec<(Unit, Vec<crate::metrics::Series>)> = vec![(metric.unit, Vec::new())];
+    for series in &result.series {
+        let unit = units.get(&series.name).copied().unwrap_or(metric.unit);
+        match by_unit.iter_mut().find(|(each, _)| *each == unit) {
+            Some((_, kept)) => kept.push(series.clone()),
+            None => by_unit.push((unit, vec![series.clone()])),
+        }
+    }
+    by_unit.retain(|(_, series)| !series.is_empty());
+    Ok(by_unit
+        .into_iter()
+        .map(|(unit, series)| {
+            let title = match unit == metric.unit {
+                true => metric.title.clone(),
+                false => format!("{} in {}", metric.title, unit.words()),
+            };
+            let result = SeriesResult { series, hidden: 0 };
+            metric_charts::build_as(metric, unit, &title, Frame::STANDARD, &result, range, zone)
+        })
+        .collect())
 }
 
 /// The links for choosing a range, with `selected` marked.
@@ -414,18 +441,18 @@ pub(super) async fn charts_for(
     for (position, metric) in metrics.iter().cloned().enumerate() {
         let (state, host_id) = (state.clone(), host_id.to_string());
         queries.spawn(async move {
-            let chart = chart(&state, &host_id, &metric, range, zone).await;
-            (position, chart)
+            let charts = charts(&state, &host_id, &metric, range, zone).await;
+            (position, charts)
         });
     }
 
     let mut charts = Vec::with_capacity(metrics.len());
     while let Some(finished) = queries.join_next().await {
-        let (position, chart) = finished?;
-        charts.push((position, chart?));
+        let (position, made) = finished?;
+        charts.push((position, made?));
     }
     charts.sort_by_key(|(position, _)| *position);
-    Ok(charts.into_iter().map(|(_, chart)| chart).collect())
+    Ok(charts.into_iter().flat_map(|(_, made)| made).collect())
 }
 
 pub(super) fn not_found(state: &AppState, token: &CsrfToken) -> Response {

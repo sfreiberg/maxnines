@@ -265,7 +265,7 @@ One metric from the [catalog](api-metrics.md#list-metrics), or one the host send
 chooses `step_secs` to suit the period. Each point covers one step from its `time`: `avg` is the average
 of what was reported in it, and `min` and `max` the lowest and highest, so a short spike shows in `max`
 however long the step. Long periods are read from what's [kept](databases.md#how-long-metrics-are-kept)
-5 minutes or an hour at a time. A metric can have a series for each disk, and `hidden` says how many were left out.
+5 minutes or an hour at a time. A metric can have a series for each disk, and `hidden` says how many were left out. A check command's or custom metric's value can say what it's in, so `units` gives each such series' unit by its name, in place of `unit`, such as `{"disk, /": "bytes"}`, and is left out when none says.
 
 | Parameter | Description |
 | --- | --- |

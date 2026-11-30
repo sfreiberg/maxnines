@@ -78,6 +78,22 @@ impl Unit {
     pub fn has_numbers(self) -> bool {
         !matches!(self, Self::Text | Self::Time)
     }
+
+    /// What it is, as a chart's title says it: `seconds`.
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Percent => "percent",
+            Self::Number => "numbers",
+            Self::BytesPerSecond => "bytes a second",
+            Self::PerSecond => "a second",
+            Self::Bytes => "bytes",
+            Self::Seconds => "seconds",
+            Self::Celsius => "degrees Celsius",
+            Self::YesOrNo => "yes or no",
+            Self::Text => "text",
+            Self::Time => "time",
+        }
+    }
 }
 
 /// The label a template's series has for what the template ran for, such as the
@@ -928,6 +944,29 @@ impl Metrics {
             }
         });
         Ok(Some(HostCurrent { readings, told }))
+    }
+
+    /// What each of a metric's series on a host is in, by its name, for one whose
+    /// description can't say, as only what read it could: a check command's or
+    /// custom metric's values, from the suffix each was written with. A series
+    /// whose latest reading said nothing of it isn't here.
+    pub async fn units_of(
+        &self,
+        host_id: &str,
+        metric: &Arc<Metric>,
+    ) -> Result<std::collections::HashMap<String, Unit>> {
+        let reader = self.reader.clone();
+        let (id, read) = (host_id.to_string(), metric.clone());
+        let readings = tokio::task::spawn_blocking(move || reader.current(&id, &[read.as_ref()]))
+            .await
+            .context("reading metrics")??;
+        Ok(readings
+            .into_iter()
+            .filter_map(|reading| {
+                let unit = shown_as(reading.unit?, false);
+                Some((series_name(reading.series.iter().map(String::as_str)), unit))
+            })
+            .collect())
     }
 
     /// Each host's headline numbers, for the hosts that have any that are
