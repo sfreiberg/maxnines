@@ -152,16 +152,16 @@ template "postgres" {
              coalesce(host(client_addr), 'local')              AS address,
              state = 'streaming'                               AS streaming,
              pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS lag_bytes,
-             replay_lag                                        AS lag
+             replay_lag                                        AS standby_repl_lag
       FROM pg_stat_replication
     SQL
     labels = ["application", "address"]
     metrics = {
-      lag_bytes = { title = "PostgreSQL standby lag in bytes", unit = "bytes" }
+      lag_bytes        = { title = "PostgreSQL standby lag in bytes", unit = "bytes" }
       # Unknown until a standby has replayed something, and again once it's caught
       # up with nothing new, when its bytes behind say it's caught up.
-      lag       = { title = "PostgreSQL replication lag", unit = "s", description = "How far behind a replica is, or each standby, as its primary sees it" }
-      streaming = { title = "PostgreSQL standby streaming" }
+      standby_repl_lag = { title = "PostgreSQL standby replication lag", unit = "s", description = "How far behind each standby is, as its primary sees it" }
+      streaming        = { title = "PostgreSQL standby streaming" }
     }
   }
 
@@ -399,10 +399,10 @@ template "postgres" {
   alert "standby_lagging" {
     name     = "PostgreSQL standby falling behind"
     when     = "role == 'primary'"
-    warning  = "lag > duration('30s')"
-    critical = "lag > duration('5m')"
+    warning  = "standby_repl_lag > duration('30s')"
+    critical = "standby_repl_lag > duration('5m')"
     for      = "2m"
-    summary  = "{{ hostname }}: standby {{ labels.application }} ({{ labels.address }}) is {{ lag }} behind {{ instance }}"
+    summary  = "{{ hostname }}: standby {{ labels.application }} ({{ labels.address }}) is {{ standby_repl_lag }} behind {{ instance }}"
   }
 
   # Off until someone says how many standbys a primary should have.

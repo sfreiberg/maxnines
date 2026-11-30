@@ -82,12 +82,12 @@ fn a_template_knows_its_own_metrics_and_what_they_are() {
         postgres["lag_bytes"].labels(),
         ["instance", "application", "address"]
     );
-    // Two queries give a lag, one for each standby and one for the replica itself,
-    // so it has the labels of both.
+    // A standby's lag, as its primary sees it, is named apart from a replica's own.
     assert_eq!(
-        postgres["lag"].labels(),
+        postgres["standby_repl_lag"].labels(),
         ["instance", "application", "address"]
     );
+    assert_eq!(postgres["lag"].labels(), ["instance"]);
     assert!(!postgres.contains_key("slot"), "a label isn't a metric");
     // From each version's SQL.
     assert!(postgres.contains_key("checksum_failures"));
