@@ -29,16 +29,14 @@
 //! the old one stops working, counting each time it does, so whoever runs it can
 //! tell the database may have restarted and run discovery again.
 
-use std::collections::HashMap;
 use std::error::Error;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use indexmap::IndexMap;
 use maxnines_protocol::CheckKind;
-use maxnines_protocol::templates::work::{QUERY_FIELD, QueryWork};
+use maxnines_protocol::templates::work::QueryWork;
 use maxnines_protocol::templates::{Path, check_command, is_show, parse_path};
-use maxnines_protocol::totals::change;
 use serde_json::{Map, Value, json};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -884,74 +882,11 @@ fn label_value(row: &Row, label: &str) -> String {
 }
 
 /// Whether a column of a query's rows is read as a metric: not a label, nor one the
-/// query leaves out, nor a name a row keeps for something else.
+/// query leaves out, nor what the database's own label is called.
 fn is_read(query: &QueryWork, name: &str) -> bool {
     !(query.labels.iter().any(|label| label == name)
         || query.omit.iter().any(|omit| omit == name)
-        || name == INSTANCE_LABEL
-        || name == "labels"
-        || name == QUERY_FIELD)
-}
-
-/// Each running total's last reading, by its series and column, which turns the
-/// next into the change since.
-#[derive(Debug, Default)]
-pub struct Totals(HashMap<String, f64>);
-
-/// A query's rows as a template's sample has them: each row's numbers, yes or no
-/// as 1 or 0 and lengths of time in seconds, labelled by the database and the
-/// query's label columns. Running totals are the change since the last read, so
-/// the first read leaves them out. Text that isn't a label, NULLs and the columns the
-/// query says to leave out give nothing. Each row says which query it's from.
-pub fn metric_rows(
-    rows: &[Row],
-    query: &QueryWork,
-    database: &str,
-    totals: &mut Totals,
-) -> Vec<Value> {
-    let mut seen = HashMap::new();
-    let mut read = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut labels = Map::new();
-        labels.insert(INSTANCE_LABEL.to_string(), json!(database));
-        for label in &query.labels {
-            labels.insert(label.clone(), json!(label_value(row, label)));
-        }
-        let series = Value::Object(labels.clone()).to_string();
-        let mut numbers = Map::new();
-        for (name, cell) in row {
-            if !is_read(query, name) {
-                continue;
-            }
-            let value = match cell {
-                Cell::Bool(yes) => f64::from(u8::from(*yes)),
-                Cell::Number(number) | Cell::Seconds(number) => *number,
-                _ => continue,
-            };
-            if !value.is_finite() {
-                continue;
-            }
-            if query.totals.contains(name) {
-                let key = format!("{series}\n{name}");
-                let last = totals.0.get(&key).copied();
-                seen.insert(key, value);
-                match last {
-                    Some(last) => numbers.insert(name.clone(), json!(change(last, value))),
-                    None => continue,
-                };
-            } else {
-                numbers.insert(name.clone(), json!(value));
-            }
-        }
-        if !numbers.is_empty() {
-            numbers.insert("labels".to_string(), Value::Object(labels));
-            numbers.insert(QUERY_FIELD.to_string(), json!(query.key));
-            read.push(Value::Object(numbers));
-        }
-    }
-    // A series that's gone starts again from nothing if it comes back.
-    totals.0 = seen;
-    read
+        || name == INSTANCE_LABEL)
 }
 
 #[cfg(test)]
@@ -998,40 +933,6 @@ mod tests {
             .iter()
             .map(|(name, cell)| ((*name).to_string(), cell.clone()))
             .collect()
-    }
-
-    #[test]
-    fn rows_become_labelled_numbers_with_totals_as_changes() {
-        let query = query(&["slot"], &["sent"]);
-        let mut totals = Totals::default();
-        let round = |sent: f64, totals: &mut Totals| {
-            let rows = [
-                row(&[
-                    ("slot", Cell::Text("a".into())),
-                    ("active", Cell::Bool(true)),
-                    ("lag", Cell::Seconds(2.5)),
-                    ("sent", Cell::Number(sent)),
-                    ("note", Cell::Text("words".into())),
-                    ("later", Cell::Number(5.0)),
-                    ("gone", Cell::Null),
-                ]),
-                row(&[("slot", Cell::Text("b".into())), ("lag", Cell::Null)]),
-            ];
-            metric_rows(&rows, &query, "orders", totals)
-        };
-        // The first read has no change to give, and a row with nothing is left out.
-        assert_eq!(
-            round(100.0, &mut totals),
-            [json!({
-                "labels": { "instance": "orders", "slot": "a" },
-                "_query": "q",
-                "active": 1.0,
-                "lag": 2.5,
-            })]
-        );
-        assert_eq!(round(130.0, &mut totals)[0]["sent"], 30.0);
-        // A total that went back started again.
-        assert_eq!(round(10.0, &mut totals)[0]["sent"], 0.0);
     }
 
     #[test]

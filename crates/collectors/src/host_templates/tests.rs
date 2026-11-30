@@ -6,7 +6,7 @@ use serde_json::json;
 use super::*;
 use crate::entries::testing::{said, time};
 #[cfg(windows)]
-use maxnines_protocol::entries::Reading;
+use maxnines_protocol::entries::{EntryValue, Reading};
 
 /// Asked every five seconds, a block read every fifteen is read each fifteen,
 /// however late in those five seconds each ask comes.
@@ -57,6 +57,17 @@ fn labels(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| (*name).to_string()).collect()
 }
 
+/// Each series a block read, as its labels and each of its metrics' values.
+fn read_series(work: &CountersWork, readings: &Readings) -> Vec<Value> {
+    let series = series(work, readings).unwrap_or_default();
+    let row = |(labels, metrics): (BTreeMap<String, String>, BTreeMap<String, f64>)| {
+        let mut row = json!(metrics);
+        row["labels"] = json!(labels);
+        row
+    };
+    series.into_iter().map(row).collect()
+}
+
 fn readings(counters: &[(&str, &[(&str, f64)])]) -> Readings {
     Readings {
         counters: counters
@@ -85,10 +96,10 @@ fn each_instance_is_labelled_by_its_name_leaving_out_the_total_and_those_exclude
         &[("_Total", 9.0), ("Shop", 5.0), ("Old", 1.0), ("Blog", 3.0)],
     )]);
     assert_eq!(
-        rows(&work, &read, &mut Totals::default()),
+        read_series(&work, &read),
         [
-            json!({ "labels": { "site": "Blog" }, "connections": 3.0, "_query": "pools" }),
-            json!({ "labels": { "site": "Shop" }, "connections": 5.0, "_query": "pools" }),
+            json!({ "labels": { "site": "Blog" }, "connections": 3.0 }),
+            json!({ "labels": { "site": "Shop" }, "connections": 5.0 }),
         ]
     );
 }
@@ -106,11 +117,7 @@ fn past_the_most_instances_the_same_are_kept_each_read() {
         .collect();
     let read = |names: &[String]| {
         let values: Vec<(&str, f64)> = names.iter().map(|name| (name.as_str(), 1.0)).collect();
-        rows(
-            &work,
-            &readings(&[("Current Connections", &values)]),
-            &mut Totals::default(),
-        )
+        read_series(&work, &readings(&[("Current Connections", &values)]))
     };
     let mut reversed = names.clone();
     reversed.reverse();
@@ -146,55 +153,12 @@ fn a_pattern_labels_by_its_groups_and_same_labels_add_up_or_take_the_highest() {
         ),
     ]);
     assert_eq!(
-        rows(&work, &read, &mut Totals::default()),
+        read_series(&work, &read),
         [
-            json!({ "labels": { "pool": "api" }, "active_requests": 2.0, "server_errors": 0.5, "_query": "pools" }),
-            json!({ "labels": { "pool": "shop" }, "active_requests": 5.0, "server_errors": 4.0, "_query": "pools" }),
+            json!({ "labels": { "pool": "api" }, "active_requests": 2.0, "server_errors": 0.5 }),
+            json!({ "labels": { "pool": "shop" }, "active_requests": 5.0, "server_errors": 4.0 }),
         ]
     );
-}
-
-#[test]
-fn a_running_total_is_sent_as_its_change_from_the_second_read() {
-    let mut failures = metric("worker_failures", "Total Worker Process Failures");
-    failures.total = true;
-    let work = block(Instances::Labelled("pool".to_string()), vec![failures]);
-    let mut totals = Totals::default();
-    let read = |value: f64| readings(&[("Total Worker Process Failures", &[("shop", value)])]);
-    assert!(rows(&work, &read(4.0), &mut totals).is_empty());
-    assert_eq!(
-        rows(&work, &read(6.0), &mut totals)[0]["worker_failures"],
-        2.0
-    );
-    // Counted again from nothing, as when IIS restarts.
-    assert_eq!(
-        rows(&work, &read(1.0), &mut totals)[0]["worker_failures"],
-        1.0
-    );
-}
-
-/// A read that misses a running total, as a counter can, loses nothing of it: its
-/// change is worked out from its last reading when it's back. One gone for longer
-/// starts again from nothing.
-#[test]
-fn a_running_total_that_misses_a_read_keeps_its_last_reading() {
-    let mut failures = metric("worker_failures", "Total Worker Process Failures");
-    failures.total = true;
-    let work = block(Instances::Labelled("pool".to_string()), vec![failures]);
-    let mut totals = Totals::default();
-    let read = |value: f64| readings(&[("Total Worker Process Failures", &[("shop", value)])]);
-    let missed = readings(&[("Total Worker Process Failures", &[])]);
-    rows(&work, &read(4.0), &mut totals);
-    assert!(rows(&work, &missed, &mut totals).is_empty());
-    assert_eq!(
-        rows(&work, &read(9.0), &mut totals)[0]["worker_failures"],
-        5.0
-    );
-
-    for _ in 0..=TOTAL_MISSES {
-        rows(&work, &missed, &mut totals);
-    }
-    assert!(rows(&work, &read(12.0), &mut totals).is_empty());
 }
 
 /// Windows lists each English name after its number, and a name can be there twice.
@@ -220,8 +184,8 @@ fn one_instance_or_a_set_with_none_is_one_unlabelled_series() {
     );
     let read = readings(&[("Requests/Sec", &[(ONLY, 12.0)])]);
     assert_eq!(
-        rows(&work, &read, &mut Totals::default()),
-        [json!({ "labels": {}, "aspnet_requests": 12.0, "_query": "pools" })]
+        read_series(&work, &read),
+        [json!({ "labels": {}, "aspnet_requests": 12.0 })]
     );
     assert_eq!(
         path(&work, "Requests/Sec"),
@@ -264,10 +228,10 @@ fn a_join_by_a_group_in_both_patterns_labels_with_the_others_groups() {
         .map(String::from)
         .to_vec();
     assert_eq!(
-        rows(&work, &read, &mut Totals::default()),
+        read_series(&work, &read),
         [
-            json!({ "labels": { "pool": "api" }, "pool_memory": 10.0, "_query": "pools" }),
-            json!({ "labels": { "pool": "shop" }, "pool_memory": 150.0, "_query": "pools" }),
+            json!({ "labels": { "pool": "api" }, "pool_memory": 10.0 }),
+            json!({ "labels": { "pool": "shop" }, "pool_memory": 150.0 }),
         ]
     );
 }
@@ -306,10 +270,10 @@ fn a_group_read_from_a_counter_joins_as_a_patterns_group_does() {
     ]);
     read.joined = ["41_shop", "52_api"].map(String::from).to_vec();
     assert_eq!(
-        rows(&work, &read, &mut Totals::default()),
+        read_series(&work, &read),
         [
-            json!({ "labels": { "pool": "api" }, "pool_memory": 50.0, "_query": "pools" }),
-            json!({ "labels": { "pool": "shop" }, "pool_memory": 100.0, "_query": "pools" }),
+            json!({ "labels": { "pool": "api" }, "pool_memory": 50.0 }),
+            json!({ "labels": { "pool": "shop" }, "pool_memory": 100.0 }),
         ]
     );
 }
@@ -560,9 +524,6 @@ fn waiting(templates: &mut HostTemplates) -> &mut CountersAt {
         },
         discover_at: Vec::new(),
         said: None,
-        said_errors: Some(BTreeMap::new()),
-        unsent_found: None,
-        unsent_errors: None,
         found_to_say: None,
         awaited: Vec::new(),
         counters: vec![CountersAt::new(&work, later)],
@@ -573,14 +534,13 @@ fn waiting(templates: &mut HostTemplates) -> &mut CountersAt {
 }
 
 #[test]
-fn what_discovery_found_is_handed_over_once_and_apart_from_a_sample() {
+fn what_discovery_found_is_handed_over_once() {
     let mut templates = HostTemplates::default();
     waiting(&mut templates);
     assert!(templates.found().is_empty());
 
     let values = json!({ "version": "10.0" }).as_object().unwrap().clone();
     let running = templates.templates.get_mut("iis").unwrap();
-    running.unsent_found = Some(values.clone());
     running.found_to_say = Some(values.clone());
     let found = vec![Discovered {
         template: "iis".to_string(),
@@ -589,14 +549,10 @@ fn what_discovery_found_is_handed_over_once_and_apart_from_a_sample() {
     }];
     assert_eq!(templates.found(), found);
     assert!(templates.found().is_empty());
-    // A sample's own copy is still there.
-    let every = Duration::from_secs(10);
-    assert_eq!(templates.collect(every).discovered, found);
-    assert!(templates.collect(every).discovered.is_empty());
 }
 
 #[test]
-fn a_read_is_handed_over_once_as_entries_and_apart_from_a_samples_rows() {
+fn a_read_is_handed_over_once_as_entries() {
     let mut templates = HostTemplates::default();
     let every = Duration::from_secs(10);
     // Nothing before anything's read.
@@ -607,21 +563,11 @@ fn a_read_is_handed_over_once_as_entries_and_apart_from_a_samples_rows() {
     let read = readings(&[("Current Connections", &[("Shop", 5.0)])]);
     let finish = |templates: &mut HostTemplates| {
         let counters = waiting(templates);
-        counters.rows = rows(&counters.work, &read, &mut Totals::default());
         counters.entries = entries("iis", &counters.work, Ok(&read), &[], time());
     };
     let wanted = all(&[("iis.connections[Shop]", json!(5.0))]);
 
-    // Entries first: once, and the sample's rows are still there.
     finish(&mut templates);
-    assert_eq!(said(&templates.read(every, time())), wanted);
-    assert_eq!(templates.read(every, time()), []);
-    assert_eq!(templates.collect(every).rows["iis"].len(), 1);
-    assert!(templates.collect(every).rows.is_empty());
-
-    // The sample's rows first: the entries are still there.
-    finish(&mut templates);
-    assert_eq!(templates.collect(every).rows["iis"].len(), 1);
     assert_eq!(said(&templates.read(every, time())), wanted);
     assert_eq!(templates.read(every, time()), []);
 }
@@ -650,9 +596,6 @@ fn awaiting(templates: &mut HostTemplates, metrics: &[&str]) {
         },
         discover_at: vec![(Instant::now(), None)],
         said: None,
-        said_errors: Some(BTreeMap::new()),
-        unsent_found: None,
-        unsent_errors: None,
         found_to_say: None,
         awaited: Vec::new(),
         counters: Vec::new(),
@@ -744,8 +687,6 @@ fn elsewhere_nothing_is_read_for_templates_on_the_host() {
     };
     let mut templates = HostTemplates::default();
     templates.update(&[work]);
-    let read = templates.collect(Duration::from_secs(10));
-    assert!(read.rows.is_empty() && read.discovered.is_empty());
     assert!(templates.found().is_empty());
     assert_eq!(templates.read(Duration::from_secs(10), time()), []);
     assert!(templates.metrics().is_empty());
@@ -824,15 +765,13 @@ fn this_host_reads_counters_counter_sets_and_the_registry() {
     let mut templates = HostTemplates::default();
     templates.update(std::slice::from_ref(&work));
     std::thread::sleep(Duration::from_millis(250));
-    // Counters every sample, with no wait between them.
-    let read = templates.collect(Duration::ZERO);
+    // Counters every time they're asked for, with no wait between them.
+    let entries = templates.read(Duration::ZERO, time());
 
-    // What discovery found is there to hand over on its own too, once, whether
-    // or not a sample has taken its copy.
-    assert_eq!(templates.found(), read.discovered);
+    // What discovery found is there to hand over on its own, once.
+    let discovered = templates.found();
     assert!(templates.found().is_empty());
-
-    let found = &read.discovered[0];
+    let found = &discovered[0];
     assert_eq!(found.template, "win");
     assert_eq!(found.database, None);
     let build = found.values["build"].as_str().unwrap_or_default();
@@ -841,34 +780,8 @@ fn this_host_reads_counters_counter_sets_and_the_registry() {
     assert_eq!(found.values["processor"], json!(true), "{found:?}");
     assert_eq!(found.values["missing"], json!(false), "{found:?}");
 
-    let rows = &read.rows["win"];
-    let of = |block: &str| -> Vec<&Value> {
-        rows.iter()
-            .filter(|row| row[QUERY_FIELD] == block)
-            .collect()
-    };
-    let cpu = of("cpu");
-    assert!(!cpu.is_empty(), "{rows:?}");
-    assert!(
-        cpu.iter().all(|row| row["labels"]["core"] != TOTAL),
-        "{rows:?}"
-    );
-    let memory = of("memory");
-    assert!(memory[0]["available"].as_f64().unwrap() > 0.0, "{rows:?}");
-    let idle = of("processes")
-        .into_iter()
-        .find(|row| row["labels"] == json!({ "core": "0" }))
-        .unwrap_or_else(|| panic!("no Idle process joined to core 0 in {rows:?}"));
-    assert!(idle["threads"].as_f64().unwrap() > 0.0, "{rows:?}");
-
-    // Discovery waits for its interval, and counters read again.
-    let again = templates.collect(Duration::ZERO);
-    assert!(again.discovered.is_empty());
-    assert!(!again.rows["win"].is_empty());
-
-    // The same reads as entries, which the samples above left: a series for each
-    // core, memory with none, and a process by the core it's joined to.
-    let entries = templates.read(Duration::ZERO, time());
+    // A series for each core, memory with none, and a process by the core it's
+    // joined to.
     let of = |metric: &str| -> Vec<&Entry> {
         let of = entries.iter().filter(|entry| entry.metric == metric);
         of.collect()
@@ -883,10 +796,10 @@ fn this_host_reads_counters_counter_sets_and_the_registry() {
     let available = of("win.available");
     assert_eq!(available.len(), 1, "{entries:?}");
     assert!(available[0].series.is_empty(), "{entries:?}");
-    assert!(
-        matches!(available[0].reading, Reading::Value(_)),
-        "{entries:?}"
-    );
+    let Reading::Value(EntryValue::Number(available)) = &available[0].reading else {
+        panic!("{entries:?}");
+    };
+    assert!(available.as_f64().unwrap() > 0.0, "{entries:?}");
     assert!(
         of("win.threads").iter().any(|entry| entry.series == ["0"]),
         "{entries:?}"
@@ -895,16 +808,17 @@ fn this_host_reads_counters_counter_sets_and_the_registry() {
     for entry in &entries {
         assert!(templates.metrics().contains(&entry.metric), "{entry:?}");
     }
-    // And a sample's rows are still there after them.
-    assert!(!templates.collect(Duration::ZERO).rows["win"].is_empty());
+    // Discovery waits for its interval, and counters read again.
+    assert!(!templates.read(Duration::ZERO, time()).is_empty());
+    assert!(templates.found().is_empty());
 
     // A discover block that changed runs at once, and what it found before goes.
     let mut changed = work.clone();
     changed.discover[0].counter_sets.clear();
     templates.update(&[changed]);
-    let after = templates.collect(Duration::ZERO);
-    assert_eq!(templates.found(), after.discovered);
-    let found = &after.discovered[0];
+    templates.read(Duration::ZERO, time());
+    let after = templates.found();
+    let found = &after[0];
     assert!(found.values.contains_key("build"), "{found:?}");
     assert!(!found.values.contains_key("processor"), "{found:?}");
 }

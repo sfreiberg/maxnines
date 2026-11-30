@@ -7,18 +7,17 @@
 //! from it. A registry value that isn't there, or can't be read, isn't found, and a
 //! counter set is found to be there or not.
 //!
-//! Each counters block reads its counters every sample, or every `interval`. Its
-//! instances are labelled by name, by a pattern's named groups, by a counter of the
-//! same instance (`groups`), or by matching another counter set's instances (`join`).
-//! `_Total` is left out of those, and so are instances `exclude` names. Instances that
-//! end up with the same labels add up, or take the highest for a percentage, and a
-//! running total is sent as its change since the last read. Each row says which
-//! counters block it's from.
+//! Each counters block reads its counters as often as the agent reads, or every
+//! `interval`. Its instances are labelled by name, by a pattern's named groups, by a
+//! counter of the same instance (`groups`), or by matching another counter set's
+//! instances (`join`). `_Total` is left out of those, and so are instances `exclude`
+//! names. Instances that end up with the same labels add up, or take the highest for
+//! a percentage.
 //!
-//! Each read of a counters block is kept as entries too, for [`HostTemplates::read`]
-//! to hand over apart from a sample's rows: each metric as `<template>.<metric>`,
-//! each series by its labels' values, a running total as the total read, and why
-//! on each metric whose counter couldn't be read, every read rather than once.
+//! Each read of a counters block is kept as entries, for [`HostTemplates::read`] to
+//! hand over: each metric as `<template>.<metric>`, each series by its labels'
+//! values, a running total as the total read, and why on each metric whose counter
+//! couldn't be read, every read rather than once.
 //!
 //! A template's work can name metrics that wait for discovery: those of counters
 //! blocks held back until it has found something. Looking at the host always finds
@@ -37,8 +36,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::templates::work::{
-    CounterWork, CountersWork, Discovered, Instances, MAX_INSTANCES, QUERY_FIELD, TemplateErrors,
-    TemplateWork, error_text, part_name,
+    CounterWork, CountersWork, Discovered, Instances, MAX_INSTANCES, TemplateWork,
 };
 use regex_lite::Regex;
 use serde_json::{Map, Value, json};
@@ -59,69 +57,6 @@ pub struct Readings {
     pub counters: BTreeMap<String, Vec<(String, f64)>>,
     /// The instances of the counter set it's joined to, by name.
     pub joined: Vec<String>,
-}
-
-/// Each running total's last reading, by series and metric, which turns the next
-/// into the change since, and how many reads in a row have missed it since.
-#[derive(Debug, Default)]
-pub struct Totals(HashMap<String, (f64, u32)>);
-
-/// How many reads in a row a running total can miss and still have its change
-/// worked out from its last reading when it's back. One that's missed more has
-/// gone, and starts again from nothing if it comes back.
-const TOTAL_MISSES: u32 = 5;
-
-/// One counters block's rows: each series' metrics, labelled, with which block
-/// they're from. Instances it doesn't read or can't label give nothing.
-pub fn rows(work: &CountersWork, readings: &Readings, totals: &mut Totals) -> Vec<Value> {
-    // The server checks patterns, so there's nothing to read with one that's bad.
-    let Some(series) = series(work, readings) else {
-        return Vec::new();
-    };
-
-    let mut read = Vec::with_capacity(series.len());
-    let mut seen = HashSet::new();
-    for (labels, metrics) in series {
-        let key = serde_json::to_string(&labels).unwrap_or_default();
-        let mut row = Map::new();
-        for metric in &work.metrics {
-            let Some(value) = metrics.get(&metric.key).copied() else {
-                continue;
-            };
-            if metric.total {
-                let total = format!("{key}\n{}", metric.key);
-                let last = totals
-                    .0
-                    .insert(total.clone(), (value, 0))
-                    .map(|(last, _)| last);
-                seen.insert(total);
-                match last {
-                    // A total that went down started again from nothing.
-                    Some(last) => row.insert(
-                        metric.key.clone(),
-                        json!(if value >= last { value - last } else { value }),
-                    ),
-                    None => continue,
-                };
-            } else {
-                row.insert(metric.key.clone(), json!(value));
-            }
-        }
-        if !row.is_empty() {
-            row.insert("labels".to_string(), json!(labels));
-            row.insert(QUERY_FIELD.to_string(), json!(work.key));
-            read.push(Value::Object(row));
-        }
-    }
-    // One that missed a read, as a counter can, keeps its last reading for a while,
-    // so what happened meanwhile isn't lost when it's back.
-    totals.0.retain(|total, (_, misses)| {
-        if !seen.contains(total) {
-            *misses += 1;
-        }
-        *misses <= TOTAL_MISSES
-    });
-    read
 }
 
 /// A series' labels, by name, and each of its metrics' values as read, by key.
@@ -386,19 +321,10 @@ struct HostTemplate {
     work: TemplateWork,
     /// When each discover block runs next, and what it found last, if it's run.
     discover_at: Vec<(Instant, Option<Map<String, Value>>)>,
-    /// What was last sent of what discovery found.
+    /// What was last said of what discovery found.
     said: Option<Map<String, Value>>,
     counters: Vec<CountersAt>,
-    /// What was last sent of what's going wrong: nothing yet, so the first
-    /// collection says it, even that all's well.
-    said_errors: Option<BTreeMap<String, String>>,
-    /// What discovery found, and what's going wrong, as last read and still to go
-    /// in a sample.
-    unsent_found: Option<Map<String, Value>>,
-    unsent_errors: Option<BTreeMap<String, String>>,
-    /// What discovery found, as last read and still to be handed over on its own.
-    /// Kept apart from `unsent_found`, the copy a sample of collectors' output
-    /// takes, which goes when that does, so taking either leaves the other.
+    /// What discovery found, as last read and still to be handed over.
     found_to_say: Option<Map<String, Value>>,
     /// What the newest run of discovery says of the metrics that waited for it,
     /// until it's handed over. It's kept though the work changes, as the work
@@ -428,22 +354,8 @@ struct CountersAt {
     work: CountersWork,
     reader: platform::CounterReader,
     at: Instant,
-    totals: Totals,
-    /// Its newest read's rows, until a sample takes them.
-    rows: Vec<Value>,
-    /// Its newest read's entries, until they're handed over. Kept apart from the
-    /// rows, so taking either leaves the other.
+    /// Its newest read's entries, until they're handed over.
     entries: Vec<Entry>,
-}
-
-/// What templates on the host read at one collection.
-#[derive(Debug, Default)]
-pub struct HostRead {
-    /// Each template's rows, by its key.
-    pub rows: BTreeMap<String, Vec<Value>>,
-    pub discovered: Vec<Discovered>,
-    /// What's going wrong, for each template whose errors changed.
-    pub errors: Vec<TemplateErrors>,
 }
 
 impl HostTemplates {
@@ -503,9 +415,6 @@ impl HostTemplates {
                             work: one.clone(),
                             discover_at: vec![(now, None); one.discover.len()],
                             said: None,
-                            said_errors: None,
-                            unsent_found: None,
-                            unsent_errors: None,
                             found_to_say: None,
                             awaited: Vec::new(),
                             counters: one
@@ -520,44 +429,11 @@ impl HostTemplates {
         }
     }
 
-    /// Reads what's due, and gives what's been read since a sample last took it:
-    /// each discover block on its interval, and each counters block every sample,
-    /// `every`, unless it says.
-    pub fn collect(&mut self, every: Duration) -> HostRead {
-        self.advance(every, maxnines_protocol::time::now());
-        let mut read = HostRead::default();
-        for (key, running) in &mut self.templates {
-            if let Some(values) = running.unsent_found.take() {
-                read.discovered.push(Discovered {
-                    template: key.clone(),
-                    database: None,
-                    values,
-                });
-            }
-            let rows: Vec<Value> = running
-                .counters
-                .iter_mut()
-                .flat_map(|counters| std::mem::take(&mut counters.rows))
-                .collect();
-            if !rows.is_empty() {
-                read.rows.insert(key.clone(), rows);
-            }
-            if let Some(errors) = running.unsent_errors.take() {
-                read.errors.push(TemplateErrors {
-                    template: key.clone(),
-                    database: None,
-                    errors,
-                });
-            }
-        }
-        read
-    }
-
     /// What discovery has found since this was last asked, for each template it
     /// found anything new for, and none twice. It reads nothing itself: what's
-    /// due is read when entries or a sample are asked for. It isn't entries, as
-    /// the server keeps it with the host to work out what's read next, so it's
-    /// handed over on its own, and a sample's copy is left for [`Self::collect`].
+    /// due is read when entries are asked for. It isn't entries, as the server
+    /// keeps it with the host to work out what's read next, so it's handed over
+    /// on its own.
     pub fn found(&mut self) -> Vec<Discovered> {
         let found = self.templates.iter_mut().filter_map(|(key, running)| {
             Some(Discovered {
@@ -571,8 +447,7 @@ impl HostTemplates {
 
     /// Reads what's due, at `time`, and gives each counters block's read since
     /// this was last asked as entries, each with the time it was read, and none
-    /// twice, with what discovery's newest run says of what waited for it. A
-    /// sample's rows are left for [`Self::collect`], which leaves these.
+    /// twice, with what discovery's newest run says of what waited for it.
     pub fn read(&mut self, every: Duration, time: DateTime<Utc>) -> Vec<Entry> {
         self.advance(every, time);
         let mut entries = Vec::new();
@@ -606,8 +481,8 @@ impl HostTemplates {
         metrics
     }
 
-    /// Reads what's due, at `time`, keeping it for a sample and as entries: the
-    /// newest read of each block in place of one neither has taken yet.
+    /// Reads what's due, at `time`, keeping it as entries: the newest read of each
+    /// block in place of one not handed over yet.
     fn advance(&mut self, every: Duration, time: DateTime<Utc>) {
         let now = Instant::now();
         for (key, running) in &mut self.templates {
@@ -648,7 +523,6 @@ impl HostTemplates {
             if let Some(values) = &found
                 && (discovered || found != running.said)
             {
-                running.unsent_found = Some(values.clone());
                 running.found_to_say = Some(values.clone());
                 running.said = found;
             }
@@ -663,10 +537,6 @@ impl HostTemplates {
                 }
                 counters.at = next_after(counters.at, counters.work.interval.unwrap_or(every), now);
                 let readings = counters.reader.read();
-                counters.rows = match &readings {
-                    Some(readings) => rows(&counters.work, readings, &mut counters.totals),
-                    None => Vec::new(),
-                };
                 let problem = counters.reader.problem().unwrap_or_default();
                 counters.entries = entries(
                     key,
@@ -675,21 +545,6 @@ impl HostTemplates {
                     &counters.reader.lacking(),
                     time,
                 );
-            }
-            let errors: BTreeMap<String, String> = running
-                .counters
-                .iter()
-                .filter_map(|counters| {
-                    let problem = counters.reader.problem()?;
-                    Some((
-                        part_name("counters", &counters.work.key),
-                        error_text(&problem),
-                    ))
-                })
-                .collect();
-            if running.said_errors.as_ref() != Some(&errors) {
-                running.unsent_errors = Some(errors.clone());
-                running.said_errors = Some(errors);
             }
         }
     }
@@ -712,8 +567,6 @@ impl CountersAt {
             reader: platform::CounterReader::new(work),
             work: work.clone(),
             at: now,
-            totals: Totals::default(),
-            rows: Vec::new(),
             entries: Vec::new(),
         }
     }
