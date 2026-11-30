@@ -1576,12 +1576,7 @@ async fn a_mysql_check_reads_its_stats_with_the_built_in_template() {
         }
     }
     // Nothing went wrong reading it.
-    let errors = server
-        .state
-        .database
-        .template_errors(Some(&id), None)
-        .await
-        .unwrap();
+    let errors = server.state.database.metric_errors(&id).await.unwrap();
     assert!(errors.is_empty(), "{errors:?}");
 }
 
@@ -1647,12 +1642,7 @@ async fn a_redis_check_reads_its_stats_with_the_built_in_template() {
             now += TimeDelta::seconds(11);
         }
     }
-    let errors = server
-        .state
-        .database
-        .template_errors(Some(&id), None)
-        .await
-        .unwrap();
+    let errors = server.state.database.metric_errors(&id).await.unwrap();
     assert!(errors.is_empty(), "{errors:?}");
 }
 

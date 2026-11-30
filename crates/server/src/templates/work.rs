@@ -60,8 +60,8 @@ fn is_read(work: &[TemplateWork], template: &str, database: Option<&String>) -> 
         .any(|read| read.template == template && read.database.as_ref() == database)
 }
 
-/// Forgets what discovery found on a host, and what's going wrong reading it, for
-/// anything not in `work`, what the host reads now.
+/// Forgets what discovery found on a host for anything not in `work`, what the
+/// host reads now.
 pub async fn forget_unread(database: &Database, host_id: &str, work: &[TemplateWork]) {
     let reads: Vec<(String, String)> = work
         .iter()
@@ -72,13 +72,6 @@ pub async fn forget_unread(database: &Database, host_id: &str, work: &[TemplateW
             host_id,
             error = format!("{error:#}"),
             "forgetting what discovery found failed"
-        );
-    }
-    if let Err(error) = database.forget_template_errors(host_id, &reads).await {
-        warn!(
-            host_id,
-            error = format!("{error:#}"),
-            "forgetting what's going wrong reading templates failed"
         );
     }
 }

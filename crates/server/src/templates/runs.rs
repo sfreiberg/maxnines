@@ -4,19 +4,18 @@
 //! them. Worked out as each host's agent, or the server for a host with no agent,
 //! is sent what to read, so it's what they read.
 //!
-//! What's going wrong is said two ways. What's sent with collectors' output names
-//! the part that failed, which is kept as it's said. Entries say it of each metric
-//! that couldn't be read, and [`said_wrong`] finds the part that gives each of
-//! those metrics among what's read now. Nothing ends an error for a part that's no
-//! longer read, as nothing runs to say so, which is why only what's read now is
-//! shown.
+//! What's going wrong is said of each metric that couldn't be read, and
+//! [`said_wrong`] finds the part that gives each of those metrics among what's read
+//! now. Nothing ends an error for a part that's no longer read, as nothing runs to
+//! say so, which is why only what's read now is shown.
 
 use std::collections::BTreeMap;
 
 use anyhow::Result;
 use maxnines_checks::databases::is_database;
+use maxnines_checks::templates::entries::ACCOUNT_METRICS;
 use maxnines_protocol::entries::split_metric;
-use maxnines_protocol::templates::work::{ACCOUNT, ACCOUNTS, CONNECTING, TemplateWork, part_name};
+use maxnines_protocol::templates::work::TemplateWork;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -61,13 +60,20 @@ pub struct RunError {
     pub since: Timestamp,
 }
 
+/// What going wrong reaching a database is called among a template's errors.
+const CONNECTING: &str = "connecting";
+/// What going wrong reading what a database's account may do is called.
+const ACCOUNT: &str = "account";
+
+/// What a part of a template is called among its errors: `query sessions`.
+fn part_name(kind: &str, key: &str) -> String {
+    format!("{kind} {key}")
+}
+
 /// Whether a metric is one of those that say what the account a database is read
 /// with may do, which whatever reads the database's templates reads.
 fn is_of_account(metric: &str) -> bool {
-    maxnines_checks::descriptions::by_collector()
-        .filter(|(collector, _)| *collector == ACCOUNTS)
-        .flat_map(|(_, table)| table)
-        .any(|description| description.name == metric)
+    ACCOUNT_METRICS.contains(&metric)
 }
 
 /// What's read now that gives a template's metric, as an error names a part: the
@@ -165,18 +171,7 @@ pub async fn runs(
     };
     let checks = state.database.list_remote_checks().await?;
     let discoveries = state.database.all_discoveries().await?;
-    let mut errors: BTreeMap<(String, i64, Option<String>), Vec<RunError>> = BTreeMap::new();
-    for error in state.database.template_errors(host_id, template_id).await? {
-        errors
-            .entry((error.host_id, error.template_id, error.database))
-            .or_default()
-            .push(RunError {
-                part: error.part,
-                message: error.message,
-                since: error.since,
-            });
-    }
-    // What hosts say is going wrong as entries, by the metric that couldn't be read.
+    // What hosts say is going wrong, by the metric that couldn't be read.
     let metric_errors = match host_id {
         Some(id) => BTreeMap::from([(id.to_string(), state.database.metric_errors(id).await?)]),
         None => state.database.all_metric_errors().await?,
@@ -213,12 +208,10 @@ pub async fn runs(
             }
             for work in assigned_work(assigned, &on, &databases, found) {
                 let instance = instance_of(work.database.as_deref());
-                let key = (host.id.clone(), assigned.id(), work.database.clone());
-                // What was said with collectors' output, and then what entries say.
-                let mut wrong = errors.remove(&key).unwrap_or_default();
-                if let Some(said) = metric_errors.get(&host.id) {
-                    wrong.extend(said_wrong(&assigned.template().key, &work, said));
-                }
+                let wrong = match metric_errors.get(&host.id) {
+                    Some(said) => said_wrong(&assigned.template().key, &work, said),
+                    None => Vec::new(),
+                };
                 runs.push(RunsOn {
                     host_id: host.id.clone(),
                     hostname: host.hostname.clone(),
