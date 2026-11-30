@@ -11,7 +11,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use serde_json::Value;
 use tokio::sync::OnceCell;
 
 use crate::app_state::AppState;
@@ -26,7 +25,6 @@ use crate::times::Timestamp;
 pub struct Reader<'a> {
     state: &'a AppState,
     host_id: &'a str,
-    now: Timestamp,
     currency: Currency,
     errors: OnceCell<Vec<MetricError>>,
 }
@@ -36,7 +34,6 @@ impl<'a> Reader<'a> {
         Self {
             state,
             host_id,
-            now,
             currency: state.metrics.as_of(now),
             errors: OnceCell::new(),
         }
@@ -72,15 +69,6 @@ impl<'a> Reader<'a> {
         });
         let said = Said { readings, errors };
         Ok((!said.is_empty()).then_some(said))
-    }
-
-    /// What one of the host's collectors last sent, for a host that has said no
-    /// entries. It goes with collectors' output.
-    pub async fn output(&self, collector: &str) -> Result<Option<Value>> {
-        let metrics = &self.state.metrics;
-        metrics
-            .latest_output(self.host_id, collector, self.now)
-            .await
     }
 }
 

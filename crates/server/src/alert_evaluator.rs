@@ -322,15 +322,6 @@ struct Reported {
     checked: bool,
 }
 
-/// The states a host's services or containers are in, as it last said them.
-enum States {
-    /// What it last read of whether each is working and of its state.
-    Said(Vec<Current>),
-    /// What their collector last sent, for a host that has said no entries. It
-    /// goes with collectors' output.
-    Output(Value),
-}
-
 /// Everything one pass looks at, loaded once.
 struct Snapshot {
     now: Timestamp,
@@ -898,24 +889,17 @@ impl Evaluator {
         metric: &Arc<Metric>,
         described: &Described,
         snapshot: &Snapshot,
-    ) -> States {
+    ) -> Vec<Current> {
         let state = snapshot.catalog.find(described.state_metric).cloned();
         let read: Vec<Arc<Metric>> = [Some(metric.clone()), state]
             .into_iter()
             .flatten()
             .collect();
         let said = self.metrics.current_of(host_id, &read, &snapshot.currency);
-        if let Ok(Some(said)) = said.await
-            && !said.readings.is_empty()
-        {
-            return States::Said(said.readings);
+        match said.await {
+            Ok(Some(said)) => said.readings,
+            _ => Vec::new(),
         }
-        // Until every host says entries, one that hasn't is read from its
-        // collectors' output.
-        let latest = self
-            .metrics
-            .latest_output(host_id, &metric.collector, snapshot.now);
-        States::Output(latest.await.ok().flatten().unwrap_or(Value::Null))
     }
 
     /// Whether a host is online, and since when. The server reads itself, so it's
@@ -1457,13 +1441,8 @@ impl Evaluator {
                     if states.is_none() {
                         states = Some(self.states(&host.id, metric, &described, snapshot).await);
                     }
-                    let state = match &states {
-                        Some(States::Said(said)) => {
-                            described.state_said(&metric.name, said, &series)
-                        }
-                        Some(States::Output(output)) => described.state_of(output, &series),
-                        None => None,
-                    };
+                    let said = states.as_deref().unwrap_or_default();
+                    let state = described.state_said(&metric.name, said, &series);
                     state.map(|state| {
                         AlertRuleInput::state_summary(described.noun, &hostname, &series, &state)
                     })

@@ -126,32 +126,6 @@ fn status_words(status: u64) -> (&'static str, &'static str) {
     }
 }
 
-fn command_row(item: &Value) -> Option<CommandRow> {
-    // Values are items of their own, without a status.
-    let (status, tone) = status_words(item["status"].as_u64()?);
-    Some(CommandRow {
-        name: item["name"].as_str()?.to_string(),
-        status,
-        tone,
-        message: item["message"]
-            .as_str()
-            .filter(|message| !message.is_empty())
-            .map(String::from),
-    })
-}
-
-fn custom_row(metric: &Value) -> Option<CustomRow> {
-    Some(CustomRow {
-        name: metric["name"].as_str()?.to_string(),
-        // Only the command's own item says, and values from one that ran did work.
-        working: metric["ok"].as_u64() != Some(0),
-        error: metric["error"].as_str().map(String::from),
-        value: metric["value"]
-            .as_f64()
-            .map(|value| metric_charts::format_value(Unit::Number, value)),
-    })
-}
-
 pub fn check_row(check: &Value) -> Option<CheckRow> {
     let text = |name: &str| check[name].as_str().map(String::from);
     let time = |name: &str| {
@@ -208,25 +182,18 @@ fn check_said(said: &Said, name: &str) -> CheckRow {
     }
 }
 
-/// The latest result of each check a host's agent runs, in order of name, or in
-/// its collector's order.
+/// The latest result of each check a host's agent runs, in order of name.
 async fn check_rows(reader: &Reader<'_>) -> anyhow::Result<Vec<CheckRow>> {
-    if let Some(said) = reader.said(&CHECK_METRICS).await? {
-        let checks = said.items().into_iter();
-        return Ok(checks.map(|name| check_said(&said, name)).collect());
-    }
-    // Until every host says entries, one that hasn't is read from its
-    // collectors' output.
-    Ok(match reader.output("checks").await? {
-        Some(Value::Array(checks)) => checks.iter().filter_map(check_row).collect(),
-        _ => Vec::new(),
-    })
+    let Some(said) = reader.said(&CHECK_METRICS).await? else {
+        return Ok(Vec::new());
+    };
+    let checks = said.items().into_iter();
+    Ok(checks.map(|name| check_said(&said, name)).collect())
 }
 
 /// What reads values by name and says whether each name worked: custom metrics,
 /// and performance counters, which say what they read the same way.
 struct Readings {
-    collector: &'static str,
     /// The metrics that say whether a name worked, and its value or values.
     ok: &'static str,
     value: &'static str,
@@ -235,14 +202,12 @@ struct Readings {
 }
 
 const CUSTOM: Readings = Readings {
-    collector: "custom",
     ok: "custom.ok",
     value: "custom.value",
     under: |command, value| format!("{command}.{value}"),
 };
 
 const COUNTERS: Readings = Readings {
-    collector: "counters",
     ok: "counter.ok",
     value: "counter.value",
     // An instance of a wildcard path is called what its own path would be.
@@ -276,15 +241,8 @@ impl Readings {
     }
 
     async fn rows(&self, reader: &Reader<'_>) -> anyhow::Result<Vec<CustomRow>> {
-        if let Some(said) = reader.said(&[self.ok, self.value]).await? {
-            return Ok(self.said(&said));
-        }
-        // Until every host says entries, one that hasn't is read from its
-        // collectors' output.
-        Ok(match reader.output(self.collector).await? {
-            Some(Value::Array(items)) => items.iter().filter_map(custom_row).collect(),
-            _ => Vec::new(),
-        })
+        let said = reader.said(&[self.ok, self.value]).await?;
+        Ok(said.map(|said| self.said(&said)).unwrap_or_default())
     }
 }
 
@@ -302,17 +260,13 @@ fn command_said(said: &Said, name: &str) -> Option<CommandRow> {
 
 /// The latest result of each check command a host runs.
 async fn command_rows(reader: &Reader<'_>) -> anyhow::Result<Vec<CommandRow>> {
-    if let Some(said) = reader.said(&["command.status", "command.message"]).await? {
-        let commands = said.items().into_iter();
-        let rows = commands.filter_map(|name| command_said(&said, name));
-        return Ok(rows.collect());
-    }
-    // Until every host says entries, one that hasn't is read from its
-    // collectors' output.
-    Ok(match reader.output("commands").await? {
-        Some(Value::Array(items)) => items.iter().filter_map(command_row).collect(),
-        _ => Vec::new(),
-    })
+    let Some(said) = reader.said(&["command.status", "command.message"]).await? else {
+        return Ok(Vec::new());
+    };
+    let commands = said.items().into_iter();
+    Ok(commands
+        .filter_map(|name| command_said(&said, name))
+        .collect())
 }
 
 #[derive(Deserialize, Default)]

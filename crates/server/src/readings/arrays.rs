@@ -4,9 +4,8 @@ use anyhow::Result;
 use maxnines_collectors::descriptions::RAID;
 use maxnines_protocol::descriptions::names_of;
 use serde::Serialize;
-use serde_json::Value;
 
-use super::{Reader, Said, text};
+use super::{Reader, Said};
 
 /// One md array, ZFS pool, Storage Spaces virtual disk or AppleRAID set, from the
 /// raid collector's newest reading.
@@ -65,48 +64,6 @@ pub struct Arrays {
 }
 
 impl Arrays {
-    pub fn of(output: Option<&Value>) -> Self {
-        let mut arrays = Self::default();
-        for item in output.and_then(Value::as_array).into_iter().flatten() {
-            if let Some(said) = text(item, "problem") {
-                arrays.problems.push(said);
-                continue;
-            }
-            let Some(name) = item["name"].as_str() else {
-                continue;
-            };
-            let flag = |name: &str| item[name].as_f64().is_some_and(|flag| flag >= 1.0);
-            let count = |name: &str| item[name].as_f64().map(|count| count as u64);
-            arrays.arrays.push(Array {
-                name: name.to_string(),
-                kind: text(item, "kind"),
-                level: text(item, "level"),
-                state: text(item, "state"),
-                degraded: flag("degraded"),
-                failed: flag("failed"),
-                rebuilding: flag("rebuilding"),
-                rebuild_percent: item["rebuild_percent"].as_f64(),
-                scrub_percent: item["scrub_percent"].as_f64(),
-                speed_bytes_per_sec: item["speed_bytes_per_sec"].as_f64(),
-                devices: count("devices"),
-                working_devices: count("working_devices"),
-                not_working: text(item, "not_working"),
-                note: text(item, "note"),
-                size_bytes: count("size_bytes"),
-                used_percent: item["used_percent"].as_f64(),
-                fragmentation_percent: item["fragmentation_percent"].as_f64(),
-                read_errors: count("read_errors"),
-                write_errors: count("write_errors"),
-                checksum_errors: count("checksum_errors"),
-                data_errors: count("data_errors"),
-                scrub_age_secs: count("scrub_age_secs"),
-                scrub_repaired_bytes: count("scrub_repaired_bytes"),
-                scrub_errors: count("scrub_errors"),
-            });
-        }
-        arrays
-    }
-
     /// From what was last read of each array's metrics. An array is a series of
     /// them, and only a ZFS pool has any of ZFS's own. Whatever is going wrong
     /// reading any of them is a problem, whether it's why part of a pool is
@@ -152,50 +109,10 @@ impl Arrays {
     }
 
     pub async fn load(reader: &Reader<'_>) -> Result<Self> {
-        if let Some(said) = reader.said(&RAID_METRICS).await? {
-            return Ok(Self::said(&said));
-        }
-        // Until every host says entries, one that hasn't is read from its
-        // collectors' output.
-        let output = reader.output("raid").await?;
-        Ok(Self::of(output.as_ref()))
+        let said = reader.said(&RAID_METRICS).await?;
+        Ok(said.as_ref().map(Self::said).unwrap_or_default())
     }
 }
 
 /// Every metric an array has, and then a pool's own.
 const RAID_METRICS: [&str; 23] = names_of(&RAID);
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    #[test]
-    fn arrays_say_what_they_are_and_problems_are_kept_apart() {
-        let output = json!([
-            { "name": "/dev/md0", "kind": "md", "level": "raid1", "state": "recovering",
-              "degraded": 1, "failed": 0, "rebuilding": 1, "rebuild_percent": 3.5,
-              "speed_bytes_per_sec": 2359296.0, "devices": 2, "working_devices": 1,
-              "not_working": "1 rebuilding", "note": "" },
-            { "name": "tank", "kind": "zfs", "level": "mirror", "state": "ONLINE",
-              "degraded": 0, "failed": 0, "rebuilding": 0, "devices": 3, "working_devices": 3,
-              "not_working": "", "note": "", "size_bytes": 1006632960, "used_percent": 86.0,
-              "checksum_errors": 3209, "scrub_age_secs": 60 },
-            { "name": "/usr/sbin/zpool", "problem": "zpool can't open /dev/zfs", "arrays": 0 },
-        ]);
-        let arrays = Arrays::of(Some(&output));
-        assert_eq!(arrays.problems, ["zpool can't open /dev/zfs"]);
-        assert_eq!(arrays.arrays.len(), 2);
-        let md = &arrays.arrays[0];
-        assert!(md.degraded && md.rebuilding && !md.failed);
-        assert_eq!(md.not_working.as_deref(), Some("1 rebuilding"));
-        assert_eq!(md.note, None);
-        assert_eq!(md.size_bytes, None);
-        let tank = &arrays.arrays[1];
-        assert_eq!(tank.checksum_errors, Some(3209));
-        assert_eq!(tank.used_percent, Some(86.0));
-        assert_eq!(tank.not_working, None);
-        assert_eq!(Arrays::of(None), Arrays::default());
-    }
-}

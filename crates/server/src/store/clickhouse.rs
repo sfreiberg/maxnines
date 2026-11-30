@@ -7,7 +7,7 @@ mod entries;
 mod entry_reads;
 mod entry_upkeep;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -18,7 +18,6 @@ use chrono::{DateTime, TimeDelta, Utc};
 use clickhouse::serde::chrono::datetime64::millis;
 use clickhouse::{Client, Row};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::runtime::{Builder, Runtime};
 
 use super::entries::counted_together;
@@ -26,7 +25,7 @@ use super::rollups::{
     EXPIRE_EVERY, FIVE_MINUTES, HOUR, RATE_LEAD, Retention, Tier, full_resolution_cutoff, is_due,
     kept_since, tier_for,
 };
-use super::shared::{DataType, ENTRY_LABEL, StoredSeries, rebuilt_output};
+use super::shared::ENTRY_LABEL;
 use super::{
     CollectorStats, Current, LatestPoint, LatestQuery, MetricsReader, NewSample, PointsQuery,
     Store, StoreStats, StoredMetric, StoredPoints, can_store,
@@ -309,8 +308,6 @@ fn wait<T>(work: impl Future<Output = T>) -> T {
 fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'"))
 }
-
-type Labels = BTreeMap<String, String>;
 
 #[derive(Row, Serialize)]
 struct ReportRow {
@@ -1056,27 +1053,6 @@ struct TrendRow {
 }
 
 #[derive(Row, Deserialize)]
-struct LatestRow {
-    metric: String,
-    labels: Labels,
-    value: f64,
-    data_type: String,
-}
-
-#[derive(Row, Deserialize)]
-struct LatestText {
-    metric: String,
-    labels: Labels,
-    value: Option<String>,
-}
-
-#[derive(Row, Deserialize)]
-struct KnownSeries {
-    metric: String,
-    labels: Labels,
-}
-
-#[derive(Row, Deserialize)]
 struct CollectorRow {
     name: String,
     rows: u64,
@@ -1235,96 +1211,6 @@ impl MetricsReader for ClickHouseReader {
                 time: row.newest,
             })
             .collect())
-    }
-
-    fn latest_output(
-        &self,
-        host_id: &str,
-        collector: &str,
-        since: Timestamp,
-        until: Timestamp,
-    ) -> Result<Option<Value>> {
-        let host = quoted(host_id);
-        let prefix = quoted(&format!("{collector}."));
-        let sql = format!(
-            "SELECT metric, labels FROM series FINAL
-             WHERE host_id = {host} AND startsWith(metric, {prefix}) ORDER BY metric"
-        );
-        let known: Vec<KnownSeries> = wait(self.client.query_raw(&sql).fetch_all())?;
-        if known.is_empty() {
-            return Ok(None);
-        }
-        let metrics = known
-            .iter()
-            .map(|series| quoted(&series.metric))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let scope = format!(
-            "metric IN ({metrics}) AND host_id = {host} AND {}",
-            time_between(since, until, "<=")
-        );
-        let sql = format!(
-            "SELECT metric, labels, value, data_type FROM samples WHERE {scope}
-             AND time = (SELECT max(time) FROM samples WHERE {scope})"
-        );
-        let latest: Vec<LatestRow> = wait(self.client.query_raw(&sql).fetch_all())?;
-        if latest.is_empty() {
-            return Ok(None);
-        }
-
-        let sql = format!(
-            "SELECT metric, labels, argMax(tuple(value), time).1 AS value FROM texts
-             WHERE host_id = {host} AND startsWith(metric, {prefix})
-               AND time <= {until}
-             GROUP BY metric, labels",
-            until = moment(until),
-        );
-        let current: Vec<LatestText> = wait(self.client.query_raw(&sql).fetch_all())?;
-
-        // Stored by name, so numbers stand in for them just to put the output together.
-        let field = |metric: &str| metric[collector.len() + 1..].to_string();
-        let key = |metric: &str, labels: &Labels| (metric.to_string(), labels.clone());
-        let places: HashMap<(String, Labels), i64> = known
-            .iter()
-            .enumerate()
-            .map(|(place, series)| (key(&series.metric, &series.labels), place as i64))
-            .collect();
-        let numbers: HashMap<i64, f64> = latest
-            .iter()
-            .filter_map(|row| Some((*places.get(&key(&row.metric, &row.labels))?, row.value)))
-            .collect();
-        let data_types: HashMap<i64, DataType> = latest
-            .iter()
-            .filter_map(|row| {
-                let place = *places.get(&key(&row.metric, &row.labels))?;
-                Some((place, DataType::parse(&row.data_type)))
-            })
-            .collect();
-        let texts: HashMap<i64, String> = current
-            .into_iter()
-            .filter_map(|row| {
-                let place = *places.get(&key(&row.metric, &row.labels))?;
-                Some((place, row.value?))
-            })
-            .collect();
-        let series: Vec<StoredSeries> = known
-            .iter()
-            .enumerate()
-            .map(|(place, series)| {
-                let place = place as i64;
-                let data_type = data_types.get(&place).copied().unwrap_or(DataType::Text);
-                (
-                    place,
-                    field(&series.metric),
-                    data_type,
-                    series.labels.clone(),
-                )
-            })
-            .collect();
-        Ok(rebuilt_output(&series, &numbers, &texts))
     }
 
     fn newest(

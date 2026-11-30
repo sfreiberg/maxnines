@@ -170,11 +170,6 @@ fn readable(name: &str, value: &Value) -> Option<String> {
     Some(format_value(Unit::Bytes, bytes))
 }
 
-/// How long a collector says something has been running, as its `uptime_secs`.
-fn uptime_of(output: &Value) -> Option<TimeDelta> {
-    TimeDelta::try_seconds(output["uptime_secs"].as_i64()?)
-}
-
 /// How long something has been running, read as a number of seconds.
 fn uptime_said(said: &Said, metric: &str) -> Option<TimeDelta> {
     TimeDelta::try_seconds(said.number(metric, &[])? as i64)
@@ -183,27 +178,17 @@ fn uptime_said(said: &Said, metric: &str) -> Option<TimeDelta> {
 /// How much memory a host's agent is using, and how long the agent has been
 /// running, as it last said.
 async fn own_usage(reader: &Reader<'_>) -> anyhow::Result<(Option<f64>, Option<TimeDelta>)> {
-    if let Some(said) = reader.said(&["agent.memory", "agent.uptime"]).await? {
-        let memory = said.number("agent.memory", &[]);
-        return Ok((memory, uptime_said(&said, "agent.uptime")));
-    }
-    // Until every host says entries, one that hasn't is read from its
-    // collectors' output.
-    let own = reader.output("agent").await?;
-    let memory = own
-        .as_ref()
-        .and_then(|agent| agent["memory_bytes"].as_f64());
-    Ok((memory, own.as_ref().and_then(uptime_of)))
+    let Some(said) = reader.said(&["agent.memory", "agent.uptime"]).await? else {
+        return Ok((None, None));
+    };
+    let memory = said.number("agent.memory", &[]);
+    Ok((memory, uptime_said(&said, "agent.uptime")))
 }
 
 /// How long a host has been up, as it last said.
 async fn uptime(reader: &Reader<'_>) -> anyhow::Result<Option<TimeDelta>> {
-    if let Some(said) = reader.said(&["host.uptime"]).await? {
-        return Ok(uptime_said(&said, "host.uptime"));
-    }
-    // Until every host says entries, one that hasn't is read from its
-    // collectors' output.
-    Ok(reader.output("host").await?.as_ref().and_then(uptime_of))
+    let said = reader.said(&["host.uptime"]).await?;
+    Ok(said.and_then(|said| uptime_said(&said, "host.uptime")))
 }
 
 pub fn format_uptime(uptime: TimeDelta) -> String {

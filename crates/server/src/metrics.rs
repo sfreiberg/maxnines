@@ -303,23 +303,14 @@ pub struct Described {
     pub noun: &'static str,
     /// The metric that holds the word, as text, for each series this one has.
     pub state_metric: &'static str,
-    /// Where an item's state is in what its collector sent, and the number that
-    /// says it's working. Both go with collectors' output.
-    pub state: &'static str,
-    pub working: &'static str,
 }
 
 /// How a metric's series describe themselves, for the few that do.
 pub fn described(metric: &Metric) -> Option<Described> {
-    let described = |noun, state_metric, working| Described {
-        noun,
-        state_metric,
-        state: "state",
-        working,
-    };
+    let described = |noun, state_metric| Described { noun, state_metric };
     match metric.name.as_str() {
-        "service.running" => Some(described("Service", "service.state", "running")),
-        "container.up" => Some(described("Container", "container.state", "up")),
+        "service.running" => Some(described("Service", "service.state")),
+        "container.up" => Some(described("Container", "container.state")),
         _ => None,
     }
 }
@@ -343,21 +334,6 @@ impl Described {
             return None;
         };
         let state = crate::alerting::clean(state);
-        (!state.trim().is_empty()).then(|| state.chars().take(MAX_STATE_CHARS).collect())
-    }
-
-    /// The state of the item called `series` in what the collector last sent,
-    /// unless it's working by now. It goes with collectors' output.
-    pub fn state_of(&self, output: &Value, series: &str) -> Option<String> {
-        let item = output.as_array()?.iter().find(|item| {
-            item["name"]
-                .as_str()
-                .is_some_and(|name| crate::alerting::clean(name) == series)
-        })?;
-        if item[self.working].as_u64() == Some(1) {
-            return None;
-        }
-        let state = crate::alerting::clean(item[self.state].as_str()?);
         (!state.trim().is_empty()).then(|| state.chars().take(MAX_STATE_CHARS).collect())
     }
 }
@@ -3187,22 +3163,6 @@ impl Metrics {
             .context("reading metrics")?
     }
 
-    /// What one of an agent's collectors last sent.
-    pub async fn latest_output(
-        &self,
-        host_id: &str,
-        collector: &str,
-        now: Timestamp,
-    ) -> Result<Option<Value>> {
-        let reader = self.reader.clone();
-        let (host_id, collector) = (host_id.to_string(), collector.to_string());
-        tokio::task::spawn_blocking(move || {
-            reader.latest_output(&host_id, &collector, now - CURRENT_WINDOW, now + CLOCK_SKEW)
-        })
-        .await
-        .context("reading metrics")?
-    }
-
     pub async fn calculate(&self, query: CalculationQuery) -> Result<SeriesResult> {
         let reader = self.reader.clone();
         tokio::task::spawn_blocking(move || reader.calculate(&query)).await?
@@ -3342,42 +3302,10 @@ mod tests {
     const DAY: TimeDelta = TimeDelta::days(1);
 
     #[test]
-    fn a_service_or_container_that_is_down_says_what_state_it_is_in() {
-        let described_of = |name: &str| find(name).and_then(|metric| described(&metric));
-        let services = described_of("service.running").unwrap();
-        assert_eq!(services.noun, "Service");
-        let output = serde_json::json!([
-            { "name": "nginx.service", "running": 0, "state": "failed" },
-            { "name": "sshd.service", "running": 1, "state": "active" },
-            { "name": "bad.service", "running": 0, "state": "fail\ned\u{7}" },
-            { "name": "quiet.service", "running": 0 },
-            { "name": "long.service", "running": 0, "state": "x".repeat(500) },
-        ]);
-        let state = |series: &str| services.state_of(&output, series);
-        assert_eq!(state("nginx.service").as_deref(), Some("failed"));
-        // One that's working by now has nothing to say, and nor has one unheard of.
-        assert_eq!(state("sshd.service"), None);
-        assert_eq!(state("other.service"), None);
-        assert_eq!(state("quiet.service"), None);
-        // An agent chooses the word, so it loses what could forge a line.
-        assert_eq!(state("bad.service").as_deref(), Some("failed"));
-        assert_eq!(state("long.service").map(|state| state.len()), Some(60));
-        assert_eq!(services.state_of(&Value::Null, "nginx.service"), None);
-
-        let containers = described_of("container.up").unwrap();
-        let output = serde_json::json!([{ "name": "web", "up": 0, "state": "exited" }]);
-        assert_eq!(containers.noun, "Container");
-        assert_eq!(
-            containers.state_of(&output, "web").as_deref(),
-            Some("exited")
-        );
-        assert!(described_of("cpu.usage").is_none());
-    }
-
-    #[test]
     fn the_state_a_host_said_as_text_is_the_word_for_what_is_not_working() {
         let services = find("service.running").and_then(|metric| described(&metric));
         let services = services.unwrap();
+        assert_eq!(services.noun, "Service");
         assert_eq!(services.state_metric, "service.state");
         assert!(find(services.state_metric).is_some());
         let read = |metric: &str, service: &str, value: CurrentValue| Current {
@@ -3425,8 +3353,15 @@ mod tests {
         assert_eq!(services.state_said("service.running", &[], "x"), None);
 
         let containers = find("container.up").and_then(|metric| described(&metric));
-        assert_eq!(containers.unwrap().state_metric, "container.state");
+        let containers = containers.unwrap();
+        assert_eq!(containers.noun, "Container");
+        assert_eq!(containers.state_metric, "container.state");
         assert!(find("container.state").is_some());
+        assert!(
+            find("cpu.usage")
+                .and_then(|metric| described(&metric))
+                .is_none()
+        );
     }
 
     #[test]

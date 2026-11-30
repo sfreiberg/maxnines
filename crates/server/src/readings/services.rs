@@ -5,7 +5,6 @@ use anyhow::Result;
 use maxnines_collectors::descriptions::SERVICE;
 use maxnines_protocol::descriptions::names_of;
 use serde::Serialize;
-use serde_json::Value;
 
 use super::{Reader, Said};
 
@@ -19,18 +18,6 @@ pub struct WatchedService {
 }
 
 impl WatchedService {
-    fn of(service: &Value) -> Option<Self> {
-        let running = service["running"].as_u64() == Some(1);
-        Some(Self {
-            name: service["name"].as_str()?.to_string(),
-            running,
-            state: service["state"]
-                .as_str()
-                .filter(|_| !running)
-                .map(String::from),
-        })
-    }
-
     /// From what was last read of each service's metrics. A service is a series
     /// of them, and one that couldn't be asked about says why in place of its
     /// state.
@@ -49,18 +36,10 @@ impl WatchedService {
         services.map(service).collect()
     }
 
-    /// Each service a host was last asked about: in order of name, or in its
-    /// collector's order.
+    /// Each service a host was last asked about, in order of name.
     pub async fn load(reader: &Reader<'_>) -> Result<Vec<Self>> {
-        if let Some(said) = reader.said(&SERVICE_METRICS).await? {
-            return Ok(Self::said(&said));
-        }
-        // Until every host says entries, one that hasn't is read from its
-        // collectors' output.
-        Ok(match reader.output("services").await? {
-            Some(Value::Array(items)) => items.iter().filter_map(Self::of).collect(),
-            _ => Vec::new(),
-        })
+        let said = reader.said(&SERVICE_METRICS).await?;
+        Ok(said.as_ref().map(Self::said).unwrap_or_default())
     }
 }
 
@@ -77,14 +56,6 @@ pub struct FailedServices {
 }
 
 impl FailedServices {
-    /// From the system collector's newest reading, which only counts them on systems
-    /// that have such a state, so on others there's nothing to say.
-    pub fn of(output: &Value) -> Option<Self> {
-        let count = output["failed_services"].as_f64()? as u64;
-        let listed = output["failed_service_names"].as_str().unwrap_or_default();
-        Some(Self::listed(count, listed))
-    }
-
     /// From what was last read of how many there are and which. A system with no
     /// such state has nothing for either.
     fn said(said: &Said) -> Option<Self> {
@@ -119,13 +90,8 @@ impl FailedServices {
 
     pub async fn load(reader: &Reader<'_>) -> Result<Option<Self>> {
         let metrics = [FAILED_SERVICES, FAILED_SERVICE_NAMES];
-        if let Some(said) = reader.said(&metrics).await? {
-            return Ok(Self::said(&said));
-        }
-        // Until every host says entries, one that hasn't is read from its
-        // collectors' output.
-        let output = reader.output("system").await?;
-        Ok(output.as_ref().and_then(Self::of))
+        let said = reader.said(&metrics).await?;
+        Ok(said.as_ref().and_then(Self::said))
     }
 }
 
@@ -134,16 +100,11 @@ const FAILED_SERVICE_NAMES: &str = "system.failed_service_names";
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     #[test]
     fn failed_services_are_named_with_how_many_went_unnamed() {
-        let failed = |count: u64, names: &str| {
-            let output = json!({ "failed_services": count, "failed_service_names": names });
-            FailedServices::of(&output).unwrap()
-        };
+        let failed = FailedServices::listed;
         let named = failed(2, "backup.timer, nginx.service");
         assert_eq!(named.names, ["backup.timer", "nginx.service"]);
         assert_eq!(named.unnamed, 0);
@@ -159,8 +120,5 @@ mod tests {
         let none = failed(0, "");
         assert!(none.names.is_empty());
         assert_eq!(none.count, 0);
-
-        // Systems with no such state don't count them.
-        assert_eq!(FailedServices::of(&json!({ "processes": 3 })), None);
     }
 }

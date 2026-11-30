@@ -1288,16 +1288,6 @@ impl MetricsReader for FailingReader {
         Ok(Vec::new())
     }
 
-    fn latest_output(
-        &self,
-        _host_id: &str,
-        _collector: &str,
-        _since: Timestamp,
-        _until: Timestamp,
-    ) -> anyhow::Result<Option<Value>> {
-        Ok(None)
-    }
-
     fn newest(
         &self,
         _metric: &crate::metrics::Metric,

@@ -4,9 +4,8 @@ use anyhow::Result;
 use maxnines_collectors::descriptions::UPDATES;
 use maxnines_protocol::descriptions::names_of;
 use serde::Serialize;
-use serde_json::Value;
 
-use super::{Reader, Said, text};
+use super::{Reader, Said};
 
 /// Whether a host is up to date, from the updates collector's newest reading.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -30,26 +29,6 @@ pub struct Updates {
 }
 
 impl Updates {
-    pub fn of(output: &Value) -> Option<Self> {
-        if !output.is_object() {
-            return None;
-        }
-        // The numbers are all from the newest reading, which always has one.
-        let count = |name: &str| output[name].as_f64().map(|count| count as u64);
-        Some(Self {
-            manager: text(output, "manager"),
-            pending: count("pending"),
-            security: count("security"),
-            vulnerable: count("vulnerable"),
-            reboot_required: output["reboot_required"]
-                .as_f64()
-                .map(|reboot| reboot >= 1.0),
-            lists_age_secs: count("lists_age_secs"),
-            problem: text(output, "problem"),
-            note: text(output, "note"),
-        })
-    }
-
     /// From what was last read of each of its metrics. Every package manager
     /// says how many updates are waiting, so why that couldn't be counted is why
     /// nothing could be asked. A number that couldn't be counted alone has none.
@@ -68,13 +47,8 @@ impl Updates {
     }
 
     pub async fn load(reader: &Reader<'_>) -> Result<Option<Self>> {
-        if let Some(said) = reader.said(&UPDATES_METRICS).await? {
-            return Ok(Some(Self::said(&said)));
-        }
-        // Until every host says entries, one that hasn't is read from its
-        // collectors' output.
-        let output = reader.output("updates").await?;
-        Ok(output.as_ref().and_then(Self::of))
+        let said = reader.said(&UPDATES_METRICS).await?;
+        Ok(said.as_ref().map(Self::said))
     }
 }
 

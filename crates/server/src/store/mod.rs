@@ -21,7 +21,6 @@ use anyhow::Result;
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use maxnines_protocol::entries::{Entry, Reading};
 use serde::Serialize;
-use serde_json::Value;
 use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::sync::oneshot;
 use tracing::{error, warn};
@@ -136,17 +135,6 @@ pub trait MetricsReader: Send + Sync {
     /// read from entries is current however old it is, so whoever asks what's
     /// newest has to know which it was given.
     fn said_as_entries(&self, metric: &Metric) -> Result<bool>;
-
-    /// What one of an agent's collectors last sent between two times, including
-    /// text like an error. It's an object, or a list for what repeats. Nothing is
-    /// `None`, and so is a collector the store doesn't know.
-    fn latest_output(
-        &self,
-        host_id: &str,
-        collector: &str,
-        since: Timestamp,
-        until: Timestamp,
-    ) -> Result<Option<Value>>;
 
     /// The newest value of each series of a metric, across every agent, between
     /// two times. Values that aren't usable numbers are skipped. What was said as
@@ -783,16 +771,6 @@ pub mod testing {
 
         fn last_samples(&self, _since: Timestamp, _until: Timestamp) -> Result<Vec<LastSample>> {
             Ok(Vec::new())
-        }
-
-        fn latest_output(
-            &self,
-            _host_id: &str,
-            _collector: &str,
-            _since: Timestamp,
-            _until: Timestamp,
-        ) -> Result<Option<Value>> {
-            Ok(None)
         }
 
         fn newest(

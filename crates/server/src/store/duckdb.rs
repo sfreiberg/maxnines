@@ -2,7 +2,7 @@ mod entries;
 mod entry_reads;
 mod entry_upkeep;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -10,14 +10,13 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use duckdb::types::{TimeUnit, ToSqlOutput, Value as SqlValue};
 use duckdb::{Config, Connection, Transaction, params};
-use serde_json::Value;
 
 use super::entries::counted_together;
 use super::rollups::{
     EXPIRE_EVERY, FIVE_MINUTES, HOUR, RATE_LEAD, Retention, Tier, full_resolution_cutoff, is_due,
     kept_since, tier_for,
 };
-use super::shared::{DataType, ENTRY_LABEL, StoredSeries, rebuilt_output};
+use super::shared::ENTRY_LABEL;
 use super::{
     CollectorStats, Current, LatestPoint, LatestQuery, MetricsReader, NewSample, PointsQuery,
     Store, StoreStats, StoredMetric, StoredPoints, can_store,
@@ -1139,98 +1138,6 @@ impl MetricsReader for DuckDbReader {
             .into_iter()
             .map(|(host_id, time)| LastSample { host_id, time })
             .collect())
-    }
-
-    fn latest_output(
-        &self,
-        host_id: &str,
-        collector: &str,
-        since: Timestamp,
-        until: Timestamp,
-    ) -> Result<Option<Value>> {
-        let connection = self.connection()?;
-        let Some(host) = host_number(&connection, host_id)? else {
-            return Ok(None);
-        };
-
-        // Numbers and texts are read in one transaction, so a sample written meanwhile
-        // is seen whole or not at all: never its texts beside the numbers before it.
-        let reading = connection.unchecked_transaction()?;
-        let mut statement = reading.prepare(
-            "SELECT se.id, m.name, m.data_type, l.name, l.value
-             FROM series se
-             JOIN metrics m ON m.id = se.metric_id
-             JOIN collectors c ON c.id = m.collector_id
-             LEFT JOIN series_labels l ON l.series_id = se.id
-             WHERE se.host_number = ? AND c.name = ?
-             ORDER BY se.id",
-        )?;
-        let rows = statement.query_map(params![host, collector], |row| {
-            let label: Option<(String, String)> = match (row.get(3)?, row.get(4)?) {
-                (Some(name), Some(value)) => Some((name, value)),
-                _ => None,
-            };
-            let data_type: String = row.get(2)?;
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                DataType::parse(&data_type),
-                label,
-            ))
-        })?;
-        // A row for each of a series' labels, in order of series, gathered into one.
-        let mut series: Vec<StoredSeries> = Vec::new();
-        for row in rows {
-            let (id, field, data_type, label) = row?;
-            if series.last().is_none_or(|(last, ..)| *last != id) {
-                series.push((id, field, data_type, BTreeMap::new()));
-            }
-            if let (Some((name, value)), Some((.., labels))) = (label, series.last_mut()) {
-                labels.insert(name, value);
-            }
-        }
-        let Some(ids) = series
-            .iter()
-            .map(|(id, ..)| id.to_string())
-            .reduce(|ids, id| format!("{ids}, {id}"))
-        else {
-            return Ok(None);
-        };
-
-        // Series numbers come from the database itself.
-        let mut statement = reading.prepare(&format!(
-            "WITH chosen AS (
-                 SELECT time, series_id, value FROM all_samples
-                 WHERE series_id IN ({ids})
-                   AND time >= $1::TIMESTAMP AND time <= $2::TIMESTAMP
-             )
-             SELECT series_id, value FROM chosen
-             WHERE time = (SELECT max(time) FROM chosen)"
-        ))?;
-        let rows = statement.query_map([timestamp(since), timestamp(until)], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?))
-        })?;
-        let numbers: HashMap<i64, f64> = rows.collect::<Result<_, _>>()?;
-
-        let mut statement = reading.prepare(&format!(
-            "SELECT series_id, arg_max_null(value, time) FROM texts
-             WHERE series_id IN ({ids}) AND time <= $1::TIMESTAMP
-             GROUP BY series_id"
-        ))?;
-        let rows = statement.query_map([timestamp(until)], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
-        })?;
-        let mut texts = HashMap::new();
-        for row in rows {
-            let (id, text) = row?;
-            if let Some(text) = text {
-                texts.insert(id, text);
-            }
-        }
-        if numbers.is_empty() {
-            return Ok(None);
-        }
-        Ok(rebuilt_output(&series, &numbers, &texts))
     }
 
     fn newest(

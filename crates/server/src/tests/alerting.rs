@@ -168,16 +168,6 @@ impl MetricsReader for Script {
         Ok(Vec::new())
     }
 
-    fn latest_output(
-        &self,
-        _host_id: &str,
-        _collector: &str,
-        _since: Timestamp,
-        _until: Timestamp,
-    ) -> anyhow::Result<Option<serde_json::Value>> {
-        Ok(None)
-    }
-
     fn newest(
         &self,
         metric: &Metric,

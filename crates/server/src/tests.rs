@@ -4391,16 +4391,6 @@ impl MetricsReader for BrokenReader {
         anyhow::bail!("deliberate test failure with a secret in it");
     }
 
-    fn latest_output(
-        &self,
-        _host_id: &str,
-        _collector: &str,
-        _since: Timestamp,
-        _until: Timestamp,
-    ) -> anyhow::Result<Option<Value>> {
-        anyhow::bail!("deliberate test failure with a secret in it");
-    }
-
     fn newest(
         &self,
         _metric: &crate::metrics::Metric,

@@ -614,16 +614,6 @@ impl MetricsReader for WorkedOutReader {
         self.stored.last_samples(since, until)
     }
 
-    fn latest_output(
-        &self,
-        host_id: &str,
-        collector: &str,
-        since: Timestamp,
-        until: Timestamp,
-    ) -> Result<Option<Value>> {
-        self.stored.latest_output(host_id, collector, since, until)
-    }
-
     fn newest(
         &self,
         metric: &Metric,
