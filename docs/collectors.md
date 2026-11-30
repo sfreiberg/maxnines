@@ -26,7 +26,7 @@ each collector reads, how to turn it on, and every metric it reports:
   [ClickHouse](collectors-clickhouse.md) and [Redis](collectors-redis.md), with what
   they share under [database stats](database-stats.md).
 
-[Checks](checks.md), [check commands](check-commands.md), custom metrics and
+[Checks](checks.md), [check commands](check-commands.md), [custom metrics](custom-metrics.md) and
 [OpenMetrics pages](openmetrics.md) are collectors too, with pages of their own, and
 [templates](templates.md) add metrics on top.
 

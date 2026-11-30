@@ -54,7 +54,7 @@ A plugin says how things are by how it exits:
 | Metric | What it is |
 |---|---|
 | **Check command status** | The status above, as 0 to 3 |
-| **Check command passing** | 1 while it's OK, 0 otherwise, which isn't charted |
+| **Check command passing** | Yes while it's OK, no otherwise |
 | **Check command values** | Its performance data, as below |
 
 The first line a plugin prints says why, such as `RAID CRITICAL - md0 degraded`. Up
@@ -78,6 +78,25 @@ warning and critical levels after the value are left out, as an alert rule sets 
 own. A value of `U`, meaning it couldn't be measured, is skipped, and so is anything
 that isn't a number. Up to 32 values are kept from each run.
 
+## Built-in alert
+
+The **Check commands** template that comes with MaxNines alerts on what each plugin says
+of itself, as the Drives template alerts on what each drive says of itself. A plugin
+judges what it checks with the thresholds it's run with, such as `-w 80 -c 90`, so its
+status is what its thresholds decided:
+
+| Alert | When |
+| --- | --- |
+| **Check command not OK** | A warning while a plugin says warning or unknown, and critical while it says critical, for a minute. Each check command on each host is its own alert |
+
+Turn it off, or change it, on the Templates page as with any template. Alert rules of
+your own can also use **Check command status**, or any of a plugin's values.
+
+MaxNines reads CPU, load, memory, disks and services itself, with limits set in alert
+rules, so plugins such as `check_load` and `check_disk` aren't needed. Check commands
+are for what MaxNines doesn't read itself, such as a vendor's hardware or an
+application's own health check.
+
 ## Writing your own
 
 A check command can be any program, in any language, that:
@@ -96,10 +115,10 @@ Some things to keep in mind:
   and exit with 3, rather than report OK.
 - The first line is shown in MaxNines, so it shouldn't contain a password or anything
   else secret.
-- It can decide what's a warning and what's critical itself, as the examples below do,
-  or always exit with 0 and only report values, leaving the limits to an alert rule on
-  **Check command values**. Limits in an alert rule can be changed in MaxNines without
-  touching the host.
+- It decides what's a warning and what's critical itself, as the examples below do, and
+  the [built-in alert](#built-in-alert) alerts on that. A program that only measures
+  something, and leaves deciding what's wrong to an alert rule, is simpler as a
+  [custom metric](custom-metrics.md), which only prints its value.
 
 ### Examples
 

@@ -34,6 +34,7 @@
 - [Checks](checks.md)
   - [UniFi](unifi.md)
 - [Check commands](check-commands.md)
+- [Custom metrics](custom-metrics.md)
 - [Hosts without an agent](agentless-hosts.md)
 - [Map](map.md)
 - [Installing as an app](app.md)

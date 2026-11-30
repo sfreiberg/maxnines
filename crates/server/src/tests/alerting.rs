@@ -1408,6 +1408,7 @@ async fn every_server_starts_with_rules_for_agents_going_offline_and_disks_filli
     assert_eq!(
         names,
         [
+            "Check command not OK",
             "ClickHouse data lost on a replica",
             "ClickHouse down",
             "ClickHouse memory running out",

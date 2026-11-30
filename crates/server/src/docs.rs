@@ -896,6 +896,7 @@ mod tests {
         ("collectors-php-fpm", &["php_fpm"]),
         ("database-stats", &["database_accounts"]),
         ("unifi", &["unifi"]),
+        ("custom-metrics", &["custom"]),
     ];
 
     /// The pages that list a built-in database template's metrics, each with the
@@ -910,7 +911,7 @@ mod tests {
 
     /// Collectors whose metrics are described elsewhere, without a table of every
     /// metric yet. Move one to `COLLECTOR_PAGES` once its page has one.
-    const NO_METRIC_TABLE_YET: &[&str] = &["checks", "commands", "custom", "openmetrics", "server"];
+    const NO_METRIC_TABLE_YET: &[&str] = &["checks", "commands", "openmetrics", "server"];
 
     /// The metric each row of a page's tables starts with, such as `cpu.usage` in
     /// ``| `cpu.usage` | % | ...``.

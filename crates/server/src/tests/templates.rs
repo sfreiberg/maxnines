@@ -116,6 +116,7 @@ async fn a_new_server_gets_the_host_template_and_its_rules_without_a_notice() {
     assert_eq!(
         keys,
         [
+            "check_commands",
             "clickhouse",
             "drives",
             "host",
