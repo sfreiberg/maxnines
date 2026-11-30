@@ -38,8 +38,15 @@ lists, listed on the [Updates](collectors-updates.md#built-in-alerts) page.
 Each disk alerts on its own. Every alert resolves as soon as its problem is gone,
 without waiting, so a recovery is known at once, and something that keeps failing and
 recovering shows as doing that. A Host offline alert resolves within moments of the
-agent reconnecting, even just after the server restarts. They tell every notification channel, including ones added later, so they start working as soon
-as there's a channel to tell. Until then they show on the Alerts page and the overview.
+agent reconnecting, even just after the server restarts.
+
+While a host is offline, its other rules hold where they were: what it last sent says
+nothing new, so an alert that's open stays open, as a full disk is still full as far as
+anyone knows, and nothing new opens, as Host offline is what's wrong. Both carry on
+from the host's first readings once it's back.
+
+Alerts tell every notification channel, including ones added later, so they start
+working as soon as there's a channel to tell. Until then they show on the Alerts page and the overview.
 
 They're ordinary rules, under **Settings > Alert rules**, that come from a template,
 and an upgrade can bring a new version of them. Changing one makes a copy of your own,

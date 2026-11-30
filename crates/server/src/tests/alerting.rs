@@ -2915,6 +2915,27 @@ async fn a_long_restart_leaves_an_alert_about_a_reporting_host_alone() {
     );
 }
 
+/// An offline host's last readings say nothing new, so a rule about them waits
+/// for it to come back rather than finishing its wait on what it sent before.
+#[tokio::test]
+async fn an_offline_hosts_metric_rules_wait_for_it_to_come_back() {
+    let mut test = Harness::start().await;
+    test.database()
+        .create_alert_rule(&cpu_rule())
+        .await
+        .unwrap();
+    test.cpu(TimeDelta::zero(), 95.0).await;
+    test.cpu(MINUTE, 95.0).await;
+    assert!(test.open().await.is_empty(), "it hasn't been two minutes");
+
+    // Its going is looked at, but what it last sent isn't, however long ago that
+    // started.
+    test.go_offline().await;
+    test.evaluate(MINUTE * 3).await;
+    test.evaluate(MINUTE * 10).await;
+    assert!(test.open().await.is_empty());
+}
+
 #[tokio::test]
 async fn an_offline_agent_is_left_to_the_offline_rule() {
     let mut test = Harness::start().await;
