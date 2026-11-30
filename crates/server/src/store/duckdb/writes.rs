@@ -1,6 +1,5 @@
-//! Entries in DuckDB: each reading in a table of its own kind, and the latest of
-//! every series in one row, under tables named `entry_` until the ones for
-//! collectors' output are gone.
+//! Writing entries to DuckDB: each reading in a table of its own kind, and the
+//! latest of every series in one row.
 
 use std::collections::hash_map::Entry as Slot;
 use std::collections::{HashMap, HashSet};
@@ -21,7 +20,7 @@ use crate::times::Timestamp;
 /// Where a batch's changes to the latest readings wait to be made in one go. It's
 /// the connection's own, as nothing else has a use for it.
 const CREATE_CHANGES_TABLE: &str = "
-    CREATE TEMPORARY TABLE IF NOT EXISTS entry_latest_changes (
+    CREATE TEMPORARY TABLE IF NOT EXISTS latest_changes (
         series_id       BIGINT    NOT NULL,
         time            TIMESTAMP NOT NULL,
         number          DOUBLE,
@@ -94,7 +93,7 @@ impl Rows {
 impl Memory {
     pub(super) fn load(connection: &Connection) -> Result<Self> {
         let mut memory = Self::default();
-        let mut statement = connection.prepare("SELECT id, name, kind FROM entry_metrics")?;
+        let mut statement = connection.prepare("SELECT id, name, kind FROM metrics")?;
         let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, i32>(0)?,
@@ -109,9 +108,8 @@ impl Memory {
         }
 
         let mut values: HashMap<i64, Vec<String>> = HashMap::new();
-        let mut statement = connection.prepare(
-            "SELECT series_id, value FROM entry_series_values ORDER BY series_id, position",
-        )?;
+        let mut statement = connection
+            .prepare("SELECT series_id, value FROM series_values ORDER BY series_id, position")?;
         let rows = statement.query_map([], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -120,8 +118,7 @@ impl Memory {
             values.entry(id).or_default().push(value);
         }
 
-        let mut statement =
-            connection.prepare("SELECT id, metric_id, host_number FROM entry_series")?;
+        let mut statement = connection.prepare("SELECT id, metric_id, host_number FROM series")?;
         let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -138,7 +135,7 @@ impl Memory {
         }
 
         let mut statement = connection.prepare(
-            "SELECT series_id, time, number, previous_time, previous_number FROM entry_latest",
+            "SELECT series_id, time, number, previous_time, previous_number FROM latest",
         )?;
         let rows = statement.query_map([], |row| {
             Ok((
@@ -160,7 +157,7 @@ impl Memory {
         }
 
         let mut statement = connection.prepare(
-            "SELECT series_id, arg_max_null(value, time) FROM entry_texts GROUP BY series_id
+            "SELECT series_id, arg_max_null(value, time) FROM texts GROUP BY series_id
              HAVING arg_max_null(value, time) IS NOT NULL",
         )?;
         let rows = statement.query_map([], |row| {
@@ -366,7 +363,7 @@ fn moment(time: Option<Timestamp>) -> ToSqlOutput<'static> {
 /// Each appender is flushed by hand, because dropping one hides any failure.
 pub(super) fn write_rows(transaction: &Transaction<'_>, rows: &Rows) -> Result<()> {
     if !rows.metrics.is_empty() {
-        let mut appender = transaction.appender("entry_metrics")?;
+        let mut appender = transaction.appender("metrics")?;
         for (id, name, kind) in &rows.metrics {
             appender.append_row(params![id, name, kind.map(Kind::as_str)])?;
         }
@@ -374,26 +371,26 @@ pub(super) fn write_rows(transaction: &Transaction<'_>, rows: &Rows) -> Result<(
     }
     for (metric, kind) in &rows.kinds {
         transaction.execute(
-            "UPDATE entry_metrics SET kind = ? WHERE id = ?",
+            "UPDATE metrics SET kind = ? WHERE id = ?",
             params![kind.as_str(), metric],
         )?;
     }
     if !rows.series.is_empty() {
-        let mut appender = transaction.appender("entry_series")?;
+        let mut appender = transaction.appender("series")?;
         for (id, metric, host) in &rows.series {
             appender.append_row(params![id, metric, host])?;
         }
         appender.flush()?;
     }
     if !rows.values.is_empty() {
-        let mut appender = transaction.appender("entry_series_values")?;
+        let mut appender = transaction.appender("series_values")?;
         for (series, position, value) in &rows.values {
             appender.append_row(params![series, position, value])?;
         }
         appender.flush()?;
     }
     if !rows.numbers.is_empty() {
-        let mut appender = transaction.appender("entry_numbers_recent")?;
+        let mut appender = transaction.appender("numbers_recent")?;
         for (time, metric, series, value) in &rows.numbers {
             let row = [
                 timestamp(*time),
@@ -406,7 +403,7 @@ pub(super) fn write_rows(transaction: &Transaction<'_>, rows: &Rows) -> Result<(
         appender.flush()?;
     }
     if !rows.flags.is_empty() {
-        let mut appender = transaction.appender("entry_flags_recent")?;
+        let mut appender = transaction.appender("flags_recent")?;
         for (time, metric, series, value) in &rows.flags {
             let row = [
                 timestamp(*time),
@@ -419,7 +416,7 @@ pub(super) fn write_rows(transaction: &Transaction<'_>, rows: &Rows) -> Result<(
         appender.flush()?;
     }
     if !rows.texts.is_empty() {
-        let mut appender = transaction.appender("entry_texts")?;
+        let mut appender = transaction.appender("texts")?;
         for (time, series, text) in &rows.texts {
             let value = text
                 .as_deref()
@@ -439,7 +436,7 @@ pub(super) fn write_rows(transaction: &Transaction<'_>, rows: &Rows) -> Result<(
 /// A new series' row is added, and the rest are changed together from a table of
 /// what they are now, as changing them a row at a time is far slower.
 fn write_latest(transaction: &Transaction<'_>, rows: &Rows) -> Result<()> {
-    for (new, table) in [(true, "entry_latest"), (false, "entry_latest_changes")] {
+    for (new, table) in [(true, "latest"), (false, "latest_changes")] {
         let mut wanted = rows.latest.iter().filter(|(_, row)| row.new == new);
         if wanted.clone().next().is_none() {
             continue;
@@ -466,13 +463,13 @@ fn write_latest(transaction: &Transaction<'_>, rows: &Rows) -> Result<()> {
         drop(appender);
         if !new {
             transaction.execute_batch(
-                "UPDATE entry_latest
+                "UPDATE latest
                  SET time = changed.time, number = changed.number, flag = changed.flag,
                      text = changed.text, previous_time = changed.previous_time,
                      previous_number = changed.previous_number
-                 FROM entry_latest_changes changed
-                 WHERE entry_latest.series_id = changed.series_id;
-                 DELETE FROM entry_latest_changes;",
+                 FROM latest_changes changed
+                 WHERE latest.series_id = changed.series_id;
+                 DELETE FROM latest_changes;",
             )?;
         }
     }
@@ -483,31 +480,28 @@ fn write_latest(transaction: &Transaction<'_>, rows: &Rows) -> Result<()> {
 /// another host afterwards.
 pub(super) fn delete_host(transaction: &Transaction<'_>, host: i32) -> Result<()> {
     let tables = [
-        "entry_numbers_recent",
-        "entry_numbers",
-        "entry_flags_recent",
-        "entry_flags",
-        "entry_texts",
-        "entry_latest",
-        "entry_rollups_five_minute",
-        "entry_rollups_hour",
-        "entry_flag_rollups_five_minute",
-        "entry_flag_rollups_hour",
-        "entry_series_values",
+        "numbers_recent",
+        "numbers",
+        "flags_recent",
+        "flags",
+        "texts",
+        "latest",
+        "rollups_five_minute",
+        "rollups_hour",
+        "flag_rollups_five_minute",
+        "flag_rollups_hour",
+        "series_values",
     ];
     for table in tables {
         transaction.execute(
             &format!(
                 "DELETE FROM {table} WHERE series_id IN
-                     (SELECT id FROM entry_series WHERE host_number = ?)"
+                     (SELECT id FROM series WHERE host_number = ?)"
             ),
             params![host],
         )?;
     }
-    transaction.execute(
-        "DELETE FROM entry_series WHERE host_number = ?",
-        params![host],
-    )?;
+    transaction.execute("DELETE FROM series WHERE host_number = ?", params![host])?;
     Ok(())
 }
 
@@ -571,44 +565,44 @@ mod tests {
 
     /// Every table that holds rows of a series.
     const OF_SERIES: [&str; 11] = [
-        "entry_series_values",
-        "entry_numbers_recent",
-        "entry_numbers",
-        "entry_flags_recent",
-        "entry_flags",
-        "entry_texts",
-        "entry_latest",
-        "entry_rollups_five_minute",
-        "entry_rollups_hour",
-        "entry_flag_rollups_five_minute",
-        "entry_flag_rollups_hour",
+        "series_values",
+        "numbers_recent",
+        "numbers",
+        "flags_recent",
+        "flags",
+        "texts",
+        "latest",
+        "rollups_five_minute",
+        "rollups_hour",
+        "flag_rollups_five_minute",
+        "flag_rollups_hour",
     ];
 
     /// How many rows of a host's each table has, by the table's name. Nothing may
     /// ever be left that belongs to no host at all.
     fn rows_of(store: &TestStore, host: &str) -> Vec<(String, i64)> {
         let of_host = format!(
-            "SELECT s.id FROM entry_series s JOIN hosts h ON h.number = s.host_number
+            "SELECT s.id FROM series s JOIN hosts h ON h.number = s.host_number
              WHERE h.host_id = '{host}'"
         );
         let known = format!("SELECT count(*) FROM hosts WHERE host_id = '{host}'");
         let series = format!("SELECT count(*) FROM ({of_host})");
         let mut found = vec![
             ("hosts".to_string(), count(store, &known)),
-            ("entry_series".to_string(), count(store, &series)),
+            ("series".to_string(), count(store, &series)),
         ];
         for table in OF_SERIES {
             let rows = format!("SELECT count(*) FROM {table} WHERE series_id IN ({of_host})");
             found.push((table.to_string(), count(store, &rows)));
             let adrift = format!(
                 "SELECT count(*) FROM {table}
-                 WHERE series_id NOT IN (SELECT id FROM entry_series)"
+                 WHERE series_id NOT IN (SELECT id FROM series)"
             );
             assert_eq!(count(store, &adrift), 0, "{table}");
         }
-        let adrift = "SELECT count(*) FROM entry_series
+        let adrift = "SELECT count(*) FROM series
                       WHERE host_number NOT IN (SELECT number FROM hosts)";
-        assert_eq!(count(store, adrift), 0, "entry_series");
+        assert_eq!(count(store, adrift), 0, "series");
         found
     }
 
@@ -616,7 +610,7 @@ mod tests {
         let mut values: std::collections::HashMap<i64, Vec<String>> = Default::default();
         let positions = rows(
             store,
-            "SELECT series_id, position, value FROM entry_series_values
+            "SELECT series_id, position, value FROM series_values
              ORDER BY series_id, position",
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, usize>(1)?, row.get(2)?)),
         );
@@ -627,9 +621,9 @@ mod tests {
         }
         let series: std::collections::HashMap<i64, (String, String)> = rows(
             store,
-            "SELECT s.id, h.host_id, m.name FROM entry_series s
+            "SELECT s.id, h.host_id, m.name FROM series s
              JOIN hosts h ON h.number = s.host_number
-             JOIN entry_metrics m ON m.id = s.metric_id",
+             JOIN metrics m ON m.id = s.metric_id",
             |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))),
         )
         .into_iter()
@@ -646,22 +640,22 @@ mod tests {
         let mut held = HeldEntries {
             kinds: rows(
                 store,
-                "SELECT name, kind FROM entry_metrics WHERE kind IS NOT NULL",
+                "SELECT name, kind FROM metrics WHERE kind IS NOT NULL",
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ),
             ..HeldEntries::default()
         };
         // Each reading says its metric as well as its series, and they agree.
-        for table in ["entry_all_numbers", "entry_all_flags"] {
+        for table in ["all_numbers", "all_flags"] {
             let sql = format!(
-                "SELECT count(*) FROM {table} r JOIN entry_series s ON s.id = r.series_id
+                "SELECT count(*) FROM {table} r JOIN series s ON s.id = r.series_id
                  WHERE s.metric_id <> r.metric_id"
             );
             assert_eq!(count(store, &sql), 0, "{table}");
         }
         let numbers = rows(
             store,
-            "SELECT series_id, epoch_ms(time), value FROM entry_all_numbers",
+            "SELECT series_id, epoch_ms(time), value FROM all_numbers",
             |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, f64>(2)?)),
         );
         for (id, time_ms, value) in numbers {
@@ -670,7 +664,7 @@ mod tests {
         }
         let flags = rows(
             store,
-            "SELECT series_id, epoch_ms(time), value FROM entry_all_flags",
+            "SELECT series_id, epoch_ms(time), value FROM all_flags",
             |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, bool>(2)?)),
         );
         for (id, time_ms, value) in flags {
@@ -679,7 +673,7 @@ mod tests {
         }
         let texts = rows(
             store,
-            "SELECT series_id, epoch_ms(time), value FROM entry_texts",
+            "SELECT series_id, epoch_ms(time), value FROM texts",
             |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, Option<String>>(2)?)),
         );
         for (id, time_ms, value) in texts {
@@ -691,7 +685,7 @@ mod tests {
             store,
             "SELECT series_id, epoch_ms(time), number, flag, text,
                     epoch_ms(previous_time), previous_number
-             FROM entry_latest",
+             FROM latest",
             |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -723,7 +717,7 @@ mod tests {
                 previous: previous_ms.zip(previous),
             });
         }
-        let waiting = count(store, "SELECT count(*) FROM entry_latest_changes");
+        let waiting = count(store, "SELECT count(*) FROM latest_changes");
         assert_eq!(waiting, 0, "every change was made");
         held
     }
@@ -733,7 +727,7 @@ mod tests {
         let mut store = in_memory();
         store
             .connection
-            .execute_batch("DROP VIEW entry_all_flags; DROP TABLE entry_flags_recent")
+            .execute_batch("DROP VIEW all_flags; DROP TABLE flags_recent")
             .unwrap();
 
         let entries = vec![
@@ -747,7 +741,7 @@ mod tests {
         assert!(names.entries.metrics.is_empty());
         assert!(names.entries.series.is_empty());
         assert!(names.entries.latest.is_empty());
-        assert_eq!(count(&store, "SELECT count(*) FROM entry_all_numbers"), 0);
+        assert_eq!(count(&store, "SELECT count(*) FROM all_numbers"), 0);
     }
 
     /// Finished hours leave the tables new readings land in for the sorted ones, a
@@ -771,17 +765,17 @@ mod tests {
 
         let now = crate::times::now();
         let mut pieces = 0;
-        while super::super::entry_upkeep::sort_next(&mut store.connection, now, 2).unwrap() {
+        while super::super::upkeep::sort_next(&mut store.connection, now, 2).unwrap() {
             pieces += 1;
         }
 
         // Two series of numbers and two of yes-or-nos, each a piece.
         assert_eq!(pieces, 4);
-        let recent = "SELECT count(*) FROM entry_numbers_recent";
+        let recent = "SELECT count(*) FROM numbers_recent";
         assert_eq!(count(&store, recent), 1);
-        let recent = "SELECT count(*) FROM entry_flags_recent";
+        let recent = "SELECT count(*) FROM flags_recent";
         assert_eq!(count(&store, recent), 0);
-        for table in ["entry_numbers", "entry_flags"] {
+        for table in ["numbers", "flags"] {
             let sorted = rows(
                 &store,
                 &format!("SELECT series_id, epoch_ms(time) FROM {table}"),
@@ -872,15 +866,15 @@ mod tests {
 
         assert_eq!(held(&store), kept);
         for table in [
-            "entry_all_numbers",
-            "entry_all_flags",
-            "entry_texts",
-            "entry_latest",
-            "entry_series_values",
+            "all_numbers",
+            "all_flags",
+            "texts",
+            "latest",
+            "series_values",
         ] {
             let sql = format!(
                 "SELECT count(*) FROM {table}
-                 WHERE series_id NOT IN (SELECT id FROM entry_series)"
+                 WHERE series_id NOT IN (SELECT id FROM series)"
             );
             assert_eq!(count(&store, &sql), 0, "{table}");
         }
@@ -926,11 +920,11 @@ mod tests {
         let newcomer = || vec![entry("memory.usage", &[], 2000, number("40"))];
 
         // Adding a metric and loading what's remembered both need this table.
-        let hide = "ALTER TABLE entry_metrics RENAME TO entry_metrics_away";
+        let hide = "ALTER TABLE metrics RENAME TO metrics_away";
         store.connection.execute_batch(hide).unwrap();
         assert!(store.write(&[said("a", 2000, newcomer())]).is_err());
         assert!(store.names.is_none());
-        let restore = "ALTER TABLE entry_metrics_away RENAME TO entry_metrics";
+        let restore = "ALTER TABLE metrics_away RENAME TO metrics";
         store.connection.execute_batch(restore).unwrap();
 
         say(&mut store, "a", newcomer());
@@ -976,7 +970,7 @@ mod tests {
         let counted = |connection: &Connection, sql: &str| -> i64 {
             connection.query_row(sql, [], |row| row.get(0)).unwrap()
         };
-        assert_eq!(counted(&reading, "SELECT count(*) FROM entry_series"), 2);
+        assert_eq!(counted(&reading, "SELECT count(*) FROM series"), 2);
 
         store.delete_host("gone").unwrap();
         say(&mut store, "new", usage(2000));
@@ -987,7 +981,7 @@ mod tests {
             2,
             "the number is used again"
         );
-        let of_gone = "SELECT count(*) FROM entry_series s JOIN hosts h ON h.number = s.host_number
+        let of_gone = "SELECT count(*) FROM series s JOIN hosts h ON h.number = s.host_number
                        WHERE h.host_id = 'gone'";
         assert_eq!(
             counted(&reading, of_gone),
@@ -996,7 +990,7 @@ mod tests {
         );
         reading.execute_batch("COMMIT").unwrap();
         say(&mut store, "new", usage(3000));
-        let stored = "SELECT count(*) FROM entry_all_numbers";
+        let stored = "SELECT count(*) FROM all_numbers";
         assert_eq!(counted(&store.connection, stored), 3);
     }
 
@@ -1010,19 +1004,19 @@ mod tests {
         store
             .connection
             .execute_batch(
-                "INSERT INTO entry_metrics VALUES (1, 'cpu.usage', 'float');
+                "INSERT INTO metrics VALUES (1, 'cpu.usage', 'float');
                  INSERT INTO hosts VALUES (1, 'host-1');
-                 INSERT INTO entry_series VALUES (1, 1, 1);
-                 INSERT INTO entry_latest VALUES (1, TIMESTAMP '1970-01-01', 1, NULL, NULL, NULL, NULL);",
+                 INSERT INTO series VALUES (1, 1, 1);
+                 INSERT INTO latest VALUES (1, TIMESTAMP '1970-01-01', 1, NULL, NULL, NULL, NULL);",
             )
             .unwrap();
         drop(store);
 
         let mut store = DuckDbStore::open(&path, "1GB", Retention::default()).unwrap();
         for repeat in [
-            "INSERT INTO entry_metrics VALUES (1, 'memory.usage', 'float')",
+            "INSERT INTO metrics VALUES (1, 'memory.usage', 'float')",
             "INSERT INTO hosts VALUES (1, 'host-2')",
-            "INSERT INTO entry_series VALUES (1, 1, 2)",
+            "INSERT INTO series VALUES (1, 1, 2)",
         ] {
             assert!(store.connection.execute_batch(repeat).is_err(), "{repeat}");
         }
@@ -1036,7 +1030,7 @@ mod tests {
         say(&mut store, "host-2", usage());
 
         assert_eq!(count(&store, "SELECT count(*) FROM hosts"), 2);
-        assert_eq!(count(&store, "SELECT count(*) FROM entry_series"), 4);
+        assert_eq!(count(&store, "SELECT count(*) FROM series"), 4);
         assert_eq!(held(&store).numbers.len(), 4);
     }
 
@@ -1051,21 +1045,17 @@ mod tests {
         say(&mut store, "a", usage(now + HOUR * 24));
         say(&mut store, "a", usage(hours_ago(3)));
         let sort_all = |store: &mut TestStore| {
-            while super::super::entry_upkeep::sort_next(&mut store.connection, now, 1000).unwrap() {
-            }
+            while super::super::upkeep::sort_next(&mut store.connection, now, 1000).unwrap() {}
         };
 
         sort_all(&mut store);
-        assert_eq!(
-            count(&store, "SELECT count(*) FROM entry_numbers_recent"),
-            2
-        );
-        assert_eq!(count(&store, "SELECT count(*) FROM entry_numbers"), 1);
+        assert_eq!(count(&store, "SELECT count(*) FROM numbers_recent"), 2);
+        assert_eq!(count(&store, "SELECT count(*) FROM numbers"), 1);
 
         // An agent coming back with readings it kept while it was away.
         say(&mut store, "a", usage(hours_ago(3) + MINUTE));
         sort_all(&mut store);
-        assert_eq!(count(&store, "SELECT count(*) FROM entry_numbers"), 2);
+        assert_eq!(count(&store, "SELECT count(*) FROM numbers"), 2);
         assert_eq!(held(&store).numbers.len(), 4);
     }
 
@@ -1080,19 +1070,16 @@ mod tests {
         store
             .connection
             .execute_batch(
-                "DROP VIEW entry_all_numbers; DROP TABLE entry_numbers;
-                 CREATE TABLE entry_numbers (time TIMESTAMP, metric_id INTEGER,
+                "DROP VIEW all_numbers; DROP TABLE numbers;
+                 CREATE TABLE numbers (time TIMESTAMP, metric_id INTEGER,
                                              series_id BIGINT, value DOUBLE CHECK (value > 5));
-                 CREATE VIEW entry_all_numbers AS
-                     SELECT * FROM entry_numbers UNION ALL SELECT * FROM entry_numbers_recent;",
+                 CREATE VIEW all_numbers AS
+                     SELECT * FROM numbers UNION ALL SELECT * FROM numbers_recent;",
             )
             .unwrap();
 
         assert!(store.tidy(crate::times::now()).is_err());
 
-        assert_eq!(
-            count(&store, "SELECT count(*) FROM entry_numbers_recent"),
-            1
-        );
+        assert_eq!(count(&store, "SELECT count(*) FROM numbers_recent"), 1);
     }
 }

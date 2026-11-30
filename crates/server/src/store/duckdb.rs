@@ -1,8 +1,8 @@
-mod entries;
-mod entry_reads;
-mod entry_upkeep;
+mod reads;
+mod upkeep;
+mod writes;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -11,23 +11,17 @@ use chrono::{DateTime, TimeDelta, Utc};
 use duckdb::types::{TimeUnit, ToSqlOutput, Value as SqlValue};
 use duckdb::{Config, Connection, Transaction, params};
 
-use super::entries::counted_together;
-use super::rollups::{
-    EXPIRE_EVERY, FIVE_MINUTES, HOUR, RATE_LEAD, Retention, Tier, full_resolution_cutoff, is_due,
-    kept_since, tier_for,
-};
-use super::shared::ENTRY_LABEL;
+use super::rollups::{EXPIRE_EVERY, Retention, tier_for};
 use super::{
-    CollectorStats, Current, LatestPoint, LatestQuery, MetricsReader, NewSample, PointsQuery,
-    Store, StoreStats, StoredMetric, StoredPoints, can_store,
+    Current, LatestPoint, LatestQuery, MetricsReader, NewSample, PointsQuery, Store, StoreStats,
+    StoredMetric, StoredPoints, can_store,
 };
-use crate::calculations::{Calculation, CalculationQuery, SMALLEST_STEP, numbered};
+use crate::calculations::{CalculationQuery, SMALLEST_STEP, numbered};
 use crate::catalog::{Catalog, SharedCatalog};
 use crate::metrics::{
-    Labelled, LastSample, Metric, NewestReading, Point, Reading, Series, SeriesQuery, SeriesResult,
-    Source, Trend,
+    LastSample, Metric, NewestReading, Point, Series, SeriesQuery, SeriesResult, Trend,
 };
-use crate::times::{self, Timestamp, hour_of};
+use crate::times::{self, Timestamp};
 
 /// A schema change. SeaORM doesn't support DuckDB, so this mirrors how its
 /// migrations work: each one runs once, in order, and is recorded.
@@ -61,8 +55,8 @@ const MAX_TIDY_ROWS: i64 = 250_000;
 #[derive(Default)]
 struct Names {
     hosts: HashMap<String, i32>,
-    /// The metrics and series of what's said as entries.
-    entries: entries::Memory,
+    /// The metrics and series there are.
+    entries: writes::Memory,
 }
 
 impl Names {
@@ -73,7 +67,7 @@ impl Names {
             let (id, host_id): (i32, String) = row?;
             names.hosts.insert(host_id, id);
         }
-        names.entries = entries::Memory::load(connection)?;
+        names.entries = writes::Memory::load(connection)?;
         Ok(names)
     }
 }
@@ -82,7 +76,7 @@ impl Names {
 #[derive(Default)]
 struct Rows {
     hosts: Vec<(i32, String)>,
-    entries: entries::Rows,
+    entries: writes::Rows,
 }
 
 impl Names {
@@ -151,7 +145,7 @@ fn write_rows(transaction: &Transaction<'_>, rows: &Rows) -> Result<()> {
         }
         appender.flush()?;
     }
-    entries::write_rows(transaction, &rows.entries)
+    writes::write_rows(transaction, &rows.entries)
 }
 
 pub struct DuckDbStore {
@@ -161,16 +155,12 @@ pub struct DuckDbStore {
     /// the rolled-back write added, which would leave samples pointing nowhere.
     names: Option<Names>,
     retention: Retention,
-    /// How far each metric is rolled up, as kept in `rollup_progress`.
-    progress: HashMap<String, Timestamp>,
-    /// Hours to roll up again, as kept in `rollup_redo`.
-    redo: BTreeSet<Timestamp>,
     /// When to next look for old data to delete.
     next_expiry: Timestamp,
-    /// The metrics there are, which are what's rolled up.
+    /// The metrics there are, which say which are running totals.
     catalog: SharedCatalog,
-    /// How far entries are rolled up, which every metric with any is.
-    entry_upkeep: entry_upkeep::Upkeep,
+    /// How far readings are rolled up, which every metric with any is.
+    upkeep: upkeep::Upkeep,
 }
 
 impl DuckDbStore {
@@ -189,88 +179,18 @@ impl DuckDbStore {
 
     fn with_connection(mut connection: Connection, retention: Retention) -> Result<Self> {
         migrate(&mut connection, MIGRATIONS)?;
-        entries::prepare(&connection).context("preparing to store entries")?;
+        writes::prepare(&connection).context("preparing to store readings")?;
         let names = Names::load(&connection).context("loading metric names")?;
-        let mut statement = connection.prepare("SELECT metric, done_until FROM rollup_progress")?;
-        let progress = statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<duckdb::Result<_>>()?;
-        let mut statement = connection.prepare("SELECT hour FROM rollup_redo")?;
-        let redo = statement
-            .query_map([], |row| row.get(0))?
-            .collect::<duckdb::Result<_>>()?;
-        drop(statement);
-        let entry_upkeep = entry_upkeep::Upkeep::load(&connection)
-            .context("loading how far entries are rolled up")?;
+        let upkeep =
+            upkeep::Upkeep::load(&connection).context("loading how far readings are rolled up")?;
         Ok(Self {
             connection,
             names: Some(names),
             retention,
-            progress,
-            redo,
             next_expiry: DateTime::<Utc>::MIN_UTC,
             catalog: SharedCatalog::default(),
-            entry_upkeep,
+            upkeep,
         })
-    }
-
-    /// Moves part of a finished hour into the sorted table, in one transaction, so
-    /// nothing can be lost or seen twice. A piece at a time, so that writes aren't kept
-    /// waiting and a bigger fleet doesn't need more memory. Series are moved in order,
-    /// so each one's rows stay together however many pieces its metric takes.
-    fn tidy_up_to(&mut self, now: Timestamp, max_rows: i64) -> Result<bool> {
-        let found = self.connection.query_row(
-            "SELECT metric_id, date_trunc('hour', time) FROM samples_recent
-             WHERE time < $1::TIMESTAMP LIMIT 1",
-            [timestamp(hour_of(now))],
-            |row| Ok((row.get::<_, i32>(0)?, row.get::<_, Timestamp>(1)?)),
-        );
-        let (metric, hour) = match found {
-            Ok(found) => found,
-            Err(duckdb::Error::QueryReturnedNoRows) => return Ok(false),
-            Err(error) => return Err(error.into()),
-        };
-
-        let chosen = "WHERE metric_id = $1
-                        AND time >= $2::TIMESTAMP AND time < $3::TIMESTAMP";
-        let (rows, first, last): (i64, i64, i64) = self.connection.query_row(
-            &format!(
-                "SELECT count(*), min(series_id), max(series_id) FROM samples_recent {chosen}"
-            ),
-            params![metric, timestamp(hour), timestamp(hour + HOUR)],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        let pieces = (rows + max_rows - 1) / max_rows;
-        let up_to = first + (last - first) / pieces.max(1);
-
-        let piece = format!("{chosen} AND series_id <= $4");
-        let values = params![metric, timestamp(hour), timestamp(hour + HOUR), up_to];
-        // A series can only have one value at a moment, so anything more is a sample
-        // sent twice, which the writer can't catch after a restart. That covers rows
-        // that arrived late for an hour already sorted too.
-        let already_sorted = format!(
-            "SELECT series_id, time FROM samples
-             WHERE metric_id = {metric}
-               AND time >= {hour} AND time < {next_hour}
-               AND series_id BETWEEN {first} AND {up_to}",
-            hour = timestamp_literal(hour),
-            next_hour = timestamp_literal(hour + HOUR),
-        );
-        let transaction = self.connection.transaction()?;
-        transaction.execute(
-            &format!(
-                "INSERT INTO samples
-                 SELECT DISTINCT ON (series_id, time) r.*
-                 FROM samples_recent r
-                 ANTI JOIN ({already_sorted}) sorted USING (series_id, time)
-                 {piece}
-                 ORDER BY series_id, time"
-            ),
-            values,
-        )?;
-        transaction.execute(&format!("DELETE FROM samples_recent {piece}"), values)?;
-        transaction.commit()?;
-        Ok(true)
     }
 
     /// In one transaction, so an agent is either all there or all gone.
@@ -285,22 +205,7 @@ impl DuckDbStore {
             Err(duckdb::Error::QueryReturnedNoRows) => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        for table in ["samples", "samples_recent", "texts", "series_labels"] {
-            transaction.execute(
-                &format!(
-                    "DELETE FROM {table} WHERE series_id IN (SELECT id FROM series WHERE host_number = ?)"
-                ),
-                params![host],
-            )?;
-        }
-        for table in ["rollups_five_minute", "rollups_hour"] {
-            transaction.execute(
-                &format!("DELETE FROM {table} WHERE host_number = ?"),
-                params![host],
-            )?;
-        }
-        transaction.execute("DELETE FROM series WHERE host_number = ?", params![host])?;
-        entries::delete_host(&transaction, host)?;
+        writes::delete_host(&transaction, host)?;
         transaction.execute("DELETE FROM hosts WHERE number = ?", params![host])?;
         transaction.commit()?;
         Ok(())
@@ -317,154 +222,24 @@ impl DuckDbStore {
         for new in samples {
             names.add_sample(new, &mut rows, &catalog)?;
         }
-        let late_entries = self
-            .entry_upkeep
+        let late = self
+            .upkeep
             .late_hours(rows.entries.times(), &self.retention);
         let transaction = self.connection.transaction()?;
         write_rows(&transaction, &rows)?;
-        entry_upkeep::Upkeep::write_late(&transaction, &late_entries)?;
+        upkeep::Upkeep::write_late(&transaction, &late)?;
         transaction.commit()?;
-        self.entry_upkeep.noted(late_entries);
+        self.upkeep.noted(late);
         Ok(())
     }
 
-    /// Every catalog metric is rolled up this far, or `None` if one hasn't started.
-    fn rolled_up_until(&self) -> Option<Timestamp> {
-        self.catalog
-            .get()
-            .all()
-            .iter()
-            .map(|metric| self.progress.get(&metric.name).copied())
-            .min()
-            .flatten()
-    }
-
-    /// Rolls up the next finished hour for every metric that's reached it, in one
-    /// transaction with their progress. Hours without a single sample are skipped
-    /// over, so a gap costs nothing.
-    fn roll_up_next(&mut self, now: Timestamp) -> Result<bool> {
-        // From 1970 while any metric hasn't started.
-        let start = self.rolled_up_until().unwrap_or(DateTime::UNIX_EPOCH);
-        let first: Option<Timestamp> = self
-            .connection
-            .query_row(
-                "SELECT min(time) FROM all_samples WHERE time >= $1::TIMESTAMP",
-                [timestamp(start)],
-                |row| row.get(0),
-            )
-            .context("finding the first sample to roll up")?;
-        let Some(first) = first else {
-            return Ok(false);
-        };
-        let hour = start.max(hour_of(first));
-        if !is_due(hour, now) {
-            return Ok(false);
-        }
-        let catalog = self.catalog.get();
-        let due: Vec<&Arc<Metric>> = catalog
-            .all()
-            .iter()
-            .filter(|metric| {
-                self.progress
-                    .get(&metric.name)
-                    .is_none_or(|done| *done <= hour)
-            })
-            .collect();
-
-        let transaction = self.connection.transaction()?;
-        for metric in &due {
-            roll_up_hour(&transaction, metric, hour)?;
-            transaction.execute(
-                "DELETE FROM rollup_progress WHERE metric = ?",
-                params![metric.name],
-            )?;
-            transaction.execute(
-                "INSERT INTO rollup_progress VALUES (?, ?)",
-                params![metric.name, timestamp(hour + HOUR)],
-            )?;
-        }
-        transaction.commit()?;
-        for metric in due {
-            self.progress.insert(metric.name.clone(), hour + HOUR);
-        }
-        Ok(true)
-    }
-
-    /// Rolls up the earliest hour that got samples after it was rolled up, again.
-    fn redo_next(&mut self) -> Result<bool> {
-        let Some(hour) = self.redo.first().copied() else {
-            return Ok(false);
-        };
-        let catalog = self.catalog.get();
-        let transaction = self.connection.transaction()?;
-        for metric in catalog.all() {
-            if self
-                .progress
-                .get(&metric.name)
-                .is_some_and(|done| *done > hour)
-            {
-                for table in ["rollups_five_minute", "rollups_hour"] {
-                    transaction.execute(
-                        &format!(
-                            "DELETE FROM {table} WHERE metric = $1
-                             AND time >= $2::TIMESTAMP AND time < $3::TIMESTAMP"
-                        ),
-                        params![metric.name, timestamp(hour), timestamp(hour + HOUR)],
-                    )?;
-                }
-                roll_up_hour(&transaction, metric, hour)?;
-            }
-        }
-        transaction.execute("DELETE FROM rollup_redo WHERE hour = ?", [timestamp(hour)])?;
-        transaction.commit()?;
-        self.redo.remove(&hour);
-        Ok(true)
-    }
-
-    /// Deletes what's older than it's kept for, once an hour. Samples go only once
-    /// they're rolled up, and text only once something newer replaced it, as text is
-    /// only saved when it changes.
+    /// Deletes what's older than it's kept for, once an hour.
     fn expire(&mut self, now: Timestamp) -> Result<bool> {
         if now < self.next_expiry {
             return Ok(false);
         }
-        let cutoff = full_resolution_cutoff(
-            now,
-            &self.retention,
-            self.rolled_up_until(),
-            self.redo.first().copied(),
-        );
         let transaction = self.connection.transaction()?;
-        // Nothing is from before 1970, so there's nothing to delete before then.
-        let after_1970 = |cutoff: &Timestamp| *cutoff > DateTime::UNIX_EPOCH;
-        if let Some(cutoff) = cutoff.filter(after_1970) {
-            for table in ["samples", "samples_recent"] {
-                transaction.execute(
-                    &format!("DELETE FROM {table} WHERE time < $1::TIMESTAMP"),
-                    [timestamp(cutoff)],
-                )?;
-            }
-            transaction.execute(
-                "DELETE FROM texts WHERE time < $1::TIMESTAMP
-                 AND (series_id, time) NOT IN (SELECT series_id, max(time) FROM texts GROUP BY series_id)",
-                [timestamp(cutoff)],
-            )?;
-        }
-        let kept = [
-            ("rollups_five_minute", Some(self.retention.five_minute)),
-            ("rollups_hour", self.retention.hour),
-        ];
-        for (table, kept) in kept {
-            let cutoff = kept.and_then(|kept| kept_since(now, kept));
-            if let Some(cutoff) = cutoff.filter(after_1970) {
-                transaction.execute(
-                    &format!("DELETE FROM {table} WHERE time < $1::TIMESTAMP"),
-                    [timestamp(cutoff)],
-                )?;
-            }
-        }
-        self.entry_upkeep
-            .expire(&transaction, now, &self.retention)?;
+        self.upkeep.expire(&transaction, now, &self.retention)?;
         transaction.commit()?;
         self.next_expiry = now + EXPIRE_EVERY;
         Ok(false)
@@ -526,18 +301,12 @@ impl Store for DuckDbStore {
 
     /// Sorting comes first, as it keeps up with what's arriving. Then hours to roll up
     /// again, as charts are wrong until they are, then new hours, then deleting.
-    /// Entries are rolled up on their own, beside collectors' output.
     fn tidy(&mut self, now: Timestamp) -> Result<bool> {
         let catalog = self.catalog.get();
-        Ok(self.tidy_up_to(now, MAX_TIDY_ROWS)?
-            || entry_upkeep::sort_next(&mut self.connection, now, MAX_TIDY_ROWS)?
-            || self.redo_next()?
+        Ok(upkeep::sort_next(&mut self.connection, now, MAX_TIDY_ROWS)?
+            || self.upkeep.redo_next(&mut self.connection, &catalog)?
             || self
-                .entry_upkeep
-                .redo_next(&mut self.connection, &catalog)?
-            || self.roll_up_next(now)?
-            || self
-                .entry_upkeep
+                .upkeep
                 .roll_up_next(&mut self.connection, &catalog, now)?
             || self.expire(now)?)
     }
@@ -583,460 +352,6 @@ impl DuckDbReader {
 /// values that overflow when added up, which fails the whole query.
 const LARGEST_VALUE: &str = "1e300";
 
-/// Which rows a reading of a metric covers. `agent` is `None` for every agent.
-struct Scope {
-    host: Option<i32>,
-    time: String,
-}
-
-/// The number of a stored metric, which is what the sorted samples are found by.
-fn metric_id(connection: &Connection, collector: &str, path: &str) -> Result<Option<i32>> {
-    let found = connection.query_row(
-        "SELECT m.id FROM metrics m JOIN collectors c ON c.id = m.collector_id
-         WHERE c.name = ? AND m.name = ?",
-        params![collector, path.trim_start_matches("$.")],
-        |row| row.get(0),
-    );
-    match found {
-        Ok(id) => Ok(Some(id)),
-        Err(duckdb::Error::QueryReturnedNoRows) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// What a series is called in a result.
-enum Naming<'a> {
-    Fixed(&'a str),
-    Label(&'a str),
-    /// The values of these labels, of those the series has, as
-    /// [`crate::metrics::series_name`] writes them.
-    Labels(&'a [String]),
-}
-
-/// What names a template's series, and the joins that needs: each label's value,
-/// with a backslash before a comma or a backslash, and a comma and a space between
-/// them. A label the series doesn't have is left out, as `concat_ws` skips NULL.
-fn labelled_naming(labels: &[String]) -> (String, String) {
-    if labels.is_empty() {
-        return ("''".to_string(), String::new());
-    }
-    let values: Vec<String> = (0..labels.len())
-        .map(|at| format!(r"replace(replace(l{at}.value, '\', '\\'), ',', '\,')"))
-        .collect();
-    // The names are a template's, which only has ones made of lowercase letters,
-    // digits and underscores.
-    let joins: Vec<String> = labels
-        .iter()
-        .enumerate()
-        .map(|(at, label)| {
-            format!(
-                "LEFT JOIN series_labels l{at} ON l{at}.series_id = se.id AND l{at}.name = '{label}'"
-            )
-        })
-        .collect();
-    (
-        format!("concat_ws(', ', {})", values.join(", ")),
-        joins.join(" "),
-    )
-}
-
-/// One stored metric as rows of `host_id`, `time`, `series` and `v`. Metric and host
-/// numbers and the names here come from the catalog, never from a request or an agent.
-fn stored_values(
-    connection: &Connection,
-    metric: &Metric,
-    path: &str,
-    naming: &Naming<'_>,
-    scope: &Scope,
-) -> Result<String> {
-    let Some(id) = metric_id(connection, &metric.collector, path)? else {
-        // Nothing has reported it yet.
-        return Ok(no_values(scope));
-    };
-    let (name, label) = match naming {
-        Naming::Fixed(name) => (format!("'{name}'"), String::new()),
-        Naming::Label(label) => (
-            "l.value".to_string(),
-            format!("JOIN series_labels l ON l.series_id = se.id AND l.name = '{label}'"),
-        ),
-        Naming::Labels(labels) => labelled_naming(labels),
-    };
-    let host = scope
-        .host
-        .map_or_else(String::new, |host| format!("AND se.host_number = {host}"));
-    Ok(format!(
-        "SELECT h.host_id, s.time, {name} AS series, s.value AS v
-         FROM all_samples s
-         JOIN series se ON se.id = s.series_id
-         JOIN hosts h ON h.number = se.host_number
-         {label}
-         WHERE s.metric_id = {id} {host} AND {time}",
-        time = scope.time,
-    ))
-}
-
-/// No rows at all, in the shape [`stored_values`] gives them. This still takes the
-/// query's parameters.
-fn no_values(scope: &Scope) -> String {
-    format!(
-        "SELECT NULL::VARCHAR AS host_id, NULL::TIMESTAMP AS time,
-                NULL::VARCHAR AS series, NULL::DOUBLE AS v
-         FROM all_samples s WHERE false AND {}",
-        scope.time
-    )
-}
-
-fn reading_values(
-    connection: &Connection,
-    metric: &Metric,
-    reading: Reading,
-    naming: &Naming<'_>,
-    scope: &Scope,
-) -> Result<String> {
-    match reading {
-        Reading::Field(path) | Reading::Rate(path) => {
-            stored_values(connection, metric, path, naming, scope)
-        }
-        Reading::Percent { part, whole } => Ok(format!(
-            "SELECT p.host_id, p.time, p.series, p.v / NULLIF(w.v, 0) * 100 AS v
-             FROM ({}) p JOIN ({}) w USING (host_id, time, series)",
-            stored_values(connection, metric, part, naming, scope)?,
-            stored_values(connection, metric, whole, naming, scope)?,
-        )),
-    }
-}
-
-/// One row per value, as `host_id`, `time`, `series` and `v`.
-fn readings(connection: &Connection, metric: &Metric, scope: &Scope) -> Result<String> {
-    match &metric.source {
-        Source::Fields(fields) => {
-            let selects = fields
-                .iter()
-                .map(|(name, field)| {
-                    // One series by itself has no name, as a template's has none.
-                    let name = if metric.named_by_title() { "" } else { name };
-                    reading_values(connection, metric, *field, &Naming::Fixed(name), scope)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(selects.join(" UNION ALL "))
-        }
-        Source::Items { name, reading } => {
-            let label = Naming::Label(name.trim_start_matches("$."));
-            reading_values(connection, metric, *reading, &label, scope)
-        }
-        Source::Entries(reading) => reading_values(
-            connection,
-            metric,
-            *reading,
-            &Naming::Label(ENTRY_LABEL),
-            scope,
-        ),
-        Source::Labelled(Labelled { field, labels, .. }) => {
-            stored_values(connection, metric, field, &Naming::Labels(labels), scope)
-        }
-        // It isn't in collectors' output.
-        Source::Unsent => Ok(no_values(scope)),
-    }
-}
-
-fn is_rate(source: &Source) -> bool {
-    match source {
-        Source::Fields(fields) => fields
-            .iter()
-            .any(|(_, reading)| matches!(reading, Reading::Rate(_))),
-        Source::Items { reading, .. } | Source::Entries(reading) => {
-            matches!(reading, Reading::Rate(_))
-        }
-        Source::Labelled(labelled) => labelled.total,
-        Source::Unsent => false,
-    }
-}
-
-/// Each reading of a metric as a `computed` table of agent, time, series and value,
-/// with counts made rates, each a second. A rate needs the sample before it, so the
-/// first is `NULL`.
-fn computed_with(connection: &Connection, metric: &Metric, scope: &Scope) -> Result<String> {
-    let values = if is_rate(&metric.source) {
-        "SELECT host_id, time, series,
-                v / NULLIF(
-                    epoch(time - lag(time) OVER (PARTITION BY host_id, series ORDER BY time)),
-                    0
-                ) AS v
-         FROM readings"
-    } else {
-        "SELECT host_id, time, series, v FROM readings"
-    };
-    Ok(format!(
-        "WITH readings AS ({readings}),
-         computed AS ({values})",
-        readings = readings(connection, metric, scope)?,
-    ))
-}
-
-/// Parameters: from and to, both included.
-fn computed_sql(connection: &Connection, metric: &Metric) -> Result<String> {
-    let scope = Scope {
-        host: None,
-        time: "s.time >= $1::TIMESTAMP AND s.time <= $2::TIMESTAMP".to_string(),
-    };
-    computed_with(connection, metric, &scope)
-}
-
-/// How far a metric is rolled up, if it's started.
-fn rolled_up_until(connection: &Connection, metric: &Metric) -> Result<Option<Timestamp>> {
-    let found = connection.query_row(
-        "SELECT done_until FROM rollup_progress WHERE metric = ?",
-        params![metric.name],
-        |row| row.get(0),
-    );
-    match found {
-        Ok(done) => Ok(Some(done)),
-        Err(duckdb::Error::QueryReturnedNoRows) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// Parameters: from and to. Rows of `host_id`, `time`, `series`, `low`, `high`, `summed`
-/// and `samples`: rolled up for what is, at `tier`, and each sample after that, as a
-/// row of its own. Rates read a little before the start, as each needs the sample
-/// before it.
-fn cells_sql(
-    connection: &Connection,
-    metric: &Metric,
-    host: Option<i32>,
-    tier: Tier,
-    done: Option<Timestamp>,
-) -> Result<String> {
-    let rolled = tier.table().zip(done);
-    let samples_from = match rolled {
-        Some((_, done)) => format!("greatest($1::TIMESTAMP, {})", timestamp_literal(done)),
-        None => "$1::TIMESTAMP".to_string(),
-    };
-    let lead = if is_rate(&metric.source) {
-        RATE_LEAD
-    } else {
-        TimeDelta::zero()
-    };
-    let scope = Scope {
-        host,
-        time: format!(
-            "s.time >= {samples_from} - {lead} AND s.time < $2::TIMESTAMP",
-            lead = interval_literal(lead)
-        ),
-    };
-    let mut cells = format!(
-        "SELECT host_id, time, series, v AS low, v AS high, v AS summed, 1::BIGINT AS samples
-         FROM ({computed} SELECT * FROM computed)
-         WHERE time >= {samples_from} AND series IS NOT NULL AND abs(v) <= {LARGEST_VALUE}",
-        computed = computed_with(connection, metric, &scope)?,
-    );
-    if let Some((table, done)) = rolled {
-        let host = host.map_or_else(String::new, |host| format!("AND r.host_number = {host}"));
-        // The name comes from the catalog, never from a request.
-        cells.push_str(&format!(
-            " UNION ALL
-             SELECT h.host_id, r.time, r.series, r.low, r.high, r.summed, r.samples
-             FROM {table} r JOIN hosts h ON h.number = r.host_number
-             WHERE r.metric = '{name}' {host}
-               AND r.time >= $1::TIMESTAMP
-               AND r.time < least($2::TIMESTAMP, {done})",
-            name = metric.name,
-            done = timestamp_literal(done),
-        ));
-    }
-    Ok(cells)
-}
-
-/// Parameters: from, to, how many series to keep, and the one series to read, or
-/// null for all.
-fn series_sql(
-    connection: &Connection,
-    metric: &Metric,
-    host: i32,
-    step: TimeDelta,
-    tier: Tier,
-    done: Option<Timestamp>,
-) -> Result<String> {
-    // One that stayed at zero is still shown, after the busier ones, as a chart
-    // without it looks like it isn't being read.
-    Ok(format!(
-        "WITH cells AS ({cells}),
-         picked AS (
-             SELECT * FROM cells WHERE $4::VARCHAR IS NULL OR series = $4::VARCHAR
-         ),
-         ranked AS (
-             SELECT series,
-                    row_number() OVER (ORDER BY sum(summed) / sum(samples) DESC, series)
-                        AS position,
-                    count(*) OVER () AS total
-             FROM picked GROUP BY series
-         )
-         SELECT series, {bucket} AS bucket,
-                sum(summed) / sum(samples), min(low), max(high), total
-         FROM picked JOIN ranked USING (series)
-         WHERE position <= $3::BIGINT
-         GROUP BY series, bucket, total
-         ORDER BY series, bucket",
-        bucket = bucket_of("time", step),
-        cells = cells_sql(connection, metric, Some(host), tier, done)?,
-    ))
-}
-
-/// Parameters: from, to, and how many lines to keep. A moment still filling up
-/// is left out, as it would look like hosts disappearing. `members` is pairs of an
-/// agent's number and the number of its group, so nothing here comes from a request.
-fn calculation_sql(
-    connection: &Connection,
-    query: &CalculationQuery,
-    members: &[(i32, usize)],
-    step: TimeDelta,
-    tier: Tier,
-    done: Option<Timestamp>,
-) -> Result<String> {
-    let members: Vec<String> = members
-        .iter()
-        .map(|(host, group)| format!("({host}, {group})"))
-        .collect();
-    let line = if query.by_series {
-        "series"
-    } else {
-        "grp::VARCHAR"
-    };
-    // Named lines measure different things, like memory and swap, so they can't be
-    // combined. Lines of the same thing, like each disk, can. These names come from
-    // the catalog, never from a request.
-    let only_main_line = match &query.metric.source {
-        Source::Fields([(name, _), _, ..]) if !query.by_series => format!("AND series = '{name}'"),
-        _ => String::new(),
-    };
-    let combined = match query.calculation {
-        Calculation::Avg => "avg(v)",
-        Calculation::Sum => "sum(v)",
-        Calculation::Min => "min(v)",
-        Calculation::Max => "max(v)",
-        Calculation::Count => "count(*)::DOUBLE",
-    };
-
-    Ok(format!(
-        "WITH members(host_number, grp) AS (VALUES {members}),
-         cells AS ({cells}),
-         per_series AS (
-             SELECT m.grp, u.host_id, u.series,
-                    {bucket} AS bucket,
-                    sum(u.summed) / sum(u.samples) AS v
-             FROM cells u
-             JOIN hosts h ON h.host_id = u.host_id
-             JOIN members m ON m.host_number = h.number
-             WHERE true {only_main_line}
-             GROUP BY m.grp, u.host_id, u.series, bucket
-         ),
-         combined AS (
-             SELECT {line} AS line, bucket, {combined} AS v
-             FROM per_series
-             WHERE bucket + {step} <= $2::TIMESTAMP
-             GROUP BY line, bucket
-         ),
-         ranked AS (
-             SELECT line,
-                    row_number() OVER (ORDER BY avg(v) DESC, line) AS position,
-                    count(*) OVER () AS total
-             FROM combined GROUP BY line
-         )
-         SELECT line, bucket, v, total
-         FROM combined JOIN ranked USING (line)
-         WHERE position <= $3::BIGINT
-         ORDER BY line, bucket",
-        bucket = bucket_of("u.time", step),
-        step = interval_literal(step),
-        members = members.join(", "),
-        cells = cells_sql(connection, &query.metric, None, tier, done)?,
-    ))
-}
-
-/// Rolls up one hour of a metric: each 5 minutes from the samples, and then the hour
-/// from those. Reads from a little before the hour, for the first rate's sample before.
-fn roll_up_hour(connection: &Connection, metric: &Metric, hour: Timestamp) -> Result<()> {
-    let end = hour + HOUR;
-    let lead = if is_rate(&metric.source) {
-        RATE_LEAD
-    } else {
-        TimeDelta::zero()
-    };
-    let scope = Scope {
-        host: None,
-        time: format!(
-            "s.time >= {} AND s.time < {}",
-            timestamp_literal(hour - lead),
-            timestamp_literal(end)
-        ),
-    };
-    // The name comes from the catalog, never from a request.
-    connection
-        .execute(
-            &format!(
-                "INSERT INTO rollups_five_minute
-             SELECT '{name}', h.number, c.series, c.bucket,
-                    min(c.v), max(c.v), sum(c.v), count(*)
-             FROM (
-                 {computed}
-                 SELECT host_id, series, v, {bucket} AS bucket
-                 FROM computed
-                 WHERE series IS NOT NULL AND abs(v) <= {LARGEST_VALUE}
-                   AND time >= {hour} AND time < {end}
-             ) c JOIN hosts h ON h.host_id = c.host_id
-             GROUP BY h.number, c.series, c.bucket",
-                name = metric.name,
-                bucket = bucket_of("time", FIVE_MINUTES),
-                hour = timestamp_literal(hour),
-                end = timestamp_literal(end),
-                computed = computed_with(connection, metric, &scope)?,
-            ),
-            [],
-        )
-        .with_context(|| format!("rolling up 5 minutes of {}", metric.name))?;
-    connection
-        .execute(
-            "INSERT INTO rollups_hour
-         SELECT metric, host_number, series, $2::TIMESTAMP,
-                min(low), max(high), sum(summed), sum(samples)::BIGINT
-         FROM rollups_five_minute
-         WHERE metric = $1 AND time >= $2::TIMESTAMP AND time < $3::TIMESTAMP
-         GROUP BY metric, host_number, series",
-            params![metric.name, timestamp(hour), timestamp(end)],
-        )
-        .with_context(|| format!("rolling up the hour of {}", metric.name))?;
-    Ok(())
-}
-
-fn newest_sql(connection: &Connection, metric: &Metric) -> Result<String> {
-    Ok(format!(
-        "{computed}
-         SELECT host_id, series, max(time), arg_max(v, time)
-         FROM computed
-         WHERE series IS NOT NULL AND abs(v) <= {LARGEST_VALUE}
-         GROUP BY host_id, series
-         ORDER BY host_id, series",
-        computed = computed_sql(connection, metric)?,
-    ))
-}
-
-/// Each series' newest value and the slope of the line that fits it best, by least
-/// squares, as a change each second. Times are counted in seconds from the start, as
-/// seconds since 1970 are big enough to cost the fit its precision.
-fn trends_sql(connection: &Connection, metric: &Metric) -> Result<String> {
-    Ok(format!(
-        "{computed}
-         SELECT host_id, series, max(time), arg_max(v, time), min(time), count(*),
-                regr_slope(v, epoch(time - $1::TIMESTAMP))
-         FROM computed
-         WHERE series IS NOT NULL AND abs(v) <= {LARGEST_VALUE}
-         GROUP BY host_id, series
-         HAVING max(time) > min(time)
-         ORDER BY host_id, series",
-        computed = computed_sql(connection, metric)?,
-    ))
-}
-
 /// The number of an agent the store has heard from.
 fn host_number(connection: &Connection, host_id: &str) -> Result<Option<i32>> {
     let found = connection.query_row(
@@ -1059,14 +374,10 @@ impl MetricsReader for DuckDbReader {
         };
         let range = query.range;
         let tier = tier_for(range.step, range.from, times::now(), &self.retention);
-        // From what was said as entries, or else from collectors' output.
-        let sql = match entry_reads::Read::of(&connection, query.metric, Some(host))? {
-            Some(read) => read.series_sql(host, range.step, tier),
-            None => {
-                let done = rolled_up_until(&connection, query.metric)?;
-                series_sql(&connection, query.metric, host, range.step, tier, done)?
-            }
+        let Some(read) = reads::Read::of(&connection, query.metric, Some(host))? else {
+            return Ok(SeriesResult::default());
         };
+        let sql = read.series_sql(host, range.step, tier);
         let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map(
             params![
@@ -1104,72 +415,28 @@ impl MetricsReader for DuckDbReader {
     }
 
     fn last_samples(&self, since: Timestamp, until: Timestamp) -> Result<Vec<LastSample>> {
-        let connection = self.connection()?;
-        let mut statement = connection.prepare(
-            "SELECT h.host_id, newest.time
-             FROM (
-                 SELECT se.host_number, max(s.time) AS time
-                 FROM all_samples s JOIN series se ON se.id = s.series_id
-                 WHERE s.time >= $1::TIMESTAMP AND s.time <= $2::TIMESTAMP
-                   AND s.metric_id NOT IN (
-                       SELECT m.id FROM metrics m JOIN collectors c ON c.id = m.collector_id
-                       WHERE c.name = $3
-                   )
-                 GROUP BY se.host_number
-             ) newest JOIN hosts h ON h.number = newest.host_number",
-        )?;
-        let parameters = params![timestamp(since), timestamp(until), crate::clock::COLLECTOR];
-        let rows = statement.query_map(parameters, |row| {
-            Ok(LastSample {
-                host_id: row.get(0)?,
-                time: row.get(1)?,
-            })
-        })?;
-        // From collectors' output and from what was said as entries, whichever a
-        // host said last.
-        let mut newest: HashMap<String, Timestamp> = HashMap::new();
-        let collected = rows.collect::<Result<Vec<_>, _>>()?;
-        let entries = entry_reads::last_reports(&connection, since, until)?;
-        for last in collected.into_iter().chain(entries) {
-            let time = newest.entry(last.host_id).or_insert(last.time);
-            *time = (*time).max(last.time);
-        }
-        Ok(newest
-            .into_iter()
-            .map(|(host_id, time)| LastSample { host_id, time })
-            .collect())
+        reads::last_reports(&self.connection()?, since, until)
     }
 
     fn newest(
         &self,
         metric: &Metric,
-        since: Timestamp,
+        _since: Timestamp,
         until: Timestamp,
     ) -> Result<Vec<NewestReading>> {
         let connection = self.connection()?;
-        // From what was said as entries, or else from collectors' output.
-        if let Some(read) = entry_reads::Read::of(&connection, metric, None)? {
-            return read.newest(&connection, until);
+        match reads::Read::of(&connection, metric, None)? {
+            Some(read) => read.newest(&connection, until),
+            None => Ok(Vec::new()),
         }
-        let mut statement = connection.prepare(&newest_sql(&connection, metric)?)?;
-        let rows = statement.query_map([timestamp(since), timestamp(until)], |row| {
-            Ok(NewestReading {
-                host_id: row.get(0)?,
-                series: row.get(1)?,
-                time: row.get(2)?,
-                value: row.get(3)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     fn trends(&self, metric: &Metric, since: Timestamp, until: Timestamp) -> Result<Vec<Trend>> {
         let connection = self.connection()?;
-        // From what was said as entries, or else from collectors' output.
-        let sql = match entry_reads::Read::of(&connection, metric, None)? {
-            Some(read) => read.trends_sql(),
-            None => trends_sql(&connection, metric)?,
+        let Some(read) = reads::Read::of(&connection, metric, None)? else {
+            return Ok(Vec::new());
         };
+        let sql = read.trends_sql();
         let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map([timestamp(since), timestamp(until)], |row| {
             Ok((
@@ -1219,14 +486,10 @@ impl MetricsReader for DuckDbReader {
         let range = query.range;
         let step = range.step.max(SMALLEST_STEP);
         let tier = tier_for(step, range.from, times::now(), &self.retention);
-        // From what was said as entries, or else from collectors' output.
-        let sql = match entry_reads::Read::of(&connection, &query.metric, None)? {
-            Some(read) => read.calculation_sql(query, &members, step, tier),
-            None => {
-                let done = rolled_up_until(&connection, &query.metric)?;
-                calculation_sql(&connection, query, &members, step, tier, done)?
-            }
+        let Some(read) = reads::Read::of(&connection, &query.metric, None)? else {
+            return Ok(SeriesResult::default());
         };
+        let sql = read.calculation_sql(query, &members, step, tier);
         let mut statement = connection.prepare(&sql)?;
         let rows = statement.query_map(
             params![
@@ -1276,45 +539,41 @@ impl MetricsReader for DuckDbReader {
     fn current(&self, host_id: &str, metrics: &[&Metric]) -> Result<Vec<Current>> {
         let connection = self.connection()?;
         match host_number(&connection, host_id)? {
-            Some(host) => entry_reads::current(&connection, host, metrics),
+            Some(host) => reads::current(&connection, host, metrics),
             None => Ok(Vec::new()),
         }
     }
 
     fn last_reports(&self, until: Timestamp) -> Result<Vec<LastSample>> {
         let connection = self.connection()?;
-        entry_reads::last_reports(&connection, DateTime::UNIX_EPOCH, until)
+        reads::last_reports(&connection, DateTime::UNIX_EPOCH, until)
     }
 
     fn said_as_entries(&self, metric: &Metric) -> Result<bool> {
         let connection = self.connection()?;
-        Ok(entry_reads::Read::of(&connection, metric, None)?.is_some())
+        Ok(reads::Read::of(&connection, metric, None)?.is_some())
     }
 
     fn stored_metrics(&self, host_id: &str) -> Result<Vec<StoredMetric>> {
         let connection = self.connection()?;
         match host_number(&connection, host_id)? {
-            Some(host) => entry_reads::stored_metrics(&connection, host),
+            Some(host) => reads::stored_metrics(&connection, host),
             None => Ok(Vec::new()),
         }
     }
 
     fn points(&self, query: &PointsQuery) -> Result<StoredPoints> {
-        entry_reads::points(&self.connection()?, query, &self.retention)
+        reads::points(&self.connection()?, query, &self.retention)
     }
 
     fn latest_points(&self, query: &LatestQuery) -> Result<Vec<LatestPoint>> {
-        entry_reads::latest_points(&self.connection()?, query)
+        reads::latest_points(&self.connection()?, query)
     }
 
     fn series_count(&self) -> Result<u64> {
         let connection = self.connection()?;
-        // Series of collectors' output and of entries.
-        let count: i64 = connection.query_row(
-            "SELECT (SELECT count(*) FROM series) + (SELECT count(*) FROM entry_series)",
-            [],
-            |row| row.get(0),
-        )?;
+        let count: i64 =
+            connection.query_row("SELECT count(*) FROM series", [], |row| row.get(0))?;
         Ok(count.try_into()?)
     }
 
@@ -1334,37 +593,12 @@ impl MetricsReader for DuckDbReader {
         let total_rows: i64 = connection.query_row(
             "SELECT coalesce(sum(estimated_size), 0)::BIGINT FROM duckdb_tables()
              WHERE schema_name = 'main' AND table_name IN (
-                 'samples', 'samples_recent', 'entry_numbers', 'entry_numbers_recent',
-                 'entry_flags', 'entry_flags_recent'
+                 'numbers', 'numbers_recent', 'flags', 'flags_recent'
              )",
             [],
             |row| row.get(0),
         )?;
-        let mut statement = connection.prepare(
-            "SELECT c.name, sum(recent)::BIGINT, min(oldest), max(newest)
-             FROM (
-                 SELECT metric_id, count(*) AS recent, min(time) AS oldest, max(time) AS newest
-                 FROM all_samples WHERE time >= $1::TIMESTAMP GROUP BY metric_id
-             ) counted
-             JOIN metrics m ON m.id = counted.metric_id
-             JOIN collectors c ON c.id = m.collector_id
-             GROUP BY c.name ORDER BY c.name",
-        )?;
-        let rows = statement.query_map([timestamp(hour_ago)], |row| {
-            Ok(CollectorStats {
-                name: row.get(0)?,
-                rows: None,
-                rows_last_hour: row.get(1)?,
-                oldest_sample_at: row.get(2)?,
-                newest_sample_at: row.get(3)?,
-            })
-        })?;
-
-        // From collectors' output and from what was said as entries, together.
-        let collectors = counted_together(
-            rows.collect::<Result<_, _>>()?,
-            entry_reads::last_hour(&connection, hour_ago)?,
-        );
+        let collectors = reads::last_hour(&connection, hour_ago)?;
         Ok(StoreStats {
             engine: "DuckDB",
             size,

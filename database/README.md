@@ -9,7 +9,7 @@ MaxNines keeps its data in two places:
   [`crates/server/src/migrations`](../crates/server/src/migrations/mod.rs), makes its
   tables and adds the built-in hosts. The built-in config rules and templates, and the
   alert rules templates have, are written each time the server starts.
-- **The metrics store** holds the numbers hosts report. It's DuckDB for a single
+- **The metrics store** holds what hosts read. It's DuckDB for a single
   server or ClickHouse for a big one, and only one of them is used. Each has one
   migration, `0001_create_tables`, which makes its tables: in
   [`crates/server/src/store/migrations`](../crates/server/src/store/migrations) for
@@ -852,153 +852,80 @@ index here starts with.
 
 ## Metrics store: DuckDB
 
-Numbers are stored by series: a collector reports metrics, and each metric on
-each host, for each thing it describes, is a series. New numbers land in
-`samples_recent` and move to `samples` once their hour is over, sorted so a
-query only reads what it needs. Rollups keep the lowest, highest, total and count
-of each chart's line, 5 minutes and an hour at a time, so long ranges are quick
-and spikes survive. A host is numbered here to keep series small. Every moment is a
-`TIMESTAMP` in UTC, to the millisecond. The numbers marked `PK` are primary keys,
-which DuckDB keeps unique. The lines are references the server keeps: there are no
-foreign keys, as DuckDB checks them slowly, and the tables of numbers have no keys or
-indexes, as sorting them is what makes reading them quick.
+What hosts read is stored one reading of one metric for one series at a time. A
+metric is known by its whole name, like `cpu.usage`, and a series is a metric on a
+host for one list of values, like a disk's mount point. A host is numbered here to
+keep series small. Every moment is a `TIMESTAMP` in UTC, to the millisecond. The
+numbers marked `PK` are primary keys, which DuckDB keeps unique. The lines are
+references the server keeps: there are no foreign keys, as DuckDB checks them
+slowly, and the tables of readings have no keys or indexes, as sorting them is what
+makes reading them quick.
 
 ```mermaid
 erDiagram
-    collectors ||..o{ metrics : "reports"
     metrics ||..o{ series : "measured as"
     hosts ||..o{ series : "reports"
-    series ||..o{ series_labels : "described by"
-    series ||..o{ samples_recent : "new numbers"
-    series ||..o{ samples : "numbers"
+    series ||..o{ series_values : "told apart by"
+    series ||..o{ numbers_recent : "new numbers"
+    series ||..o{ numbers : "numbers"
+    series ||..o{ flags_recent : "new yes or no"
+    series ||..o{ flags : "yes or no"
     series ||..o{ texts : "text"
-    entry_metrics ||..o{ entry_series : "measured as"
-    hosts ||..o{ entry_series : "reports"
-    entry_series ||..o{ entry_series_values : "told apart by"
-    entry_series ||..o{ entry_numbers_recent : "new numbers"
-    entry_series ||..o{ entry_numbers : "numbers"
-    entry_series ||..o{ entry_flags_recent : "new yes or no"
-    entry_series ||..o{ entry_flags : "yes or no"
-    entry_series ||..o{ entry_texts : "text"
-    entry_series ||..|| entry_latest : "latest reading"
-    entry_series ||..o{ entry_rollups_five_minute : "numbers, 5 minutes at a time"
-    entry_series ||..o{ entry_rollups_hour : "numbers, an hour at a time"
-    entry_series ||..o{ entry_flag_rollups_five_minute : "yes or no, 5 minutes at a time"
-    entry_series ||..o{ entry_flag_rollups_hour : "yes or no, an hour at a time"
+    series ||..|| latest : "latest reading"
+    series ||..o{ rollups_five_minute : "numbers, 5 minutes at a time"
+    series ||..o{ rollups_hour : "numbers, an hour at a time"
+    series ||..o{ flag_rollups_five_minute : "yes or no, 5 minutes at a time"
+    series ||..o{ flag_rollups_hour : "yes or no, an hour at a time"
 
-    collectors {
-        int id PK
-        string name "like cpu"
-    }
-    metrics {
-        int id PK
-        int collector_id
-        string name "a path in the collector's output"
-        string data_type "int, float, bool or text"
-    }
     hosts {
         int number PK
         string host_id "the main database's hosts.id"
+    }
+    metrics {
+        int id PK
+        string name "the metric's whole name, like cpu.usage"
+        string kind "int, float, flag or text, NULL until it has a value"
     }
     series {
         bigint id PK
         int metric_id
         int host_number
     }
-    series_labels {
-        bigint series_id
-        string name "like mount_point"
-        string value
-    }
-    samples_recent {
-        timestamp time
-        int metric_id
-        bigint series_id
-        double value
-    }
-    samples {
-        timestamp time
-        int metric_id
-        bigint series_id
-        double value
-    }
-    texts {
-        timestamp time
-        bigint series_id
-        string value "NULL when it stopped being reported"
-    }
-    rollups_five_minute {
-        string metric "the catalog's name, like cpu.usage"
-        int host_number
-        string series "the line's name"
-        timestamp time
-        double low
-        double high
-        double summed
-        bigint samples
-    }
-    rollups_hour {
-        string metric
-        int host_number
-        string series
-        timestamp time
-        double low
-        double high
-        double summed
-        bigint samples
-    }
-    rollup_progress {
-        string metric
-        timestamp done_until "every hour before this is rolled up"
-    }
-    rollup_redo {
-        timestamp hour "its start"
-    }
-    entry_metrics {
-        int id PK
-        string name "the metric's whole name, like cpu.usage"
-        string kind "int, float, flag or text, NULL until it has a value"
-    }
-    entry_series {
-        bigint id PK
-        int metric_id
-        int host_number
-    }
-    entry_series_values {
+    series_values {
         bigint series_id
         int position "from 0"
         string value "like a disk's mount point"
     }
-    entry_numbers_recent {
+    numbers_recent {
         timestamp time
         int metric_id
         bigint series_id
         double value
     }
-    entry_numbers {
+    numbers {
         timestamp time
         int metric_id
         bigint series_id
         double value
     }
-    entry_flags_recent {
+    flags_recent {
         timestamp time
         int metric_id
         bigint series_id
         boolean value
     }
-    entry_flags {
+    flags {
         timestamp time
         int metric_id
         bigint series_id
         boolean value
     }
-    entry_texts {
+    texts {
         timestamp time
         bigint series_id
         string value "NULL when it stopped"
     }
-    entry_latest {
+    latest {
         bigint series_id PK
         timestamp time "when it was last read"
         double number "NULL unless it's a number"
@@ -1007,7 +934,7 @@ erDiagram
         timestamp previous_time "when the number before it was read"
         double previous_number
     }
-    entry_rollups_five_minute {
+    rollups_five_minute {
         int metric_id
         bigint series_id
         timestamp time
@@ -1016,7 +943,7 @@ erDiagram
         double summed
         bigint samples
     }
-    entry_rollups_hour {
+    rollups_hour {
         int metric_id
         bigint series_id
         timestamp time
@@ -1025,59 +952,54 @@ erDiagram
         double summed
         bigint samples
     }
-    entry_flag_rollups_five_minute {
+    flag_rollups_five_minute {
         int metric_id
         bigint series_id
         timestamp time
         boolean ever_true
         boolean ever_false
     }
-    entry_flag_rollups_hour {
+    flag_rollups_hour {
         int metric_id
         bigint series_id
         timestamp time
         boolean ever_true
         boolean ever_false
     }
-    entry_rollup_progress {
+    rollup_progress {
         timestamp done_until "every hour before this is rolled up"
     }
-    entry_rollup_redo {
+    rollup_redo {
         timestamp hour "its start"
     }
 ```
 
-The view `all_samples` is `samples` and `samples_recent` together, and
 `schema_migrations` records the migrations that have run.
 
-The `entry_` tables hold what's sent as entries, one reading of one metric for one
-series at a time, and take over from the tables above, whose names they get once
-those are gone. A metric is known by its whole name, and is the kind its first
-value was: a number, a yes or no kept as a real `BOOLEAN`, or text. A series is a
-metric on a host for one list of values, which `entry_series_values` keeps in
-order, as there are no names to keep them by. Numbers and yes-or-nos are kept
-every time they're read, at the time each was read, and text only when it changes.
-Like samples, new ones land in `entry_numbers_recent` and `entry_flags_recent` in
-the order they arrive, and move to `entry_numbers` and `entry_flags` once their
-hour is over, sorted and with a reading that was sent twice kept once. The views
-`entry_all_numbers` and `entry_all_flags` are each pair together, which is what's
-read.
-`entry_latest` has one row for every series: when it was last read and what it
-was, in the column for its kind, or in none of them when its run had nothing to
-say. For a number it also keeps the one read before, which is what a running
-total's rate is worked out from. A reading that arrives late is stored and never
-replaces a newer row there. Errors aren't kept in the metrics store.
+A metric is the kind its first value was: a number, a yes or no kept as a real
+`BOOLEAN`, or text. `series_values` keeps a series' values in order, as there are
+no names to keep them by. Numbers and yes-or-nos are kept every time they're read,
+at the time each was read, and text only when it changes. New ones land in
+`numbers_recent` and `flags_recent` in the order they arrive, and move to `numbers`
+and `flags` once their hour is over, sorted and with a reading that was sent twice
+kept once. The views `all_numbers` and `all_flags` are each pair together, which is
+what's read.
+`latest` has one row for every series: when it was last read and what it was, in
+the column for its kind, or in none of them when its run had nothing to say. For a
+number it also keeps the one read before, which is what a running total's rate is
+worked out from. A reading that arrives late is stored and never replaces a newer
+row there. Errors aren't kept in the metrics store.
 
-Every metric said as entries is rolled up, an hour at a time once the hour is over,
-whether or not anything describes it, so `entry_rollup_progress` has one row for
-them all. `entry_rollups_five_minute` and `entry_rollups_hour` keep the lowest,
-highest, total and count of each series of numbers, and a running total is rolled
-up as its rate, as that's what a chart of it shows. A yes or no is never averaged:
-`entry_flag_rollups_five_minute` and `entry_flag_rollups_hour` keep whether it was
-ever yes and whether it was ever no, in real `BOOLEAN` columns. Readings are deleted
-once they're older than full resolution is kept and rolled up, and rollups once
-they're older than theirs is. A series' row in `entry_latest` is never deleted for
-being old, as its latest reading is current whatever its age.
+Every metric is rolled up, an hour at a time once the hour is over, whether or not
+anything describes it, so `rollup_progress` has one row for them all.
+`rollups_five_minute` and `rollups_hour` keep the lowest, highest, total and count
+of each series of numbers, so long ranges are quick and spikes survive, and a
+running total is rolled up as its rate, as that's what a chart of it shows. A yes
+or no is never averaged: `flag_rollups_five_minute` and `flag_rollups_hour` keep
+whether it was ever yes and whether it was ever no, in real `BOOLEAN` columns.
+Readings are deleted once they're older than full resolution is kept and rolled up,
+and rollups once they're older than theirs is. A series' row in `latest` is never
+deleted for being old, as its latest reading is current whatever its age.
 
 ## Metrics store: ClickHouse
 

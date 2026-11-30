@@ -25,30 +25,29 @@ use crate::times::{self, Timestamp, hour_of};
 /// Where rollups of numbers and of yes-or-nos are kept, 5 minutes and an hour at a
 /// time.
 const ROLLUPS: [&str; 4] = [
-    "entry_rollups_five_minute",
-    "entry_rollups_hour",
-    "entry_flag_rollups_five_minute",
-    "entry_flag_rollups_hour",
+    "rollups_five_minute",
+    "rollups_hour",
+    "flag_rollups_five_minute",
+    "flag_rollups_hour",
 ];
 
 /// How far rolling entries up has got, as the database has it.
 #[derive(Default)]
 pub(super) struct Upkeep {
     /// Every hour before this is rolled up, once any is, as kept in
-    /// `entry_rollup_progress`.
+    /// `rollup_progress`.
     done_until: Option<Timestamp>,
-    /// Hours to roll up again, as kept in `entry_rollup_redo`.
+    /// Hours to roll up again, as kept in `rollup_redo`.
     redo: BTreeSet<Timestamp>,
 }
 
 impl Upkeep {
     pub(super) fn load(connection: &Connection) -> Result<Self> {
-        let done_until = connection.query_row(
-            "SELECT max(done_until) FROM entry_rollup_progress",
-            [],
-            |row| row.get(0),
-        )?;
-        let mut statement = connection.prepare("SELECT hour FROM entry_rollup_redo")?;
+        let done_until =
+            connection.query_row("SELECT max(done_until) FROM rollup_progress", [], |row| {
+                row.get(0)
+            })?;
+        let mut statement = connection.prepare("SELECT hour FROM rollup_redo")?;
         let redo = statement
             .query_map([], |row| row.get(0))?
             .collect::<duckdb::Result<_>>()?;
@@ -77,10 +76,7 @@ impl Upkeep {
         hours: &BTreeSet<Timestamp>,
     ) -> Result<()> {
         for hour in hours {
-            transaction.execute(
-                "INSERT INTO entry_rollup_redo VALUES (?)",
-                [timestamp(*hour)],
-            )?;
+            transaction.execute("INSERT INTO rollup_redo VALUES (?)", [timestamp(*hour)])?;
         }
         Ok(())
     }
@@ -102,8 +98,8 @@ impl Upkeep {
         let first: Option<Timestamp> = connection
             .query_row(
                 "SELECT least(
-                     (SELECT min(time) FROM entry_all_numbers WHERE time >= $1::TIMESTAMP),
-                     (SELECT min(time) FROM entry_all_flags WHERE time >= $1::TIMESTAMP)
+                     (SELECT min(time) FROM all_numbers WHERE time >= $1::TIMESTAMP),
+                     (SELECT min(time) FROM all_flags WHERE time >= $1::TIMESTAMP)
                  )",
                 [timestamp(start)],
                 |row| row.get(0),
@@ -119,9 +115,9 @@ impl Upkeep {
         let totals = totals(connection, catalog)?;
         let transaction = connection.transaction()?;
         roll_up_hour(&transaction, &totals, hour)?;
-        transaction.execute("DELETE FROM entry_rollup_progress", [])?;
+        transaction.execute("DELETE FROM rollup_progress", [])?;
         transaction.execute(
-            "INSERT INTO entry_rollup_progress VALUES (?)",
+            "INSERT INTO rollup_progress VALUES (?)",
             [timestamp(hour + HOUR)],
         )?;
         transaction.commit()?;
@@ -152,10 +148,7 @@ impl Upkeep {
             }
             roll_up_hour(&transaction, &totals, hour)?;
         }
-        transaction.execute(
-            "DELETE FROM entry_rollup_redo WHERE hour = ?",
-            [timestamp(hour)],
-        )?;
+        transaction.execute("DELETE FROM rollup_redo WHERE hour = ?", [timestamp(hour)])?;
         transaction.commit()?;
         self.redo.remove(&hour);
         Ok(true)
@@ -176,12 +169,7 @@ impl Upkeep {
         // Nothing is from before 1970, so there's nothing to delete before then.
         let after_1970 = |cutoff: &Timestamp| *cutoff > DateTime::UNIX_EPOCH;
         if let Some(cutoff) = cutoff.filter(after_1970) {
-            let readings = [
-                "entry_numbers",
-                "entry_numbers_recent",
-                "entry_flags",
-                "entry_flags_recent",
-            ];
+            let readings = ["numbers", "numbers_recent", "flags", "flags_recent"];
             for table in readings {
                 transaction.execute(
                     &format!("DELETE FROM {table} WHERE time < $1::TIMESTAMP"),
@@ -189,9 +177,9 @@ impl Upkeep {
                 )?;
             }
             transaction.execute(
-                "DELETE FROM entry_texts WHERE time < $1::TIMESTAMP
+                "DELETE FROM texts WHERE time < $1::TIMESTAMP
                  AND (series_id, time) NOT IN (
-                     SELECT series_id, max(time) FROM entry_texts GROUP BY series_id
+                     SELECT series_id, max(time) FROM texts GROUP BY series_id
                  )",
                 [timestamp(cutoff)],
             )?;
@@ -219,7 +207,7 @@ impl Upkeep {
 /// as.
 fn totals(connection: &Connection, catalog: &Catalog) -> Result<Vec<i32>> {
     let mut statement =
-        connection.prepare("SELECT id, name FROM entry_metrics WHERE kind IN ('int', 'float')")?;
+        connection.prepare("SELECT id, name FROM metrics WHERE kind IN ('int', 'float')")?;
     let rows = statement.query_map([], |row| {
         Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?))
     })?;
@@ -252,10 +240,10 @@ fn roll_up_hour(connection: &Connection, totals: &[i32], hour: Timestamp) -> Res
     connection
         .execute(
             &format!(
-                "INSERT INTO entry_rollups_five_minute
+                "INSERT INTO rollups_five_minute
                  SELECT metric_id, series_id, {bucket} AS bucket,
                         min(value), max(value), sum(value), count(*)
-                 FROM entry_all_numbers
+                 FROM all_numbers
                  WHERE time >= {from} AND time < {to} AND abs(value) <= {LARGEST_VALUE}
                        {not_totals}
                  GROUP BY metric_id, series_id, bucket"
@@ -267,7 +255,7 @@ fn roll_up_hour(connection: &Connection, totals: &[i32], hour: Timestamp) -> Res
         connection
             .execute(
                 &format!(
-                    "INSERT INTO entry_rollups_five_minute
+                    "INSERT INTO rollups_five_minute
                      SELECT metric_id, series_id, {bucket} AS bucket,
                             min(v), max(v), sum(v), count(*)
                      FROM (
@@ -275,7 +263,7 @@ fn roll_up_hour(connection: &Connection, totals: &[i32], hour: Timestamp) -> Res
                                 CASE WHEN value < lag(value) OVER reading THEN 0
                                      ELSE value - lag(value) OVER reading END
                                     / NULLIF(epoch(time - lag(time) OVER reading), 0) AS v
-                         FROM entry_all_numbers
+                         FROM all_numbers
                          WHERE metric_id IN ({listed}) AND time >= {lead} AND time < {to}
                          WINDOW reading AS (PARTITION BY series_id ORDER BY time)
                      )
@@ -290,10 +278,10 @@ fn roll_up_hour(connection: &Connection, totals: &[i32], hour: Timestamp) -> Res
     connection
         .execute(
             &format!(
-                "INSERT INTO entry_rollups_hour
+                "INSERT INTO rollups_hour
                  SELECT metric_id, series_id, {from},
                         min(low), max(high), sum(summed), sum(samples)::BIGINT
-                 FROM entry_rollups_five_minute
+                 FROM rollups_five_minute
                  WHERE time >= {from} AND time < {to}
                  GROUP BY metric_id, series_id"
             ),
@@ -303,10 +291,10 @@ fn roll_up_hour(connection: &Connection, totals: &[i32], hour: Timestamp) -> Res
     connection
         .execute(
             &format!(
-                "INSERT INTO entry_flag_rollups_five_minute
+                "INSERT INTO flag_rollups_five_minute
                  SELECT metric_id, series_id, {bucket} AS bucket,
                         bool_or(value), bool_or(NOT value)
-                 FROM entry_all_flags
+                 FROM all_flags
                  WHERE time >= {from} AND time < {to}
                  GROUP BY metric_id, series_id, bucket"
             ),
@@ -316,9 +304,9 @@ fn roll_up_hour(connection: &Connection, totals: &[i32], hour: Timestamp) -> Res
     connection
         .execute(
             &format!(
-                "INSERT INTO entry_flag_rollups_hour
+                "INSERT INTO flag_rollups_hour
                  SELECT metric_id, series_id, {from}, bool_or(ever_true), bool_or(ever_false)
-                 FROM entry_flag_rollups_five_minute
+                 FROM flag_rollups_five_minute
                  WHERE time >= {from} AND time < {to}
                  GROUP BY metric_id, series_id"
             ),
@@ -330,10 +318,7 @@ fn roll_up_hour(connection: &Connection, totals: &[i32], hour: Timestamp) -> Res
 
 /// The tables new readings land in, each with the sorted one its finished hours
 /// move to.
-const SORTED: [(&str, &str); 2] = [
-    ("entry_numbers_recent", "entry_numbers"),
-    ("entry_flags_recent", "entry_flags"),
-];
+const SORTED: [(&str, &str); 2] = [("numbers_recent", "numbers"), ("flags_recent", "flags")];
 
 /// Moves part of a finished hour of readings into their sorted table, if any are
 /// waiting to be. A piece at a time, so that writes aren't kept waiting and a

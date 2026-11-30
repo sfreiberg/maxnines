@@ -44,9 +44,9 @@ const FROM: &str = "$1::TIMESTAMP";
 const TO: &str = "$2::TIMESTAMP";
 
 impl Read {
-    /// How to read a metric from the entry tables, when its description says how
-    /// it's stored and there are entries for it: from `host`, or from any host at
-    /// all. Otherwise there's nothing, and it's read from collectors' output.
+    /// How to read a metric, when its description says how it's stored and
+    /// something of it is: from `host`, or from any host at all. Otherwise there's
+    /// nothing to read.
     pub(super) fn of(
         connection: &Connection,
         metric: &Metric,
@@ -56,10 +56,10 @@ impl Read {
             return Ok(None);
         };
         let found = connection.query_row(
-            "SELECT m.id, (SELECT max(done_until) FROM entry_rollup_progress), m.kind
-             FROM entry_metrics m
+            "SELECT m.id, (SELECT max(done_until) FROM rollup_progress), m.kind
+             FROM metrics m
              WHERE m.name = $1 AND ($2::INTEGER IS NULL OR EXISTS (
-                 SELECT 1 FROM entry_series s
+                 SELECT 1 FROM series s
                  WHERE s.metric_id = m.id AND s.host_number = $2::INTEGER
              ))",
             params![metric.name, host],
@@ -90,10 +90,10 @@ impl Read {
     fn rolled(&self, tier: Tier) -> Option<(&'static str, Timestamp)> {
         let table = match (tier, self.values) {
             (Tier::Full, _) => return None,
-            (Tier::FiveMinutes, Values::Flags) => "entry_flag_rollups_five_minute",
-            (Tier::Hour, Values::Flags) => "entry_flag_rollups_hour",
-            (Tier::FiveMinutes, Values::Numbers | Values::Rates) => "entry_rollups_five_minute",
-            (Tier::Hour, Values::Numbers | Values::Rates) => "entry_rollups_hour",
+            (Tier::FiveMinutes, Values::Flags) => "flag_rollups_five_minute",
+            (Tier::Hour, Values::Flags) => "flag_rollups_hour",
+            (Tier::FiveMinutes, Values::Numbers | Values::Rates) => "rollups_five_minute",
+            (Tier::Hour, Values::Numbers | Values::Rates) => "rollups_hour",
         };
         Some((table, self.done?))
     }
@@ -109,8 +109,8 @@ impl Read {
     /// again, which is no change. `time` is SQL for the span, over `s.time`.
     fn computed(&self, time: &str) -> String {
         let (table, value) = match self.values {
-            Values::Numbers | Values::Rates => ("entry_all_numbers", "s.value"),
-            Values::Flags => ("entry_all_flags", "CASE WHEN s.value THEN 1.0 ELSE 0.0 END"),
+            Values::Numbers | Values::Rates => ("all_numbers", "s.value"),
+            Values::Flags => ("all_flags", "CASE WHEN s.value THEN 1.0 ELSE 0.0 END"),
         };
         let readings = format!(
             "SELECT s.series_id, s.time, {value} AS v FROM {table} s
@@ -333,7 +333,7 @@ impl Read {
             "WITH chosen AS ({chosen}),
              current AS (
                  SELECT c.host_number, c.series, l.time, {value} AS v
-                 FROM chosen c JOIN entry_latest l ON l.series_id = c.id
+                 FROM chosen c JOIN latest l ON l.series_id = c.id
                  WHERE l.time <= $1::TIMESTAMP
                  QUALIFY l.time = max(l.time) OVER (PARTITION BY {run})
              )
@@ -374,8 +374,7 @@ impl Read {
 /// `host_number`, so that only those hosts' series are named, and `only` narrows
 /// them down by name. All three are always worked out here.
 fn chosen(metrics: &str, hosts: &str, only: &str) -> String {
-    let of_hosts =
-        format!("SELECT id, metric_id, host_number FROM entry_series WHERE {metrics} {hosts}");
+    let of_hosts = format!("SELECT id, metric_id, host_number FROM series WHERE {metrics} {hosts}");
     format!(
         r"SELECT se.id, se.metric_id, se.host_number, coalesce(named.series, '') AS series,
                  named.item
@@ -387,7 +386,7 @@ fn chosen(metrics: &str, hosts: &str, only: &str) -> String {
                          ORDER BY v.position
                      ) AS series,
                      min(v.value) FILTER (WHERE v.position = 0) AS item
-              FROM entry_series_values v
+              FROM series_values v
               WHERE v.series_id IN (SELECT id FROM ({of_hosts}))
               GROUP BY v.series_id
           ) named ON named.series_id = se.id
@@ -403,7 +402,7 @@ fn numbers_of(connection: &Connection, names: &[&str]) -> Result<Option<String>>
     }
     let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
     let mut statement = connection.prepare(&format!(
-        "SELECT id FROM entry_metrics WHERE name IN ({})",
+        "SELECT id FROM metrics WHERE name IN ({})",
         names.join(", ")
     ))?;
     let ids = statement.query_map([], |row| row.get::<_, i32>(0))?;
@@ -450,8 +449,8 @@ pub(super) fn latest_points(
                 coalesce(l.number, CASE WHEN l.flag THEN 1.0 WHEN NOT l.flag THEN 0.0 END),
                 l.previous_time, l.previous_number
          FROM chosen c
-         JOIN entry_latest l ON l.series_id = c.id
-         JOIN entry_metrics m ON m.id = c.metric_id
+         JOIN latest l ON l.series_id = c.id
+         JOIN metrics m ON m.id = c.metric_id
          JOIN hosts h ON h.number = c.host_number
          WHERE l.time <= $1::TIMESTAMP
          QUALIFY l.time = max(l.time) OVER (PARTITION BY c.metric_id, c.host_number {item})
@@ -500,7 +499,7 @@ pub(super) fn points(
              SELECT h.host_id, m.name, c.series, r.time, {rest}
              FROM ({rows}) r
              JOIN chosen c ON c.id = r.series_id
-             JOIN entry_metrics m ON m.id = c.metric_id
+             JOIN metrics m ON m.id = c.metric_id
              JOIN hosts h ON h.number = c.host_number
              ORDER BY h.host_id, c.series, r.time, m.name"
         )
@@ -513,11 +512,10 @@ pub(super) fn points(
     let tier = query.step.map_or(Tier::Full, |step| {
         tier_for(step, query.from, times::now(), retention)
     });
-    let done: Option<Timestamp> = connection.query_row(
-        "SELECT max(done_until) FROM entry_rollup_progress",
-        [],
-        |row| row.get(0),
-    )?;
+    let done: Option<Timestamp> =
+        connection.query_row("SELECT max(done_until) FROM rollup_progress", [], |row| {
+            row.get(0)
+        })?;
     let rolled = match (tier, done) {
         (Tier::Full, _) | (_, None) => None,
         (Tier::FiveMinutes, Some(done)) => Some(("five_minute", FIVE_MINUTES, done)),
@@ -528,14 +526,14 @@ pub(super) fn points(
         stored.span = span;
         let spans = format!(
             "SELECT series_id, time, low, high, summed / samples AS mean, samples
-             FROM entry_rollups_{tier} WHERE {within}
+             FROM rollups_{tier} WHERE {within}
              UNION ALL
              SELECT series_id, time, low, high, (low + high) / 2, 0::BIGINT
              FROM (
                  SELECT series_id, time,
                         CASE WHEN ever_false THEN 0.0 ELSE 1.0 END AS low,
                         CASE WHEN ever_true THEN 1.0 ELSE 0.0 END AS high
-                 FROM entry_flag_rollups_{tier} WHERE {within}
+                 FROM flag_rollups_{tier} WHERE {within}
              )"
         );
         let mut statement =
@@ -557,10 +555,10 @@ pub(super) fn points(
     }
 
     let readings = format!(
-        "SELECT series_id, time, value AS v FROM entry_all_numbers WHERE {within}
+        "SELECT series_id, time, value AS v FROM all_numbers WHERE {within}
          UNION ALL
          SELECT series_id, time, CASE WHEN value THEN 1.0 ELSE 0.0 END
-         FROM entry_all_flags WHERE {within}"
+         FROM all_flags WHERE {within}"
     );
     let mut statement = connection.prepare(&named(&readings, "r.v"))?;
     let span = [
@@ -614,16 +612,16 @@ pub(super) fn current(
     let sql = format!(
         "WITH current AS (
              SELECT m.name, se.id, l.time, l.number, l.flag, l.text
-             FROM entry_series se
-             JOIN entry_metrics m ON m.id = se.metric_id
-             JOIN entry_latest l ON l.series_id = se.id
-             LEFT JOIN entry_series_values first
+             FROM series se
+             JOIN metrics m ON m.id = se.metric_id
+             JOIN latest l ON l.series_id = se.id
+             LEFT JOIN series_values first
                  ON first.series_id = se.id AND first.position = 0
              WHERE se.host_number = {host} AND m.name IN ({names})
              QUALIFY l.time = max(l.time) OVER (PARTITION BY se.metric_id {item})
          )
          SELECT c.name, c.id, c.time, c.number, c.flag, c.text, v.value
-         FROM current c LEFT JOIN entry_series_values v ON v.series_id = c.id
+         FROM current c LEFT JOIN series_values v ON v.series_id = c.id
          ORDER BY c.id, v.position",
         names = listed(metrics.iter().collect()),
     );
@@ -670,8 +668,8 @@ pub(super) fn current(
 /// values are once it's had one.
 pub(super) fn stored_metrics(connection: &Connection, host: i32) -> Result<Vec<StoredMetric>> {
     let mut statement = connection.prepare(
-        "SELECT m.name, m.kind FROM entry_metrics m
-         WHERE m.id IN (SELECT metric_id FROM entry_series WHERE host_number = ?)
+        "SELECT m.name, m.kind FROM metrics m
+         WHERE m.id IN (SELECT metric_id FROM series WHERE host_number = ?)
          ORDER BY m.name",
     )?;
     let rows = statement.query_map(params![host], |row| {
@@ -693,7 +691,7 @@ pub(super) fn last_reports(
     since: Timestamp,
     until: Timestamp,
 ) -> Result<Vec<LastSample>> {
-    let mut statement = connection.prepare("SELECT id, name FROM entry_metrics")?;
+    let mut statement = connection.prepare("SELECT id, name FROM metrics")?;
     let metrics = statement.query_map([], |row| {
         Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?))
     })?;
@@ -712,8 +710,8 @@ pub(super) fn last_reports(
     };
     let mut statement = connection.prepare(&format!(
         "SELECT h.host_id, max(l.time)
-         FROM entry_latest l
-         JOIN entry_series se ON se.id = l.series_id
+         FROM latest l
+         JOIN series se ON se.id = l.series_id
          JOIN hosts h ON h.number = se.host_number
          WHERE l.time <= $2::TIMESTAMP {from_hosts}
          GROUP BY h.host_id
@@ -739,12 +737,12 @@ pub(super) fn last_hour(
                 min(counted.oldest), max(counted.newest)
          FROM (
              SELECT metric_id, count(*) AS recent, min(time) AS oldest, max(time) AS newest
-             FROM entry_all_numbers WHERE time >= $1::TIMESTAMP GROUP BY metric_id
+             FROM all_numbers WHERE time >= $1::TIMESTAMP GROUP BY metric_id
              UNION ALL
              SELECT metric_id, count(*), min(time), max(time)
-             FROM entry_all_flags WHERE time >= $1::TIMESTAMP GROUP BY metric_id
+             FROM all_flags WHERE time >= $1::TIMESTAMP GROUP BY metric_id
          ) counted
-         JOIN entry_metrics m ON m.id = counted.metric_id
+         JOIN metrics m ON m.id = counted.metric_id
          GROUP BY name ORDER BY name",
     )?;
     let rows = statement.query_map([timestamp(hour_ago)], |row| {
