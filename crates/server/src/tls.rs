@@ -219,7 +219,12 @@ mod tests {
         let tls = ureq::tls::TlsConfig::builder()
             .root_certs(ureq::tls::RootCerts::Specific(Arc::new(vec![root])))
             .build();
-        let agent = ureq::Agent::config_builder().tls_config(tls).build();
+        // The certificate is for localhost, which can also be IPv6's, where another
+        // test's server can have the same port. This one listens on IPv4.
+        let agent = ureq::Agent::config_builder()
+            .tls_config(tls)
+            .ip_family(ureq::config::IpFamily::Ipv4Only)
+            .build();
         let agent = ureq::Agent::new_with_config(agent);
         agent
             .get(format!("https://localhost:{}/health", address.port()))
