@@ -27,8 +27,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # The repository's .cargo/config.toml builds here.
-  TARGET_DIR: target.nosync
+  # Where Cargo builds.
+  TARGET_DIR: target
 
 jobs:
   check:
@@ -368,7 +368,7 @@ jobs:
               command = ["/usr/bin/id", "-un"]
             }
             CONFIG
-            agent="target.nosync/$TARGET/release/maxnines-agent"
+            agent="$TARGET_DIR/$TARGET/release/maxnines-agent"
             test "$("$agent" --config /tmp/agent.hcl action who)" = "maxnines"
             install -d -m 0700 /tmp/only-root
             head -c 4194304 /dev/zero >/tmp/only-root/file
@@ -381,7 +381,7 @@ jobs:
             # Copyback brings the whole folder out of the VM, and the build's
             # intermediate files are far bigger than the archives and needed by
             # nothing: copying them took long enough for the VM to drop the connection.
-            rm -rf target.nosync
+            rm -rf "$TARGET_DIR"
       - uses: actions/upload-artifact@v7
         with:
           name: freebsd-x86_64
@@ -513,7 +513,7 @@ jobs:
         run: |
           mkdir release
           # Everything but the bare binaries, which are only there for packaging.
-          find artifacts -type f ! -path '*/target.nosync/*' -exec cp {} release/ \;
+          find artifacts -type f ! -path '*/target/*' -exec cp {} release/ \;
           cd release
           sha256sum -- * > SHA256SUMS
           ls -l

@@ -23,7 +23,7 @@ server {
 
 # Where the agent keeps its key, the last config it received, and samples while
 # the server can't be reached, up to 64 MiB. Keep it out of synced folders.
-state_dir = "data.nosync"
+state_dir = "data"
 
 # Your own facts, which server rules can match on. Reported under "custom".
 # Names can use letters, digits, - and _, and dots when quoted. Values can be

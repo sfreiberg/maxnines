@@ -56,9 +56,8 @@ heartbeat_timeout_secs  = 15
 
 # Where samples are saved.
 metrics "duckdb" {
-  # Parent folders are created if needed. The .nosync folder keeps the live
-  # database and its write-ahead log out of iCloud Drive.
-  path = "data.nosync/maxnines.duckdb"
+  # Parent folders are created if needed.
+  path = "data/maxnines.duckdb"
 
   # How much memory DuckDB may use, such as "128MiB" or "1GiB". Defaults to
   # 128MiB, plenty for a small fleet; what doesn't fit spills to a temp folder
@@ -91,11 +90,11 @@ retention {
 # Where everything else is saved, such as registered agents. The URL picks the
 # database. Use url_file instead of url to keep a password out of this file.
 #
-#   sqlite://data.nosync/maxnines.sqlite?mode=rwc
+#   sqlite://data/maxnines.sqlite?mode=rwc
 #   postgres://user:password@host:5432/maxnines
 #   mysql://user:password@host:3306/maxnines
 database {
-  url = "sqlite://data.nosync/maxnines.sqlite?mode=rwc"
+  url = "sqlite://data/maxnines.sqlite?mode=rwc"
 }
 
 registration {

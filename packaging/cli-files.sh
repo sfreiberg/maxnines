@@ -4,7 +4,7 @@
 # completions for bash, zsh and fish. They go in cli-files beside the program,
 # where crates/cli/Cargo.toml's package metadata looks for them.
 #
-#   packaging/cli-files.sh target.nosync/x86_64-unknown-linux-musl/release
+#   packaging/cli-files.sh target/x86_64-unknown-linux-musl/release
 set -eu
 release=$1
 out=$release/cli-files

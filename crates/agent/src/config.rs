@@ -455,7 +455,7 @@ mod tests {
 
         assert_eq!(config.server.url, "ws://127.0.0.1:9000/ws");
         assert_eq!(config.server.token_file, None);
-        assert_eq!(config.key_file(), PathBuf::from("data.nosync/agent.key"));
+        assert_eq!(config.key_file(), PathBuf::from("data/agent.key"));
     }
 
     /// What the Linux packages install.

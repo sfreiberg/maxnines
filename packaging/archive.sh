@@ -16,10 +16,10 @@ short=${program#maxnines-}
 
 mkdir -p "$out/$name"
 if [ "$program" = maxnines-cli ]; then
-  cp "target.nosync/$target/release/maxnines" LICENSE README.md "$out/$name/"
-  "target.nosync/$target/release/maxnines" man-pages "$out/$name/man"
+  cp "target/$target/release/maxnines" LICENSE README.md "$out/$name/"
+  "target/$target/release/maxnines" man-pages "$out/$name/man"
 else
-  cp "target.nosync/$target/release/$program" "$out/$name/"
+  cp "target/$target/release/$program" "$out/$name/"
   cp LICENSE README.md "crates/$short/config/$short.hcl" "$out/$name/"
 fi
 cd "$out"

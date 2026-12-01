@@ -646,7 +646,7 @@ mod tests {
         assert_eq!(
             config.metrics,
             MetricsConfig::Duckdb {
-                path: "data.nosync/maxnines.duckdb".into(),
+                path: "data/maxnines.duckdb".into(),
                 memory_limit: "128MiB".to_string(),
             }
         );
