@@ -177,15 +177,6 @@ impl Entries {
         self.put(metric, series, Reading::Error(error.to_string()));
     }
 
-    /// What was read, or `why` it couldn't be where there's nothing: the error of
-    /// each metric an item that couldn't be read has no value for.
-    pub fn read_or(&mut self, metric: &str, series: &[&str], value: &Value, why: Option<&str>) {
-        match why {
-            Some(why) if filled(value).is_null() => self.error(metric, series, why),
-            _ => self.read(metric, series, value),
-        }
-    }
-
     /// An entry for a series named by an item's name, or by nothing. An item with
     /// an empty name can't be told from the others, so it has no entry.
     fn put(&mut self, metric: &str, series: &[&str], reading: Reading) {
@@ -323,14 +314,6 @@ pub fn template_metric(template: &str, name: &str) -> Option<String> {
     None
 }
 
-/// What's at a path of names joined by dots in a collector's output, or null where
-/// there's nothing.
-pub fn at<'a>(output: &'a Value, path: &str) -> &'a Value {
-    path.split('.')
-        .try_fold(output, |value, name| value.get(name))
-        .unwrap_or(&Value::Null)
-}
-
 /// What a name adds to the one it's under, `jobs` for `app.jobs` under `app` where
 /// a dot joins them, or nothing for a name that isn't under it. The name it's under
 /// is taken off whole rather than the name split where the two join, as either part
@@ -340,59 +323,6 @@ pub fn under<'a>(name: &'a str, owner: &str, joint: char) -> Option<&'a str> {
     name.strip_prefix(owner)?
         .strip_prefix(joint)
         .filter(|added| !added.trim().is_empty())
-}
-
-/// An item of a list that the items after it come under, such as a plugin's own
-/// item, which its values follow.
-#[derive(Debug, PartialEq)]
-pub struct Owner<'a> {
-    /// What its `name` field says.
-    pub name: &'a str,
-    pub item: &'a Value,
-    /// Each item under it, in order, with what the item's name adds to its own,
-    /// which is what the item's series is named by under the owner's.
-    pub under: Vec<(&'a str, &'a Value)>,
-}
-
-/// Each owner in a list, with the items under it. An owner's item is one with
-/// the field `owns`, and the items under it are those between it and the next
-/// owner's whose `name` is its own, then `joint`, then more, as [`under`] says.
-/// Any other item there is nobody's. An owner without a name can't be told from
-/// the others, and nor can what follows it, so both are left out, as is whatever
-/// comes before the first owner.
-pub fn owners<'a>(items: &'a [Value], owns: &str, joint: char) -> Vec<Owner<'a>> {
-    let mut owners: Vec<Owner<'a>> = Vec::new();
-    // Whether the newest owner's item said what it's called, so it's the last
-    // of these.
-    let mut named = false;
-    for item in items {
-        let name = item.get("name").and_then(Value::as_str);
-        if item.get(owns).is_some() {
-            named = name.is_some();
-            owners.extend(name.map(|name| Owner {
-                name,
-                item,
-                under: Vec::new(),
-            }));
-            continue;
-        }
-        let Some(owner) = owners.last_mut().filter(|_| named) else {
-            continue;
-        };
-        if let Some(added) = name.and_then(|name| under(name, owner.name, joint)) {
-            owner.under.push((added, item));
-        }
-    }
-    owners
-}
-
-/// What's there, or null for text that's empty, which is how output whose texts are
-/// always there says it has none.
-pub fn filled(value: &Value) -> &Value {
-    match value.as_str() {
-        Some(text) if text.trim().is_empty() => &Value::Null,
-        _ => value,
-    }
 }
 
 /// `part` as a percentage of `whole`, or nothing when there's no whole to be a
@@ -643,10 +573,6 @@ mod tests {
         entries.read("service.running", &["b"], &json!(0));
         entries.read("service.running", &["c"], &json!(true));
         entries.read("service.running", &["d"], &Value::Null);
-        // Why it couldn't be read is still an error, and what was read still a yes
-        // or a no.
-        entries.read_or("service.running", &["e"], &json!(0), Some("refused"));
-        entries.read_or("service.running", &["f"], &Value::Null, Some("refused"));
         // A count that happens to be 1 or 0 stays a number.
         entries.read("raid.devices", &["a"], &json!(1));
 
@@ -657,11 +583,6 @@ mod tests {
                 ("service.running[b]".to_string(), json!(false)),
                 ("service.running[c]".to_string(), json!(true)),
                 ("service.running[d]".to_string(), Value::Null),
-                ("service.running[e]".to_string(), json!(false)),
-                (
-                    "service.running[f]".to_string(),
-                    json!({ "error": "refused" })
-                ),
                 ("raid.devices[a]".to_string(), json!(1)),
             ]
         );
@@ -905,34 +826,6 @@ mod tests {
     }
 
     #[test]
-    fn why_something_could_not_be_read_is_the_error_of_what_it_has_nothing_for() {
-        let mut entries = Entries::undescribed(time());
-        entries.read_or("a.up", &["x"], &json!(0), Some("refused"));
-        entries.read_or("a.took", &["x"], &Value::Null, Some("refused"));
-        entries.read_or("a.version", &["x"], &json!(""), Some("refused"));
-        entries.read_or("a.size", &["x"], &Value::Null, None);
-        assert_eq!(
-            said(&entries.done()),
-            [
-                ("a.up[x]".to_string(), json!(0)),
-                ("a.took[x]".to_string(), json!({ "error": "refused" })),
-                ("a.version[x]".to_string(), json!({ "error": "refused" })),
-                ("a.size[x]".to_string(), Value::Null),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_path_finds_what_is_there_and_null_where_nothing_is() {
-        let output = json!({ "load": { "one": 1.5 }, "cores": [1, 2] });
-        assert_eq!(at(&output, "load.one"), &json!(1.5));
-        assert_eq!(at(&output, "load"), &json!({ "one": 1.5 }));
-        for nothing in ["load.two", "none", "load.one.more", "cores.one"] {
-            assert_eq!(at(&output, nothing), &Value::Null, "{nothing}");
-        }
-    }
-
-    #[test]
     fn a_name_under_another_gives_what_it_adds() {
         assert_eq!(under("app.jobs", "app", '.'), Some("jobs"));
         // Either part can hold a dot, so the name isn't split at one.
@@ -953,68 +846,6 @@ mod tests {
             ("jobs", "app"),
         ] {
             assert_eq!(under(name, owner, '.'), None, "{name}");
-        }
-    }
-
-    #[test]
-    fn each_owner_has_the_items_under_its_name_until_the_next() {
-        let items = [
-            // Before any owner, so nobody's.
-            json!({ "name": "app.early", "value": 0 }),
-            json!({ "name": "app", "ok": 1 }),
-            json!({ "name": "app.jobs", "value": 1 }),
-            // Not under its name, which doesn't end what is.
-            json!({ "name": "other.jobs", "value": 2 }),
-            json!({ "value": 3 }),
-            json!({ "name": "app. ", "value": 4 }),
-            json!({ "name": "app.v2.waiting", "value": 5 }),
-            // One with nothing under it.
-            json!({ "name": "idle", "ok": 0 }),
-            // One without a name, and what follows it, which isn't the one
-            // before's.
-            json!({ "ok": 1 }),
-            json!({ "name": "idle.jobs", "value": 6 }),
-            json!({ "name": "app.v2", "ok": 1 }),
-            json!({ "name": "app.v2.waiting", "value": 7 }),
-        ];
-        assert_eq!(
-            owners(&items, "ok", '.'),
-            [
-                Owner {
-                    name: "app",
-                    item: &items[1],
-                    under: vec![("jobs", &items[2]), ("v2.waiting", &items[6])],
-                },
-                Owner {
-                    name: "idle",
-                    item: &items[7],
-                    under: Vec::new(),
-                },
-                Owner {
-                    name: "app.v2",
-                    item: &items[10],
-                    under: vec![("waiting", &items[11])],
-                },
-            ]
-        );
-        assert_eq!(owners(&[], "ok", '.'), []);
-        // Whatever joins the names, and whatever only an owner has.
-        let rows = [
-            json!({ "name": "node", "up": 1 }),
-            json!({ "name": "node queue{a=\"b c\"}", "value": 1 }),
-        ];
-        let pages = owners(&rows, "up", ' ');
-        assert_eq!(pages.len(), 1);
-        assert_eq!(pages[0].under, [("queue{a=\"b c\"}", &rows[1])]);
-    }
-
-    #[test]
-    fn empty_text_is_nothing_and_everything_else_is_itself() {
-        for empty in [json!(""), json!("  ")] {
-            assert_eq!(filled(&empty), &Value::Null);
-        }
-        for kept in [json!("ext4"), json!(0), json!(false), Value::Null] {
-            assert_eq!(filled(&kept), &kept);
         }
     }
 

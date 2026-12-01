@@ -13,12 +13,11 @@ use std::fmt;
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use maxnines_checks::Login;
-use maxnines_checks::openmetrics::{MAX_SERIES, Page, TIMEOUT, Totals};
+use maxnines_checks::openmetrics::{MAX_SERIES, Page, PageRead, TIMEOUT};
 use maxnines_collectors::descriptions::OPENMETRICS;
 use maxnines_protocol::descriptions::Description;
 use maxnines_protocol::{check_metrics_pages, is_page_name};
 use serde::Deserialize;
-use serde_json::Value;
 
 use crate::collector::Collector;
 use maxnines_collectors::{Reading, Schedule};
@@ -107,14 +106,10 @@ pub fn check_page_definitions(pages: &PageDefinitions) -> Result<()> {
     Ok(())
 }
 
-/// Each page's rows, as reading pages gives them, which the server reads its own
-/// pages into too.
 /// One metrics page, read on the interval under its own name, or why one a rule
 /// asked for can't be.
 pub struct OpenMetricsCollector {
     page: Result<Page, Missing>,
-    /// The page's running totals, which reading it turns into changes.
-    totals: Totals,
 }
 
 /// A page a rule asked for that the agent's config doesn't have.
@@ -160,27 +155,18 @@ impl OpenMetricsCollector {
                 None => pages.push(Err(Missing { name: name.clone() })),
             }
         }
-        Ok(pages
-            .into_iter()
-            .map(|page| Self {
-                page,
-                totals: Totals::default(),
-            })
-            .collect())
+        Ok(pages.into_iter().map(|page| Self { page }).collect())
     }
 
-    /// One read of the page, as reading pages says it: a row for the page, and one
-    /// for each line kept, with running totals as their change since the last read
-    /// and the total it was worked out from beside it.
-    async fn rows(&mut self) -> Result<Vec<Value>> {
-        let page = match &self.page {
-            Ok(page) => page,
+    /// One read of the page, or why a page the config doesn't have can't be read.
+    async fn read_page(&self) -> Result<PageRead> {
+        match &self.page {
+            Ok(page) => Ok(page.read().await),
             Err(missing) => bail!(
                 "the agent's config has no OpenMetrics page named {:?}",
                 missing.name
             ),
-        };
-        Ok(self.totals.settle_with_totals(page.read().await))
+        }
     }
 }
 
@@ -208,10 +194,7 @@ impl Collector for OpenMetricsCollector {
     /// Each read of a page, as reading pages says it, which the server says the
     /// same way of the pages it reads itself.
     fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
-        Box::pin(async move {
-            let rows = self.rows().await?;
-            Ok(maxnines_checks::openmetrics::entries(&rows, time))
-        })
+        Box::pin(async move { Ok(self.read_page().await?.entries(time)) })
     }
 }
 
@@ -223,8 +206,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
-    use maxnines_checks::openmetrics::NO_METRICS;
-    use serde_json::json;
+    use maxnines_checks::openmetrics::{Kept, Line, NO_METRICS};
+    use maxnines_protocol::entries::Entry;
+    use serde_json::{Value, json};
 
     use maxnines_collectors::entries::testing::{every_metric_has_an_entry, said, time};
 
@@ -280,20 +264,21 @@ mod tests {
         Served { address, showing }
     }
 
-    /// What one read of each of these pages gave, together, or why each couldn't.
-    fn rows_of(pages: &mut [OpenMetricsCollector]) -> Value {
-        let runtime = tokio::runtime::Builder::new_current_thread()
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .unwrap();
-        let mut rows = Vec::new();
-        for page in pages {
-            match runtime.block_on(page.rows()) {
-                Ok(read) => rows.extend(read),
-                Err(error) => rows.push(json!({ "error": error.to_string() })),
-            }
-        }
-        Value::Array(rows)
+            .unwrap()
+    }
+
+    /// What one read of each of these pages gave, or why each couldn't be read.
+    fn reads_of(pages: &[OpenMetricsCollector]) -> Vec<Result<PageRead, String>> {
+        let runtime = runtime();
+        let read = |page: &OpenMetricsCollector| runtime.block_on(page.read_page());
+        let reads = pages.iter().map(read);
+        reads
+            .map(|read| read.map_err(|error| error.to_string()))
+            .collect()
     }
 
     fn pages(
@@ -305,41 +290,69 @@ mod tests {
         OpenMetricsCollector::pages(urls, &local, &[], definitions).unwrap()
     }
 
-    fn row<'a>(output: &'a Value, name: &str) -> Option<&'a Value> {
-        output.as_array()?.iter().find(|row| row["name"] == name)
+    fn line(name: &str, number: f64, total: bool) -> Line {
+        Line {
+            name: name.to_string(),
+            number,
+            total,
+        }
+    }
+
+    /// A read of a page that answered with these lines, dropping none.
+    fn answered(name: &str, lines: Vec<Line>) -> PageRead {
+        PageRead {
+            name: name.to_string(),
+            result: Ok(Kept { dropped: 0, lines }),
+        }
     }
 
     #[test]
-    fn totals_are_kept_with_the_change_since_the_page_was_last_read() {
+    fn a_running_total_is_sent_as_the_page_gave_it_from_its_first_read() {
         let first = "# TYPE jobs_total counter\njobs_total 100\n# TYPE restarts_total counter\nrestarts_total 7\nqueue 1\n";
         let second = "# TYPE jobs_total counter\njobs_total 130\n# TYPE restarts_total counter\nrestarts_total 2\nqueue 2\n";
         let served = serve(vec![first, second]);
         let address = &served.address;
         let url = format!("http://{address}/metrics");
-        let mut collector = pages(vec![url], &[], &PageDefinitions::new());
-        let named = |series: &str| format!("{address} {series}");
+        let mut collector = pages(vec![url], &[], &PageDefinitions::new()).remove(0);
+        let runtime = runtime();
+        let mut read = || said(&runtime.block_on(collector.read(time())).unwrap());
+        // The page's own metrics, then each of its lines' under it.
+        let said_of = |lines: [(&str, &str, f64); 3]| {
+            let mut said = vec![
+                (format!("openmetrics.up[{address}]"), json!(true)),
+                (format!("openmetrics.dropped[{address}]"), json!(0)),
+            ];
+            let lines = lines.into_iter().map(|(metric, line, number)| {
+                (
+                    format!("openmetrics.{metric}[{address}, {line}]"),
+                    json!(number),
+                )
+            });
+            said.extend(lines);
+            said
+        };
 
-        let output = rows_of(&mut collector);
+        // Nothing is held back for want of an earlier read to compare with.
         assert_eq!(
-            row(&output, address),
-            Some(&json!({ "name": address, "up": 1, "dropped": 0 }))
-        );
-        // Nothing to compare with yet, so there's only the total.
-        assert_eq!(
-            row(&output, &named("jobs_total")),
-            Some(&json!({ "name": named("jobs_total"), "change_total": 100.0 }))
+            read(),
+            said_of([
+                ("total", "jobs_total", 100.0),
+                ("total", "restarts_total", 7.0),
+                ("value", "queue", 1.0),
+            ])
         );
 
+        // One that went backwards is sent as it is too, and the store sees that
+        // whatever it counts started again.
         served.showing.store(1, Ordering::Relaxed);
-        let output = rows_of(&mut collector);
         assert_eq!(
-            row(&output, &named("jobs_total")),
-            Some(&json!({ "name": named("jobs_total"), "change": 30.0, "change_total": 130.0 }))
+            read(),
+            said_of([
+                ("total", "jobs_total", 130.0),
+                ("total", "restarts_total", 2.0),
+                ("value", "queue", 2.0),
+            ])
         );
-        // It went backwards, so whatever it counts started again.
-        let restarts = row(&output, &named("restarts_total")).unwrap();
-        assert_eq!(restarts["change"], 0.0);
-        assert_eq!(restarts["change_total"], 2.0);
     }
 
     /// A page the config doesn't have, so nothing is reached.
@@ -351,31 +364,26 @@ mod tests {
     fn page_entries_have_a_series_for_each_page_and_each_of_its_lines() {
         let collector = reading_nothing();
         let requests = r#"http_requests_total{method="GET",code="200"}"#;
-        let output = json!([
-            { "name": "app:9100", "up": 1, "dropped": 5 },
-            { "name": "app:9100 queue", "value": 1.5 },
-            { "name": format!("app:9100 {requests}"), "change": 30.0, "change_total": 1057.0 },
-            // A change with no total beside it has nothing to give.
-            { "name": "app:9100 jobs_total", "change": 2.0 },
-            // A line whose number isn't one.
-            { "name": "app:9100 odd" },
-            // A total seen for the first time has no change yet.
-            { "name": "app:9100 new_total", "change_total": 7.0 },
-            // A page that didn't answer says why.
-            { "name": "node", "up": 0, "error": "timed out" },
-            // One with no running totals, and a line that isn't under it.
-            { "name": "db", "up": 1, "dropped": 0 },
-            { "name": "db queue", "value": 2.0 },
-            { "name": "other queue", "value": 3.0 },
+        let reads = [
+            PageRead {
+                name: "app:9100".to_string(),
+                result: Ok(Kept {
+                    dropped: 5,
+                    lines: vec![line("queue", 1.5, false), line(requests, 1057.0, true)],
+                }),
+            },
+            PageRead {
+                name: "node".to_string(),
+                result: Err("timed out".to_string()),
+            },
+            // One with no running totals.
+            answered("db", vec![line("queue", 2.0, false)]),
             // One that answered with nothing kept of it.
-            { "name": "idle", "up": 1, "dropped": 0 },
-            // One without a name can't be told from the others, nor can its lines.
-            { "up": 1, "dropped": 0 },
-            { "name": "idle late", "value": 2.0 },
-            { "value": 2.0 },
-        ]);
-        let entries = maxnines_checks::openmetrics::entries(output.as_array().unwrap(), time());
+            answered("idle", Vec::new()),
+        ];
+        let entries: Vec<Entry> = reads.iter().flat_map(|read| read.entries(time())).collect();
         let of = |name: &str| name.to_string();
+        let why = json!({ "error": "timed out" });
         assert_eq!(
             said(&entries),
             [
@@ -389,24 +397,12 @@ mod tests {
                     format!("openmetrics.total[app:9100, {requests}]"),
                     json!(1057.0)
                 ),
-                (of("openmetrics.total[app:9100, jobs_total]"), Value::Null),
-                (of("openmetrics.value[app:9100, odd]"), Value::Null),
-                (of("openmetrics.total[app:9100, new_total]"), json!(7.0)),
                 // Not answering is what was found, and why is the error of
                 // everything the page would have said.
                 (of("openmetrics.up[node]"), json!(false)),
-                (
-                    of("openmetrics.dropped[node]"),
-                    json!({ "error": "timed out" })
-                ),
-                (
-                    of("openmetrics.value[node]"),
-                    json!({ "error": "timed out" })
-                ),
-                (
-                    of("openmetrics.total[node]"),
-                    json!({ "error": "timed out" })
-                ),
+                (of("openmetrics.dropped[node]"), why.clone()),
+                (of("openmetrics.value[node]"), why.clone()),
+                (of("openmetrics.total[node]"), why),
                 // With no lines of a kind, the page has nothing of that kind.
                 (of("openmetrics.up[db]"), json!(true)),
                 (of("openmetrics.dropped[db]"), json!(0)),
@@ -423,26 +419,6 @@ mod tests {
     }
 
     #[test]
-    fn a_total_seen_for_the_first_time_is_said_before_its_change_is_known() {
-        let page = json!({ "name": "app:9100", "up": 1, "dropped": 0 });
-        let read = |jobs: f64| vec![page.clone(), json!(["app:9100 jobs_total", jobs, true])];
-        let mut totals = Totals::default();
-        let collector = reading_nothing();
-        for jobs in [100.0, 130.0] {
-            let rows = totals.settle_with_totals(read(jobs));
-            let entries = maxnines_checks::openmetrics::entries(&rows, time());
-            assert!(
-                said(&entries).contains(&(
-                    "openmetrics.total[app:9100, jobs_total]".to_string(),
-                    json!(jobs)
-                )),
-                "{entries:?}"
-            );
-            every_metric_has_an_entry(&collector, &entries);
-        }
-    }
-
-    #[test]
     fn a_page_that_cannot_be_read_says_why() {
         let address = serve(vec!["<html>It works!</html>"]).address;
         // Nothing can listen on port 0.
@@ -451,15 +427,18 @@ mod tests {
             format!("http://{address}/metrics"),
             format!("http://{closed}/metrics"),
         ];
-        let output = rows_of(&mut pages(urls, &[], &PageDefinitions::new()));
+        let reads = reads_of(&pages(urls, &[], &PageDefinitions::new()));
 
         assert_eq!(
-            output[0],
-            json!({ "name": address, "up": 0, "error": NO_METRICS })
+            reads[0],
+            Ok(PageRead {
+                name: address,
+                result: Err(NO_METRICS.to_string()),
+            })
         );
-        assert_eq!(output[1]["name"], closed);
-        assert_eq!(output[1]["up"], 0);
-        assert!(output[1]["error"].is_string(), "{output}");
+        let unreached = reads[1].as_ref().unwrap();
+        assert_eq!(unreached.name, closed);
+        assert!(unreached.result.is_err(), "{unreached:?}");
     }
 
     fn defined(url: &str, username: &str, password: &str) -> PageDefinition {
@@ -480,8 +459,17 @@ mod tests {
         }
     }
 
-    fn read(urls: Vec<String>, local: &[&str], definitions: &PageDefinitions) -> Value {
-        rows_of(&mut pages(urls, local, definitions))
+    fn read(
+        urls: Vec<String>,
+        local: &[&str],
+        definitions: &PageDefinitions,
+    ) -> Vec<Result<PageRead, String>> {
+        reads_of(&pages(urls, local, definitions))
+    }
+
+    /// Why a page that was reached couldn't be read, or what was kept of it.
+    fn result_of(reads: &[Result<PageRead, String>]) -> Result<Kept, String> {
+        reads[0].as_ref().unwrap().result.clone()
     }
 
     #[test]
@@ -495,13 +483,17 @@ mod tests {
         let definitions =
             PageDefinitions::from([("node".to_string(), defined(&url, "metrics", "s3cret"))]);
 
-        let output = read(Vec::new(), &["node"], &definitions);
-        assert_eq!(row(&output, "node").unwrap()["up"], 1, "{output}");
-        assert_eq!(row(&output, "node queue").unwrap()["value"], 1.0);
+        assert_eq!(
+            read(Vec::new(), &["node"], &definitions),
+            [Ok(answered("node", vec![line("queue", 1.0, false)]))]
+        );
 
         // The same address given by a rule never gets the login.
-        let output = read(vec![url], &[], &definitions);
-        assert_eq!(output[0]["error"], "the page returned status 401");
+        let reads = read(vec![url], &[], &definitions);
+        assert_eq!(
+            result_of(&reads),
+            Err("the page returned status 401".to_string())
+        );
     }
 
     #[test]
@@ -511,18 +503,22 @@ mod tests {
         let named =
             |token: &str| PageDefinitions::from([("app".to_string(), with_token(&url, token))]);
 
-        let output = read(Vec::new(), &["app"], &named("abc.DEF-123"));
-        assert_eq!(output[0]["up"], 1, "{output}");
-        let output = read(Vec::new(), &["app"], &named("another"));
-        assert_eq!(output[0]["error"], "the page returned status 401");
+        let reads = read(Vec::new(), &["app"], &named("abc.DEF-123"));
+        assert!(result_of(&reads).is_ok(), "{reads:?}");
+        let reads = read(Vec::new(), &["app"], &named("another"));
+        assert_eq!(
+            result_of(&reads),
+            Err("the page returned status 401".to_string())
+        );
     }
 
     #[test]
     fn a_page_the_config_doesnt_have_says_so() {
-        let output = read(Vec::new(), &["nowhere"], &PageDefinitions::new());
         assert_eq!(
-            output,
-            json!([{ "error": "the agent's config has no OpenMetrics page named \"nowhere\"" }])
+            read(Vec::new(), &["nowhere"], &PageDefinitions::new()),
+            [Err(
+                "the agent's config has no OpenMetrics page named \"nowhere\"".to_string()
+            )]
         );
     }
 

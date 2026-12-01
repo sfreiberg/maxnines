@@ -31,8 +31,10 @@ that's only `/metrics`, so `http://localhost:8080/app/metrics` is
 | `openmetrics.value` | Number | Each page and line | Gauges and anything untyped, as the page gave them |
 | `openmetrics.total` | Per second | Each page and line | Counters, as how fast they're rising each second |
 
-- **Counters** only ever go up, so their rate is what's kept. One that goes
-  backwards has started again, and counts as no change that once.
+- **Counters** only ever go up, so their rate is what's shown. Each is sent as the
+  total the page gave, from the first read, and how fast it's rising is worked out
+  from those totals when it's charted or alerted on. One that goes backwards has
+  started again, as after a restart, and counts as no change for that reading.
 - **Histograms and summaries** report their `_sum` and `_count` as rates, which
   divide into an average. A histogram's buckets are left out, as each is a series
   of its own and they add up quickly. A summary's quantiles are kept as values.

@@ -15,10 +15,9 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use chrono::TimeDelta;
 use maxnines_checks::Login;
-use maxnines_checks::openmetrics::{Page, Totals, entries};
+use maxnines_checks::openmetrics::{Page, PageRead};
 use maxnines_protocol::{check_metrics_pages, metrics_page_name};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
@@ -295,6 +294,10 @@ pub fn check_names<'a>(pages: impl IntoIterator<Item = &'a MetricsPageInput>) ->
     Ok(())
 }
 
+/// How a page's last read went: how many of its series weren't kept, or why it
+/// couldn't be read.
+pub type PageResult = Result<u64, String>;
+
 /// What's remembered between reads. Only kept in memory, as it refills within one
 /// interval of each page.
 #[derive(Default)]
@@ -302,11 +305,8 @@ pub struct PageReads(Mutex<Reads>);
 
 #[derive(Default)]
 struct Reads {
-    /// Each page's running totals, by its ID.
-    totals: HashMap<i64, Totals>,
-    /// How each page's last read went: the page's own row, which says whether it
-    /// answered and why not.
-    results: HashMap<i64, Value>,
+    /// How each page's last read went, by its ID.
+    results: HashMap<i64, PageResult>,
     /// Pages that were changed since they were last read, to read again now.
     changed: HashSet<i64>,
 }
@@ -317,7 +317,7 @@ impl PageReads {
     }
 
     /// How a page's last read went, if it's been read since the server started.
-    pub fn result(&self, page_id: i64) -> Option<Value> {
+    pub fn result(&self, page_id: i64) -> Option<PageResult> {
         let reads = self.reads();
         reads.results.get(&page_id).cloned()
     }
@@ -337,23 +337,15 @@ impl PageReads {
     /// Forgets pages that are gone or turned off.
     fn keep_only(&self, pages: &HashSet<i64>) {
         let mut reads = self.reads();
-        reads.totals.retain(|id, _| pages.contains(id));
         reads.results.retain(|id, _| pages.contains(id));
     }
 
-    /// Takes what was kept of a page and gives its rows, each running total as
-    /// the page gave it, with whether the page answered.
-    fn settle(&self, page: &MetricsPage, kept: Vec<Value>) -> (Vec<Value>, bool) {
-        let mut reads = self.reads();
-        let result = kept.first().cloned().unwrap_or_default();
-        let answered = result["up"] == 1;
-        reads.results.insert(page.id, result);
-        let rows = reads
-            .totals
-            .entry(page.id)
-            .or_default()
-            .settle_with_totals(kept);
-        (rows, answered)
+    /// Remembers how a page's read went, for its host's page to show.
+    fn remember(&self, page: &MetricsPage, read: &PageRead) {
+        let result = read.result.as_ref().map(|kept| kept.dropped);
+        self.reads()
+            .results
+            .insert(page.id, result.map_err(Clone::clone));
     }
 }
 
@@ -463,11 +455,12 @@ impl Scheduler {
         let errors = self.errors.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            let kept = read(&page.input).await;
-            let (rows, answered) = reads.settle(&page, kept);
+            let read = read(&page.input).await;
+            reads.remember(&page, &read);
+            let answered = read.result.is_ok();
             presence.reached(&page.host_id, Reached::Page(page.id), answered);
             let time = times::now();
-            let said = entries(&rows, time);
+            let said = read.entries(time);
             if let Err(error) = errors.keep(&page.host_id, &said).await {
                 warn!(
                     host_id = page.host_id,
@@ -488,21 +481,27 @@ impl Scheduler {
     }
 }
 
-/// What's kept of a page, as [`Page::read`] gives it.
-async fn read(input: &MetricsPageInput) -> Vec<Value> {
+/// One read of a page, as [`Page::read`] gives it, or why it couldn't be when
+/// there's no login to send.
+async fn read(input: &MetricsPageInput) -> PageRead {
     match input.login() {
         Ok(login) => {
             Page::new(input.url.clone(), &input.names, MAX_SERIES, login)
                 .read()
                 .await
         }
-        Err(error) => vec![json!({ "name": input.name(), "up": 0, "error": error })],
+        Err(error) => PageRead {
+            name: input.name().to_string(),
+            result: Err(error),
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use maxnines_checks::openmetrics::{Kept, Line};
     use maxnines_collectors::entries::testing::{said, time};
+    use serde_json::json;
 
     use super::*;
 
@@ -721,30 +720,51 @@ mod tests {
         assert!(check_names(&many).is_err());
     }
 
-    /// A running total is said as the page gave it from the first read, as how
-    /// fast it's changing is worked out when it's read.
-    #[test]
-    fn a_running_total_is_said_as_the_page_gave_it_from_the_first_read() {
-        let page = MetricsPage {
-            id: 1,
+    fn page(id: i64) -> MetricsPage {
+        MetricsPage {
+            id,
             host_id: "a".to_string(),
             input: input(),
+        }
+    }
+
+    fn answered(dropped: u64, lines: Vec<Line>) -> PageRead {
+        PageRead {
+            name: "db".to_string(),
+            result: Ok(Kept { dropped, lines }),
+        }
+    }
+
+    fn down() -> PageRead {
+        PageRead {
+            name: "db".to_string(),
+            result: Err("timed out".to_string()),
+        }
+    }
+
+    /// The server only keeps whether a page answered, so a running total is said
+    /// as the page gave it from the first read, as how fast it's rising is worked
+    /// out when it's read.
+    #[test]
+    fn a_running_total_is_said_as_the_page_gave_it_from_the_first_read() {
+        let line = |name: &str, number: f64, total: bool| Line {
+            name: name.to_string(),
+            number,
+            total,
         };
-        let kept = |jobs: f64| {
-            vec![
-                json!({ "name": "db", "up": 1, "dropped": 0 }),
-                json!(["db jobs_total", jobs, true]),
-                json!(["db queue", 1.0, false]),
-            ]
+        let read = |jobs: f64| {
+            let lines = vec![line("jobs_total", jobs, true), line("queue", 1.0, false)];
+            answered(0, lines)
         };
         let reads = PageReads::default();
 
         let of = |name: &str| name.to_string();
         for jobs in [100.0, 130.0] {
-            let (rows, answered) = reads.settle(&page, kept(jobs));
-            assert!(answered);
+            let read = read(jobs);
+            reads.remember(&page(1), &read);
+            assert_eq!(reads.result(1), Some(Ok(0)));
             assert_eq!(
-                said(&entries(&rows, time())),
+                said(&read.entries(time())),
                 [
                     (of("openmetrics.up[db]"), json!(true)),
                     (of("openmetrics.dropped[db]"), json!(0)),
@@ -753,44 +773,16 @@ mod tests {
                 ]
             );
         }
-
-        // A page that doesn't answer is why none of it was read.
-        let down = vec![json!({ "name": "db", "up": 0, "error": "timed out" })];
-        let (rows, answered) = reads.settle(&page, down);
-        assert!(!answered);
-        let why = json!({ "error": "timed out" });
-        assert_eq!(
-            said(&entries(&rows, time())),
-            [
-                (of("openmetrics.up[db]"), json!(false)),
-                (of("openmetrics.dropped[db]"), why.clone()),
-                (of("openmetrics.value[db]"), why.clone()),
-                (of("openmetrics.total[db]"), why),
-            ]
-        );
     }
 
     #[test]
     fn a_read_is_remembered_until_its_page_is_gone() {
-        let page = |id: i64| MetricsPage {
-            id,
-            host_id: "a".to_string(),
-            input: input(),
-        };
-        let up = || {
-            vec![
-                json!({ "name": "db", "up": 1, "dropped": 0 }),
-                json!(["db x", 1.0, false]),
-            ]
-        };
-        let down = || vec![json!({ "name": "db", "up": 0, "error": "timed out" })];
         let reads = PageReads::default();
 
-        let (rows, answered) = reads.settle(&page(1), up());
-        assert!(answered);
-        assert_eq!(rows[1], json!({ "name": "db x", "value": 1.0 }));
-        assert!(!reads.settle(&page(2), down()).1);
-        assert_eq!(reads.result(2).unwrap()["error"], "timed out");
+        reads.remember(&page(1), &answered(3, Vec::new()));
+        assert_eq!(reads.result(1), Some(Ok(3)));
+        reads.remember(&page(2), &down());
+        assert_eq!(reads.result(2), Some(Err("timed out".to_string())));
         assert_eq!(reads.result(9), None);
 
         reads.keep_only(&HashSet::from([1]));

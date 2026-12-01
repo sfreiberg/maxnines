@@ -345,20 +345,15 @@ pub async fn page_rows(state: &AppState, host_id: &str) -> Result<Vec<PageRow>> 
         .into_iter()
         .map(|page| {
             let result = state.page_reads.result(page.id);
-            let result = result.as_ref();
             PageRow {
                 id: page.id,
                 name: page.input.name().to_string(),
                 keeps: page.input.names.len(),
                 sign_in: page.input.sign_in().as_str(),
                 read: result.is_some(),
-                answered: result.is_some_and(|result| result["up"] == 1),
-                error: result
-                    .and_then(|result| result["error"].as_str())
-                    .map(String::from),
-                dropped: result
-                    .and_then(|result| result["dropped"].as_u64())
-                    .unwrap_or_default(),
+                answered: result.as_ref().is_some_and(Result::is_ok),
+                dropped: result.clone().and_then(Result::ok).unwrap_or_default(),
+                error: result.and_then(Result::err),
                 url: page.input.url,
                 interval_secs: page.input.interval.as_secs(),
                 enabled: page.input.enabled,

@@ -5,26 +5,22 @@
 //! have no agent.
 //!
 //! Every series is reported under its page's name and the line as the page wrote
-//! it, such as `localhost:9100 http_requests_total{code="200"}`. Running totals,
-//! which is what counters are, become the change since the last sample, as a rate
-//! needs. Histograms' buckets are left out, which leaves their sum and count,
-//! enough for an average.
+//! it, such as `localhost:9100` and `http_requests_total{code="200"}`. Running
+//! totals, which is what counters are, are sent as the page gave them, and how
+//! fast one is rising is worked out when it's read. Histograms' buckets are left
+//! out, which leaves their sum and count, enough for an average.
 //!
 //! A page can be any size, so what's kept of it is bounded: it's read in one pass
-//! into a short list for each series, and nothing else of it is held between
-//! rounds. The lists only become the rows of a sample when one is taken, as a row
-//! is several times the size.
+//! into a short list of lines, and nothing of it is held between reads.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use maxnines_collectors::descriptions::OPENMETRICS;
-use maxnines_collectors::entries::{Entries, at, filled, owners};
+use maxnines_collectors::entries::Entries;
 use maxnines_protocol::entries::Entry;
 use maxnines_protocol::metrics_page_name;
-use maxnines_protocol::totals::change;
-use serde_json::{Value, json};
 use wildmatch::WildMatch;
 
 use crate::{Login, fetch_page};
@@ -40,7 +36,6 @@ pub const MAX_SERIES: usize = 2_000;
 /// The longest name an alert rule can pick a series by.
 const MAX_NAME_BYTES: usize = 255;
 
-pub const TIMED_OUT: &str = "timed out";
 pub const NO_METRICS: &str = "the page has no metrics in the OpenMetrics format";
 
 /// What a page's `# TYPE` line says a metric is, for the kinds that are read
@@ -57,8 +52,36 @@ enum Kind {
 enum Reported {
     /// A number as it is.
     Level,
-    /// A running total, reported as its change.
+    /// A running total, which only goes up until whatever counts it starts again.
     Total,
+}
+
+/// What one read of a page found: the page's name, and what was kept of it or why
+/// it couldn't be read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageRead {
+    pub name: String,
+    pub result: Result<Kept, String>,
+}
+
+/// What was kept of a page that answered.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Kept {
+    /// How many of its series weren't kept, as they were past the limit or had too
+    /// long a name.
+    pub dropped: u64,
+    pub lines: Vec<Line>,
+}
+
+/// One series of a page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Line {
+    /// The line as the page wrote it, metric and labels, such as
+    /// `http_requests_total{code="200"}`.
+    pub name: String,
+    pub number: f64,
+    /// Whether it's a running total, such as a counter, rather than a level.
+    pub total: bool,
 }
 
 /// A page to read, and what to keep of it.
@@ -116,20 +139,16 @@ impl Page {
         !matches(&self.unwanted) && (self.wanted.is_empty() || matches(&self.wanted))
     }
 
-    /// Fetches the page and gives what's kept of it: a row for the page itself,
-    /// which says why if it couldn't be read, then each series as a short list for
-    /// [`Totals::settle`].
-    pub async fn read(&self) -> Vec<Value> {
-        let read = match fetch_page(&self.url, TIMEOUT, self.login.as_ref()).await {
+    /// Fetches the page and gives what's kept of it, or why it couldn't be read.
+    pub async fn read(&self) -> PageRead {
+        let result = match fetch_page(&self.url, TIMEOUT, self.login.as_ref()).await {
             Ok(text) => read(&text, self).map_err(str::to_string),
             Err(error) => Err(format!("{error:#}")),
         };
-        read.unwrap_or_else(|error| self.failed(&error))
-    }
-
-    /// What's kept of a page that couldn't be read.
-    pub fn failed(&self, error: &str) -> Vec<Value> {
-        vec![json!({ "name": self.name, "up": 0, "error": error })]
+        PageRead {
+            name: self.name.clone(),
+            result,
+        }
     }
 }
 
@@ -186,14 +205,13 @@ fn reported(metric: &str, kinds: &HashMap<&str, Kind>) -> Option<Reported> {
     }
 }
 
-/// What's kept of a page: the row for the page itself, then each series as its
-/// name, its number and whether that's a running total.
-fn read(text: &str, page: &Page) -> Result<Vec<Value>, &'static str> {
+/// What's kept of a page: each series as its line, its number and whether that's
+/// a running total, and how many weren't kept.
+fn read(text: &str, page: &Page) -> Result<Kept, &'static str> {
     // Names are borrowed from the page, which outlives this.
     let mut kinds: HashMap<&str, Kind> = HashMap::new();
-    // The page's own row goes first, once it's known what was dropped.
-    let mut rows = vec![Value::Null];
-    let (mut found, mut dropped) = (false, 0_u64);
+    let mut kept = Kept::default();
+    let mut found = false;
 
     for line in text.lines().map(str::trim) {
         if let Some(comment) = line.strip_prefix('#') {
@@ -223,163 +241,116 @@ fn read(text: &str, page: &Page) -> Result<Vec<Value>, &'static str> {
         let Some(reported) = reported(metric, &kinds) else {
             continue;
         };
-        // A sample is JSON, which has no way to write infinity.
+        // An entry's number can't be infinite.
         if !number.is_finite() || !page.wants(metric) {
             continue;
         }
         let name = if labels.is_empty() {
-            format!("{} {metric}", page.name)
+            metric.to_string()
         } else {
-            format!("{} {metric}{{{labels}}}", page.name)
+            format!("{metric}{{{labels}}}")
         };
-        if rows.len() > page.max_series || name.len() > MAX_NAME_BYTES {
-            dropped += 1;
+        // An alert rule picks a series by the page's name and the line's together.
+        let too_long = page.name.len() + 1 + name.len() > MAX_NAME_BYTES;
+        if kept.lines.len() >= page.max_series || too_long {
+            kept.dropped += 1;
             continue;
         }
-        rows.push(json!([name, number, reported == Reported::Total]));
+        kept.lines.push(Line {
+            name,
+            number,
+            total: reported == Reported::Total,
+        });
     }
 
     if !found {
         return Err(NO_METRICS);
     }
-    rows[0] = json!({ "name": page.name, "up": 1, "dropped": dropped });
-    Ok(rows)
+    Ok(kept)
 }
 
-/// The last total seen for each series, which is what turns the next one into a
-/// change.
-#[derive(Default)]
-pub struct Totals(HashMap<String, f64>);
-
-impl Totals {
-    /// Turns what's kept of the pages into the rows of a sample. A running total
-    /// becomes its change since the last sample, and one seen for the first time is
-    /// left out, as it has nothing to compare with. A total that went backwards
-    /// started again, which counts as no change.
-    ///
-    /// Only the totals in this sample are remembered, so a series that's gone, or
-    /// a whole page that stopped answering, starts afresh if it comes back.
-    pub fn settle(&mut self, kept: Vec<Value>) -> Vec<Value> {
-        self.settled(kept, false)
-    }
-
-    /// As [`settle`](Self::settle), with each running total beside its change, as
-    /// `change_total`. One seen for the first time is kept with only its total,
-    /// as that's known though its change isn't.
-    pub fn settle_with_totals(&mut self, kept: Vec<Value>) -> Vec<Value> {
-        self.settled(kept, true)
-    }
-
-    fn settled(&mut self, kept: Vec<Value>, with_totals: bool) -> Vec<Value> {
-        let mut seen = HashMap::with_capacity(self.0.len());
-        let rows = kept
-            .into_iter()
-            .filter_map(|row| {
-                // A page's own row is already as it's sent.
-                let Value::Array(series) = row else {
-                    return Some(row);
-                };
-                let Ok([Value::String(name), number, Value::Bool(total)]) =
-                    <[Value; 3]>::try_from(series)
-                else {
-                    return None;
-                };
-                if !total {
-                    return Some(json!({ "name": name, "value": number }));
+impl PageRead {
+    /// What the read says, as entries read at `time`, for whoever read it: the
+    /// agent or the server. Whether the page is up is under the page's name, and
+    /// each of its lines under the page's name, then the line, labels and all.
+    pub fn entries(&self, time: DateTime<Utc>) -> Vec<Entry> {
+        let mut entries = Entries::at(time, &OPENMETRICS);
+        let page = self.name.as_str();
+        entries.flag("openmetrics.up", &[page], Some(self.result.is_ok()));
+        let kept = match &self.result {
+            Ok(kept) => kept,
+            // Why it didn't answer is the error of everything it would have said,
+            // which the page's own series speaks for.
+            Err(why) => {
+                let metrics = [
+                    "openmetrics.dropped",
+                    "openmetrics.value",
+                    "openmetrics.total",
+                ];
+                for metric in metrics {
+                    entries.error(metric, &[page], why);
                 }
-                let total = number.as_f64()?;
-                // A total listed twice keeps its first, rather than one being
-                // compared with the other.
-                if seen.contains_key(&name) {
-                    return None;
-                }
-                let (key, last) = match self.0.remove_entry(&name) {
-                    Some((key, last)) => (key, Some(last)),
-                    None => (name.clone(), None),
-                };
-                seen.insert(key, total);
-                let mut row = json!({ "name": name });
-                if let Some(last) = last {
-                    row["change"] = json!(change(last, total));
-                }
-                if with_totals {
-                    row["change_total"] = number;
-                }
-                (last.is_some() || with_totals).then_some(row)
-            })
-            .collect();
-        self.0 = seen;
-        rows
-    }
-}
-
-/// What the rows of pages' reads say, as entries read at `time`, for whoever read
-/// them: the agent or the server. The rows are as [`Totals::settle_with_totals`]
-/// leaves them, each running total beside its change. Each page is under its own
-/// names only, as each is read apart from the others: its own row says whether
-/// it's up, and each of its lines is a row after it, which is a series under the
-/// page's: the page, then the line, labels and all.
-pub fn entries(rows: &[Value], time: DateTime<Utc>) -> Vec<Entry> {
-    let mut entries = Entries::at(time, &OPENMETRICS);
-    // A line's row is named by its page and the line, joined by a space.
-    for page in owners(rows, "up", ' ') {
-        let (name, row) = (page.name, page.item);
-        // A page that didn't answer is a value of whether it's up, and why is
-        // the error of everything it would have said, which the page's own
-        // series speaks for. One that answered says each of its lines, or that
-        // it has none of a kind, so the error ends either way.
-        entries.read("openmetrics.up", &[name], at(row, "up"));
-        let why = filled(at(row, "error")).as_str();
-        entries.read_or("openmetrics.dropped", &[name], at(row, "dropped"), why);
+                return entries.done();
+            }
+        };
+        entries.count("openmetrics.dropped", &[page], Some(kept.dropped));
+        // A page with no lines of a kind has nothing of that kind, which also ends
+        // the error it had while it wasn't answering.
         for (metric, total) in [("openmetrics.value", false), ("openmetrics.total", true)] {
-            let has_lines = page.under.iter().any(|(_, row)| is_total(row) == total);
-            match why {
-                Some(why) => entries.error(metric, &[name], why),
-                None if has_lines => {}
-                None => entries.nothing(metric, &[name]),
+            if !kept.lines.iter().any(|line| line.total == total) {
+                entries.nothing(metric, &[page]);
             }
         }
-        for (line, row) in page.under {
-            match is_total(row) {
-                // The running total as the page gave it, not its change.
-                true => {
-                    entries.read("openmetrics.total", &[name, line], at(row, "change_total"));
-                }
-                false => entries.read("openmetrics.value", &[name, line], at(row, "value")),
-            }
+        for line in &kept.lines {
+            let metric = match line.total {
+                true => "openmetrics.total",
+                false => "openmetrics.value",
+            };
+            entries.number(metric, &[page, &line.name], Some(line.number));
         }
+        entries.done()
     }
-    entries.done()
-}
-
-/// Whether a line's row is a running total's rather than a level's.
-fn is_total(row: &Value) -> bool {
-    row.get("change").is_some() || row.get("change_total").is_some()
 }
 
 #[cfg(test)]
 mod tests {
     use maxnines_collectors::entries::testing::{said, time};
+    use serde_json::{Value, json};
 
     use super::*;
 
+    fn line(name: &str, number: f64, total: bool) -> Line {
+        Line {
+            name: name.to_string(),
+            number,
+            total,
+        }
+    }
+
+    fn answered(name: &str, dropped: u64, lines: Vec<Line>) -> PageRead {
+        PageRead {
+            name: name.to_string(),
+            result: Ok(Kept { dropped, lines }),
+        }
+    }
+
     #[test]
-    fn a_pages_rows_are_entries_under_the_page_and_each_of_its_lines() {
-        let mut totals = Totals::default();
-        let page = json!({ "name": "app:9100", "up": 1, "dropped": 2 });
-        let read = |jobs: f64| {
-            vec![
-                page.clone(),
-                json!(["app:9100 queue", 1.5, false]),
-                json!(["app:9100 jobs_total", jobs, true]),
-            ]
-        };
+    fn a_pages_read_is_entries_under_the_page_and_each_of_its_lines() {
         let of = |name: &str| name.to_string();
-        // The running total as the page gave it, from the first read on.
+        let read = |jobs: f64| {
+            let lines = vec![
+                line("queue", 1.5, false),
+                line("jobs_total", jobs, true),
+                // Listed twice, which keeps its first.
+                line("jobs_total", 999.0, true),
+            ];
+            answered("app:9100", 2, lines)
+        };
+        // The running total as the page gave it, from the first read on, as how fast
+        // it's rising is worked out when it's read.
         for jobs in [100.0, 130.0] {
-            let rows = totals.settle_with_totals(read(jobs));
             assert_eq!(
-                said(&entries(&rows, time())),
+                said(&read(jobs).entries(time())),
                 [
                     (of("openmetrics.up[app:9100]"), json!(true)),
                     (of("openmetrics.dropped[app:9100]"), json!(2)),
@@ -388,26 +359,50 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn a_page_that_failed_says_why_of_everything_and_one_with_no_lines_has_nothing() {
+        let of = |name: &str| name.to_string();
         // One that didn't answer is down, and why is the error of everything it
-        // would have said, and one with no lines has nothing of either kind.
-        let failed = Page::new("http://node/metrics".to_string(), &[], 10, None).failed(TIMED_OUT);
-        let why = json!({ "error": TIMED_OUT });
-        let idle = json!({ "name": "idle", "up": 1, "dropped": 0 });
-        let rows: Vec<Value> = failed.into_iter().chain([idle]).collect();
+        // would have said, with nothing said of its lines.
+        let failed = PageRead {
+            name: "node".to_string(),
+            result: Err("timed out".to_string()),
+        };
+        let why = json!({ "error": "timed out" });
         assert_eq!(
-            said(&entries(&rows, time())),
+            said(&failed.entries(time())),
             [
                 (of("openmetrics.up[node]"), json!(false)),
                 (of("openmetrics.dropped[node]"), why.clone()),
                 (of("openmetrics.value[node]"), why.clone()),
                 (of("openmetrics.total[node]"), why),
+            ]
+        );
+        // One that answered with no lines of a kind has nothing of that kind.
+        assert_eq!(
+            said(&answered("idle", 0, Vec::new()).entries(time())),
+            [
                 (of("openmetrics.up[idle]"), json!(true)),
                 (of("openmetrics.dropped[idle]"), json!(0)),
                 (of("openmetrics.value[idle]"), Value::Null),
                 (of("openmetrics.total[idle]"), Value::Null),
             ]
         );
-        assert_eq!(entries(&[], time()), []);
+        let levels = answered("db", 0, vec![line("queue", 2.0, false)]);
+        assert_eq!(
+            said(&levels.entries(time())),
+            [
+                (of("openmetrics.up[db]"), json!(true)),
+                (of("openmetrics.dropped[db]"), json!(0)),
+                (of("openmetrics.total[db]"), Value::Null),
+                (of("openmetrics.value[db, queue]"), json!(2.0)),
+            ]
+        );
+        // A page without a name can't be told from the others, nor can its lines.
+        let unnamed = answered("", 0, vec![line("queue", 2.0, false)]);
+        assert_eq!(unnamed.entries(time()), []);
     }
 
     const PAGE: &str = r#"# HELP http_requests_total Requests served.
@@ -439,52 +434,61 @@ jobs_created 1700000000
 ";
 
     #[test]
-    fn a_page_becomes_a_row_for_itself_and_a_list_for_each_series() {
-        let rows = read(PAGE, &page(&[], 100)).unwrap();
+    fn a_page_becomes_each_series_as_its_line_number_and_whether_it_is_a_total() {
         assert_eq!(
-            Value::Array(rows),
-            json!([
-                { "name": "app:9100", "up": 1, "dropped": 0 },
-                [r#"app:9100 http_requests_total{method="GET",code="200"}"#, 1027.0, true],
-                [r#"app:9100 http_requests_total{method="POST",path="/a}b \"c\""}"#, 3.0, true],
-                ["app:9100 temperature_celsius", 21.5, false],
-                ["app:9100 request_seconds_sum", 1.5, true],
-                ["app:9100 request_seconds_count", 9.0, true],
-                [r#"app:9100 rpc_seconds{quantile="0.99"}"#, 0.25, false],
-                ["app:9100 rpc_seconds_count", 40.0, true],
-                ["app:9100 untyped_thing", 4.0, false],
-            ])
+            read(PAGE, &page(&[], 100)),
+            Ok(Kept {
+                dropped: 0,
+                lines: vec![
+                    line(
+                        r#"http_requests_total{method="GET",code="200"}"#,
+                        1027.0,
+                        true
+                    ),
+                    line(
+                        r#"http_requests_total{method="POST",path="/a}b \"c\""}"#,
+                        3.0,
+                        true
+                    ),
+                    line("temperature_celsius", 21.5, false),
+                    line("request_seconds_sum", 1.5, true),
+                    line("request_seconds_count", 9.0, true),
+                    line(r#"rpc_seconds{quantile="0.99"}"#, 0.25, false),
+                    line("rpc_seconds_count", 40.0, true),
+                    line("untyped_thing", 4.0, false),
+                ],
+            })
         );
     }
 
     #[test]
     fn a_counter_is_a_total_however_its_type_is_given() {
-        let rows = read(OPENMETRICS, &page(&[], 100)).unwrap();
-        assert_eq!(rows[1..], [json!(["app:9100 jobs_total", 12.0, true])]);
+        let kept = read(OPENMETRICS, &page(&[], 100)).unwrap();
+        assert_eq!(kept.lines, [line("jobs_total", 12.0, true)]);
+    }
+
+    /// The names of the lines kept of [`PAGE`] when these are wanted.
+    fn names(wanted: &[&str]) -> Vec<String> {
+        let kept = read(PAGE, &page(wanted, 100)).unwrap();
+        kept.lines.into_iter().map(|line| line.name).collect()
     }
 
     #[test]
     fn only_wanted_metrics_are_kept() {
-        let rows = read(PAGE, &page(&["http_*", "temperature_celsius"], 100)).unwrap();
-        let names: Vec<&str> = rows[1..].iter().filter_map(|row| row[0].as_str()).collect();
         assert_eq!(
-            names,
+            names(&["http_*", "temperature_celsius"]),
             [
-                r#"app:9100 http_requests_total{method="GET",code="200"}"#,
-                r#"app:9100 http_requests_total{method="POST",path="/a}b \"c\""}"#,
-                "app:9100 temperature_celsius",
+                r#"http_requests_total{method="GET",code="200"}"#,
+                r#"http_requests_total{method="POST",path="/a}b \"c\""}"#,
+                "temperature_celsius",
             ]
         );
-        assert_eq!(rows[0]["dropped"], 0);
+        let kept = read(PAGE, &page(&["http_*"], 100)).unwrap();
+        assert_eq!(kept.dropped, 0);
     }
 
     #[test]
     fn unwanted_metrics_are_left_out_of_what_is_kept() {
-        let names = |wanted: &[&str]| -> Vec<String> {
-            let rows = read(PAGE, &page(wanted, 100)).unwrap();
-            let named = rows[1..].iter().filter_map(|row| row[0].as_str());
-            named.map(String::from).collect()
-        };
         let everything = names(&[]);
         // On its own, it leaves everything else.
         let without = names(&["!http_*"]);
@@ -499,18 +503,20 @@ jobs_created 1700000000
 
     #[test]
     fn series_past_the_limit_are_counted_not_kept() {
-        let rows = read(PAGE, &page(&[], 3)).unwrap();
-        assert_eq!(rows.len(), 4);
-        assert_eq!(
-            rows[0],
-            json!({ "name": "app:9100", "up": 1, "dropped": 5 })
-        );
+        let kept = read(PAGE, &page(&[], 3)).unwrap();
+        assert_eq!(kept.lines.len(), 3);
+        assert_eq!(kept.dropped, 5);
 
-        // A name too long to pick in an alert rule is dropped too.
+        // A name too long to pick in an alert rule is dropped too, counting the
+        // page's name it's picked by.
         let long = format!("thing{{label=\"{}\"}} 1\nthing 2\n", "x".repeat(300));
-        let rows = read(&long, &page(&[], 100)).unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0]["dropped"], 1);
+        let kept = read(&long, &page(&[], 100)).unwrap();
+        assert_eq!(kept.lines, [line("thing", 2.0, false)]);
+        assert_eq!(kept.dropped, 1);
+        let longest = "x".repeat(MAX_NAME_BYTES - "app:9100 ".len());
+        let kept = read(&format!("{longest} 1\nx{longest} 2\n"), &page(&[], 100)).unwrap();
+        assert_eq!(kept.lines, [line(&longest, 1.0, false)]);
+        assert_eq!(kept.dropped, 1);
     }
 
     #[test]
@@ -532,79 +538,5 @@ jobs_created 1700000000
             max_series,
             None,
         )
-    }
-
-    #[test]
-    fn a_series_that_went_away_is_forgotten() {
-        let mut totals = Totals::default();
-        let kept = |names: &[&str]| -> Vec<Value> {
-            let mut kept = vec![json!({ "name": "app:9100", "up": 1, "dropped": 0 })];
-            kept.extend(names.iter().map(|name| json!([name, 5.0, true])));
-            kept.push(json!(["level", 1.5, false]));
-            kept
-        };
-
-        totals.settle(kept(&["a", "b"]));
-        totals.settle(kept(&["b"]));
-        assert_eq!(totals.0.len(), 1);
-
-        // Back again, with nothing to compare with.
-        assert_eq!(
-            totals.settle(kept(&["a", "b"])),
-            [
-                json!({ "name": "app:9100", "up": 1, "dropped": 0 }),
-                json!({ "name": "b", "change": 0.0 }),
-                json!({ "name": "level", "value": 1.5 }),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_running_total_can_be_kept_beside_its_change() {
-        let page = json!({ "name": "app:9100", "up": 1, "dropped": 0 });
-        let kept = |jobs: f64| {
-            vec![
-                page.clone(),
-                json!(["jobs_total", jobs, true]),
-                // Listed twice, which keeps its first.
-                json!(["jobs_total", 999.0, true]),
-                json!(["queue", 1.5, false]),
-            ]
-        };
-        let queue = json!({ "name": "queue", "value": 1.5 });
-
-        // Left out, a total seen for the first time has nothing to say.
-        let mut totals = Totals::default();
-        assert_eq!(totals.settle(kept(100.0)), [page.clone(), queue.clone()]);
-        assert_eq!(
-            totals.settle(kept(130.0)),
-            [
-                page.clone(),
-                json!({ "name": "jobs_total", "change": 30.0 }),
-                queue.clone(),
-            ]
-        );
-
-        // Kept, its total is known before its change is.
-        let mut totals = Totals::default();
-        let first = totals.settle_with_totals(kept(100.0));
-        assert_eq!(
-            first,
-            [
-                page.clone(),
-                json!({ "name": "jobs_total", "change_total": 100.0 }),
-                queue.clone(),
-            ]
-        );
-        let mut totals = Totals::default();
-        totals.settle_with_totals(kept(100.0));
-        assert_eq!(
-            totals.settle_with_totals(kept(130.0)),
-            [
-                page,
-                json!({ "name": "jobs_total", "change": 30.0, "change_total": 130.0 }),
-                queue,
-            ]
-        );
     }
 }

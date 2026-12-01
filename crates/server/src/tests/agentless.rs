@@ -269,11 +269,7 @@ async fn the_server_reads_a_hosts_pages_and_says_whether_it_is_there() {
 
     let presence = server.state.presence.get(&id).unwrap();
     assert!(presence.online);
-    let result = server.state.page_reads.result(page_id).unwrap();
-    assert_eq!(
-        result,
-        json!({ "name": served.address, "up": 1, "dropped": 0 })
-    );
+    assert_eq!(server.state.page_reads.result(page_id), Some(Ok(0)));
 
     // What it read is the host's, under the page's name.
     let path = format!("/api/v1/hosts/{id}/metrics/openmetrics.value?range=1h");
@@ -303,8 +299,7 @@ async fn the_server_reads_a_hosts_pages_and_says_whether_it_is_there() {
     );
     assert!(!server.state.presence.get(&id).unwrap().online);
     let result = server.state.page_reads.result(page_id).unwrap();
-    assert_eq!(result["up"], 0);
-    assert_eq!(result["error"], "the page returned status 503");
+    assert_eq!(result, Err("the page returned status 503".to_string()));
     // Why is what's going wrong reading everything the page would have said.
     let wrong = database.metric_errors(&id).await.unwrap();
     let said: Vec<(&str, &[String], &str)> = wrong
@@ -368,7 +363,7 @@ async fn a_password_that_is_wrong_or_missing_shows_as_the_page_not_answering() {
 
     read_due(&mut scheduler, now).await;
     let result = server.state.page_reads.result(page_id).unwrap();
-    assert_eq!(result["error"], "the page returned status 401");
+    assert_eq!(result, Err("the page returned status 401".to_string()));
 
     // Nothing in the server's environment is called this.
     let unset = json!({
@@ -386,8 +381,8 @@ async fn a_password_that_is_wrong_or_missing_shows_as_the_page_not_answering() {
     );
     let result = server.state.page_reads.result(page_id).unwrap();
     assert_eq!(
-        result["error"],
-        "the environment variable MAXNINES_SECRET_NEVER_SET isn't set"
+        result,
+        Err("the environment variable MAXNINES_SECRET_NEVER_SET isn't set".to_string())
     );
     let presence = server.state.presence.get(&id).unwrap();
     assert!(!presence.online);
@@ -409,7 +404,7 @@ async fn a_page_is_signed_in_to_with_a_token_that_is_never_read_back() {
 
     read_due(&mut scheduler, now).await;
     let result = server.state.page_reads.result(page_id).unwrap();
-    assert_eq!(result["up"], 1, "{result}");
+    assert!(result.is_ok(), "{result:?}");
 
     let page_path = format!("/api/v1/metrics-pages/{page_id}");
     let (_, page) = api(&server, "GET", &page_path, &Value::Null).await;
@@ -446,8 +441,8 @@ async fn a_page_is_signed_in_to_with_a_token_that_is_never_read_back() {
     read_due(&mut scheduler, now + TimeDelta::minutes(1)).await;
     let result = server.state.page_reads.result(page_id).unwrap();
     assert_eq!(
-        result["error"],
-        "the environment variable MAXNINES_SECRET_NEVER_SET isn't set"
+        result,
+        Err("the environment variable MAXNINES_SECRET_NEVER_SET isn't set".to_string())
     );
 
     // A change that says nothing about signing in takes it away.
@@ -457,7 +452,7 @@ async fn a_page_is_signed_in_to_with_a_token_that_is_never_read_back() {
     assert_eq!(page["sign_in"], "none");
     read_due(&mut scheduler, now + TimeDelta::minutes(2)).await;
     let result = server.state.page_reads.result(page_id).unwrap();
-    assert_eq!(result["error"], "the page returned status 401");
+    assert_eq!(result, Err("the page returned status 401".to_string()));
 }
 
 #[tokio::test]
