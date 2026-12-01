@@ -18,18 +18,18 @@ Each line of a page is a series, named by its page and the line as the page wrot
 it:
 
 ```text
-localhost:9100 node_load1
-localhost:8080 http_requests_total{method="GET",code="200"}
+localhost:9100, node_load1
+localhost:8080, http_requests_total{method="GET",code="200"}
 ```
 
 A page's name is its address without `http://`, anything after a `?`, or a path
 that's only `/metrics`, so `http://localhost:8080/app/metrics` is
 `localhost:8080/app`. Two pages in one rule can't have the same name.
 
-| Chart | What's in it |
-| --- | --- |
-| **OpenMetrics values** | Gauges and anything untyped, as the page gave them |
-| **OpenMetrics rates** | Counters, as how fast they're rising each second |
+| Metric | Unit | Series | What it is |
+| --- | --- | --- | --- |
+| `openmetrics.value` | Number | Each page and line | Gauges and anything untyped, as the page gave them |
+| `openmetrics.total` | Per second | Each page and line | Counters, as how fast they're rising each second |
 
 - **Counters** only ever go up, so their rate is what's kept. One that goes
   backwards has started again, and counts as no change that once.
@@ -38,9 +38,9 @@ that's only `/metrics`, so `http://localhost:8080/app/metrics` is
   of its own and they add up quickly. A summary's quantiles are kept as values.
 - A value that isn't a number, or is infinite, is left out.
 
-The charts on a host's page show the busiest few series. To follow particular ones,
-put them on a [dashboard](dashboards.md) or in an alert rule, which pick series by
-name with `*` and `?` for anything: `localhost:8080 http_requests_total*`.
+The charts on a host's page show the busiest few series. An alert rule picks one
+out by its name in brackets:
+`openmetrics.value['localhost:9100, node_load1'] > 4`.
 
 ## Keeping it small
 
@@ -73,10 +73,10 @@ from everything, and alongside names to keep they take away from those:
 
 Two more metrics are there to alert on, and aren't charted:
 
-| Metric | What it says |
-| --- | --- |
-| **OpenMetrics page up** | 1 while a page can be read, 0 when it can't, with why, such as a timeout |
-| **OpenMetrics series over the limit** | How many series a page had that weren't kept |
+| Metric | Unit | Series | What it is |
+| --- | --- | --- | --- |
+| `openmetrics.up` | Yes or no | Each page | Whether the page could be read. When it can't, the host's page says why, such as a timeout |
+| `openmetrics.dropped` | Number | Each page | How many series a page had that weren't kept |
 
 ## Pages that need signing in
 

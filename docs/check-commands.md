@@ -51,12 +51,13 @@ A plugin says how things are by how it exits:
 | 2 | Critical |
 | 3, or anything else | Unknown |
 
-| Metric | What it is |
-|---|---|
-| **Check command status** | The status above, as 0 to 3 |
-| **Check command passing** | Yes while it's OK, no otherwise |
-| **Check command values** | Its performance data, in what each value's unit says, as below |
-| **Check command rates** | Its counters, values written with `c`, as how fast each is changing |
+| Metric | Unit | Series | What it is |
+|---|---|---|---|
+| `command.status` | Number | Each command | The status above, as 0 to 3 |
+| `command.ok` | Yes or no | Each command | Yes while it's OK, no otherwise |
+| `command.message` | Text | Each command | The first line it printed, as below |
+| `command.value` | What each value's unit says | Each command, and each value's label | Its performance data, as below |
+| `command.total` | Per second | Each command, and each value's label | Its counters, values written with `c`, as how fast each is changing |
 
 The first line a plugin prints says why, such as `RAID CRITICAL - md0 degraded`. Up
 to 256 characters of it are sent to the server and shown on the host's metrics page
@@ -72,8 +73,8 @@ values separated by spaces, each as `label=value[unit];warn;crit;min;max`.
 DISK OK - free space: / 3326 MB (56%); | /=2643MB;5948;5958;0;5968 'root inodes'=12%
 ```
 
-Each value becomes a series named by the command and its label, joined by a dot as a
-custom metric's values are, such as `disk./` and `disk.root inodes`. What comes after
+Each value becomes a series named by the command and its label, as a custom
+metric's values are, such as `disk, /` and `disk, root inodes`. What comes after
 the number says what it's in, and goes to the server with every reading:
 
 | Unit | What it is |

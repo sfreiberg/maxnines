@@ -58,29 +58,66 @@ already there, choose it on the form, or press **Add check** on the host's page.
 Deleting a check leaves its host and what the check found, and deleting the host
 deletes its checks.
 
+## What's reported
+
+Each of a check's metrics has a series for the check, by its name, so
+`check.up['www']` is whether the check called `www` passed. A check reports the ones
+its kind reads, and the host's metrics page charts them.
+
+| Metric | Unit | What it is |
+|---|---|---|
+| `check.up` | Yes or no | Whether it passed |
+| `check.error` | Text | Why one that's down is down |
+| `check.kind` | Text | What kind of check it is, such as `http` or `ping` |
+| `check.status` | Number | A website's HTTP status |
+| `check.protocol` | Text | The HTTP version a website answered in |
+| `check.size` | Bytes | The size of a website's page |
+| `check.compressed` | Yes or no | Whether a website's page came compressed |
+| `check.regex_matched` | Yes or no | Whether a website's page matched the check's pattern |
+| `check.records` | Number | How many records a DNS lookup returned |
+| `check.packet_loss` | % | How many pings got no reply |
+| `check.tls_version` | Text | The TLS version agreed |
+| `check.tls_offered` | Yes or no | Whether a mail, FTP or LDAP server asked without TLS says it can use it |
+| `check.cert_valid` | Yes or no | Whether the certificate is one the checking host trusts, in date and all |
+| `check.hostname_valid` | Yes or no | Whether the certificate is for the name checked |
+| `check.cert_valid_from` | A time | When the certificate starts |
+| `check.cert_valid_until` | A time | When the certificate runs out |
+| `check.cert_days` | Number | Days until the certificate runs out |
+| `check.domain_days` | Number | Days until a website's domain registration runs out, as in [domain expiry](#domain-expiry) |
+| `check.domain_expires_at` | A time | When it runs out |
+| `check.server_version` | Text | What the server says it is |
+| `check.signed_in` | Yes or no | Whether the check's account could sign in |
+| `check.host_key` | Text | An SSH server's host key |
+| `check.sign_in_methods` | Text | The ways of signing in an SSH server offers |
+| `check.password_sign_in` | Yes or no | Whether an SSH server offers signing in with a password |
+
+Memcached's own numbers are under [Memcached](#memcached).
+
 ## What's timed
 
 Each check says how long each stage took, in seconds, so a slow answer can be told
 apart from slow DNS. Each stage is timed the same way whatever the kind, and one a
 check doesn't go through is left out. On a check's page, the stages are lines on
 its **Response time** chart. On its host's metrics page, and in alert rules, each
-is a metric of its own, by the name in the Chart column.
+is a metric of its own.
 
-| Field | Chart | What it is |
+| Metric | Chart | What it is |
 |---|---|---|
-| `dns_secs` | **DNS lookup time** | Looking up the target's name, or asking the DNS server, for a DNS check |
-| `connect_secs` | **Connection time** | Opening the TCP connection, once the address is known, and nothing after it: no TLS, greeting or signing in |
-| `tls_secs` | **TLS handshake time** | The TLS handshake, for a website, a certificate, and mail, FTP, LDAP and the rest over TLS |
-| `first_byte_secs` | **Time to first byte** | A website, and a UniFi console's first answer: from sending the request to the answer starting |
-| `download_secs` | **Download time** | A website, and a UniFi console's first answer: reading the rest of it |
-| `search_secs` | **Directory search time** | LDAP, signed in: reading the entry the directory's data starts at |
-| `round_trip_secs` | **Test message round trip** | MQTT: a test message going to the broker and coming back |
-| `response_secs` | **Check response time** | The whole check, when it worked, signing in included |
-| `rtt_min_secs`, `rtt_max_secs`, `rtt_stddev_secs` | | A ping's fastest and slowest replies, and how much they varied |
+| `check.dns` | **DNS lookup time** | Looking up the target's name, or asking the DNS server, for a DNS check |
+| `check.connect` | **Connection time** | Opening the TCP connection, once the address is known, and nothing after it: no TLS, greeting or signing in |
+| `check.tls` | **TLS handshake time** | The TLS handshake, for a website, a certificate, and mail, FTP, LDAP and the rest over TLS |
+| `check.first_byte` | **Time to first byte** | A website, and a UniFi console's first answer: from sending the request to the answer starting |
+| `check.download` | **Download time** | A website, and a UniFi console's first answer: reading the rest of it |
+| `check.search` | **Directory search time** | LDAP, signed in: reading the entry the directory's data starts at |
+| `check.round_trip` | **Test message round trip** | MQTT: a test message going to the broker and coming back |
+| `check.response` | **Check response time** | The whole check, when it worked, signing in included |
+| `check.rtt_min` | **Fastest ping round trip** | A ping's fastest reply |
+| `check.rtt_max` | **Slowest ping round trip** | A ping's slowest reply |
+| `check.rtt_stddev` | **Ping round trip deviation** | How much a ping's replies varied |
 
 A database or Redis check opens a connection to time it, then its driver connects
-again to do its work, so signing in shows in `response_secs` and never in
-`connect_secs`.
+again to do its work, so signing in shows in `check.response` and never in
+`check.connect`.
 
 ## Ping
 
@@ -94,13 +131,16 @@ use there, and pings the name's IPv4 address if it has one.
 
 A Memcached check asks for Memcached's `stats` in its plain-text protocol, and reports:
 
-| Field | Chart | What it is |
+| Metric | Unit | What it is |
 |---|---|---|
-| `server_version` | | Memcached's version |
-| `connections` | **Open connections** | Connections it has open, the check's own included |
-| `memory_used_bytes`, `memory_limit_bytes` | **Cache memory used**, **Cache memory used of its limit** | What its keys take, and what they're allowed (`-m`) |
-| `hit_rate_percent` | **Cache hit rate** | Of the reads since it started, the share it had the key for |
-| `evictions` | **Cache evictions** | Keys dropped to make room since it started, which grows when it's too small |
+| `check.connections` | Number | Connections it has open, the check's own included |
+| `check.memory_used` | Bytes | What its keys take |
+| `check.memory_limit` | Bytes | What they're allowed (`-m`) |
+| `check.memory_usage` | % | What they take of what they're allowed |
+| `check.hit_rate` | % | Of the reads since it started, the share it had the key for |
+| `check.evictions` | Number | Keys dropped to make room since it started, which grows when it's too small |
+
+Its version is `check.server_version`.
 
 A check keeps nothing between runs, so the hit rate and evictions are since Memcached
 last started, not since the last run. A sudden drop in the hit rate shows best on a
@@ -140,7 +180,7 @@ start**. Without it, a check of an LDAPS port says it answered in TLS, or closed
 the connection without answering, which is how such a port takes what isn't TLS.
 
 It then reads the directory's root entry, which says where its data starts and,
-for some servers such as 389 Directory Server, what it is, in `server_version`.
+for some servers such as 389 Directory Server, what it is, in `check.server_version`.
 OpenLDAP and Active Directory don't say. A server that won't let anyone read its
 root entry without signing in still counts as up, as it answered as LDAP.
 
@@ -149,7 +189,7 @@ the directory's data starts at, such as `dc=example,dc=com`, asking for none of 
 attributes, which shows the directory's database is working. That's Active
 Directory's own domain, or the first of the server's naming contexts the account can
 read, as a server can list one of its own first, such as OpenLDAP's `cn=accesslog`.
-How long the read that worked takes is `search_secs`, the **Directory search
+How long the read that worked takes is `check.search`, the **Directory search
 time**. Signed in, a
 check that can't read the root entry, or finds no naming contexts in it, counts as
 down, saying why. The username is the account's DN, such
@@ -174,7 +214,7 @@ down when it's saved.
 
 Given a **Test message topic**, such as `monitoring/maxnines`, the check subscribes
 to it, sends a message there that no other would, and waits for it to come back.
-How long that takes from sending it is `round_trip_secs`, the **Test message round
+How long that takes from sending it is `check.round_trip`, the **Test message round
 trip**, which is how long a message takes to pass through the broker. Both go at most once and the
 message isn't retained, so nothing is left on the topic. A broker whose rules don't
 let the account send to the topic, or read it, usually drops the message without
@@ -371,8 +411,8 @@ account's first sign-in after the server restarts. Tick **Use TLS** for MySQL 8.
 
 Without signing in, an SSH check reports the server's host key, as its SHA-256
 fingerprint, and the ways it offers to sign in, such as `publickey, password`. **SSH
-offers password sign-in** is 1 while a password is accepted, to alert on for servers
-that should only take keys. A server offering `keyboard-interactive` counts, as that's
+offers password sign-in**, `check.password_sign_in`, is true while a password is
+accepted, to alert on for servers that should only take keys. A server offering `keyboard-interactive` counts, as that's
 how a password is usually asked for through PAM, as FreeBSD does by default. From
 outside, it can't be told from a server that uses it only for a one-time code after a
 key, which counts too: there, set `KbdInteractiveAuthentication no` if it isn't needed,

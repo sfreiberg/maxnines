@@ -897,6 +897,10 @@ mod tests {
         ("database-stats", &["database_accounts"]),
         ("unifi", &["unifi"]),
         ("custom-metrics", &["custom"]),
+        ("checks", &["checks"]),
+        ("check-commands", &["commands"]),
+        ("openmetrics", &["openmetrics"]),
+        ("api-server", &["server"]),
     ];
 
     /// The pages that list a built-in database template's metrics, each with the
@@ -908,10 +912,6 @@ mod tests {
         ("collectors-mongodb", "mongodb"),
         ("collectors-redis", "redis"),
     ];
-
-    /// Collectors whose metrics are described elsewhere, without a table of every
-    /// metric yet. Move one to `COLLECTOR_PAGES` once its page has one.
-    const NO_METRIC_TABLE_YET: &[&str] = &["checks", "commands", "openmetrics", "server"];
 
     /// The metric each row of a page's tables starts with, such as `cpu.usage` in
     /// ``| `cpu.usage` | % | ...``.
@@ -998,7 +998,6 @@ mod tests {
         let documented: HashSet<&str> = COLLECTOR_PAGES
             .iter()
             .flat_map(|(_, collectors)| collectors.iter().copied())
-            .chain(NO_METRIC_TABLE_YET.iter().copied())
             .collect();
         for metric in crate::metrics::built_in() {
             assert!(

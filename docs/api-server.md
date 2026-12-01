@@ -84,10 +84,22 @@ curl -H "Authorization: Bearer $MAXNINES_API_KEY" "$MAXNINES_URL/api/v1/server"
 The server records its own numbers every 15 seconds as the built-in host `server`,
 along with `cpu`, `memory`, `disk` and `network` for the host it's on. Nothing has
 to be installed for this. They work like any host's metrics, including in alert
-rules. Read them with the same route, using metrics such as `server.metrics` (metrics
-stored per second), `server.samples`, `server.write_queue`, `server.write_time`,
-`server.hosts`, `server.alerts`, `server.database_size`, `server.series`,
-`server.memory`, `server.cpu`, `server.open_files` and `cpu.usage`:
+rules. Read them with the same route, by these names, or the host's own such as
+`cpu.usage`:
+
+| Metric | Unit | Series | What it is |
+| --- | --- | --- | --- |
+| `server.metrics` | Per second | | Readings stored |
+| `server.samples` | Per second | `Saved`, `Failed` | Samples stored, and those that couldn't be |
+| `server.write_queue` | Number | | Samples waiting to be stored |
+| `server.write_time` | Seconds | | The slowest write |
+| `server.series` | Number | | Series stored |
+| `server.hosts` | Number | `Online`, `Approved`, `Waiting` | Hosts, by state |
+| `server.alerts` | Number | | Open alerts |
+| `server.database_size` | Bytes | `Metrics`, `Write-ahead log`, `Main` | Its databases' size on disk |
+| `server.memory` | Bytes | | The server's memory |
+| `server.cpu` | % | | The server's CPU |
+| `server.open_files` | Number | | Files the server has open |
 
 ```sh
 curl -H "Authorization: Bearer $MAXNINES_API_KEY" \
