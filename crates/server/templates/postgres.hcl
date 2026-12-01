@@ -91,7 +91,7 @@ template "postgres" {
       checksum_failures = { title = "PostgreSQL checksum failures", total = true }
       blocks_read       = { title = "PostgreSQL blocks read from disk", total = true, description = "Blocks read from disk rather than memory" }
       blocks_hit        = { title = "PostgreSQL blocks found in memory", total = true, description = "Blocks found in memory" }
-      # Worked out from the other columns as each sample arrives.
+      # Worked out from the other columns whenever it's read.
       cache_hit = {
         title       = "PostgreSQL cache hit rate"
         value       = "rate(blocks_hit) / (rate(blocks_hit) + rate(blocks_read)) * 100"
@@ -380,7 +380,6 @@ template "postgres" {
 
   alert "replica_lagging" {
     name     = "PostgreSQL replica lagging"
-    when     = "role == 'replica'"
     warning  = "lag > duration('30s')"
     critical = "lag > duration('5m')"
     for      = "2m"
@@ -390,7 +389,6 @@ template "postgres" {
   # Lagging but still receiving is a slow replica; not receiving is a broken one.
   alert "replica_not_receiving" {
     name     = "PostgreSQL replica not receiving"
-    when     = "role == 'replica'"
     critical = "!receiving"
     for      = "2m"
     summary  = "{{ hostname }}: replica {{ instance }} hasn't received anything from its primary for {{ last_received }}"
@@ -398,7 +396,6 @@ template "postgres" {
 
   alert "standby_lagging" {
     name     = "PostgreSQL standby falling behind"
-    when     = "role == 'primary'"
     warning  = "standby_repl_lag > duration('30s')"
     critical = "standby_repl_lag > duration('5m')"
     for      = "2m"
@@ -409,7 +406,6 @@ template "postgres" {
   alert "too_few_standbys" {
     enabled  = false
     name     = "PostgreSQL too few standbys"
-    when     = "role == 'primary'"
     critical = "standbys < 1"
     for      = "2m"
     summary  = "{{ hostname }}: only {{ standbys }} standbys are streaming from {{ instance }}"
@@ -440,7 +436,6 @@ template "postgres" {
 
   alert "archiving_failing" {
     name     = "PostgreSQL WAL archiving failing"
-    when     = "archiving"
     critical = "archive_failing"
     for      = "5m"
     summary  = "{{ hostname }}: {{ instance }} can't archive WAL, so it piles up on disk"

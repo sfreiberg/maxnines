@@ -206,7 +206,6 @@ template "redis" {
   # minutes, as other databases' replicas get.
   alert "replica_not_receiving" {
     name     = "Redis replica not receiving"
-    when     = "role == 'slave'"
     critical = "!receiving"
     for      = "2m"
     summary  = "{{ hostname }}: replica {{ instance }}'s link to its primary is down"

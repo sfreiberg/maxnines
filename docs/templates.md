@@ -520,7 +520,9 @@ still show what was read.
 An alert with `when` or `since` is only for the databases where what discovery last
 found fits them, such as only replicas for `role == 'replica'`: it isn't checked on a
 host until discovery has found something there, and only the series of those databases
-are. Agents send what discovery finds with their samples, and the server keeps the
+are. An alert on metrics only a query with a `when` reads needs none of its own, as
+what that query read only counts where it runs: an alert on a lag only a replica's
+query reads is only ever about replicas. Agents send what discovery finds with their samples, and the server keeps the
 newest for each database a template runs for on each host. It's forgotten once the
 agent isn't sent that template for that database any more, as when the database
 leaves the agent's config or the template is turned off or no longer for the host,

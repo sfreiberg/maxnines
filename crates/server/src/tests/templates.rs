@@ -572,18 +572,7 @@ async fn a_template_alert_on_its_own_metrics_is_checked_and_knows_what_discovery
         .filter(|alert| alert.rule.picks_by_discovery())
         .map(|alert| alert.key.as_str())
         .collect();
-    assert_eq!(
-        waiting,
-        [
-            "checksum_failures",
-            "replica_lagging",
-            "replica_not_receiving",
-            "standby_lagging",
-            "too_few_standbys",
-            "slot_lost",
-            "archiving_failing"
-        ]
-    );
+    assert_eq!(waiting, ["checksum_failures", "slot_lost"]);
     let off = alerts
         .iter()
         .find(|alert| alert.rule.rule.name == "PG too few standbys")
@@ -644,8 +633,8 @@ async fn a_templates_alert_is_changed_through_the_alert_rules_api_by_its_short_n
     assert_eq!(status, 200, "{shown}");
     assert_eq!(shown["template"]["alert"], "replica_lagging");
     assert_eq!(shown["template"]["key"], "pg");
-    // It's only for replicas, which discovery says.
-    assert_eq!(shown["template"]["when"], "role == 'replica'");
+    // It needs no `when` of its own, as only a replica's query reads its lag.
+    assert_eq!(shown["template"]["when"], Value::Null);
 
     let mut changed = shown.clone();
     changed["warning"] = json!("lag > duration('1m')");

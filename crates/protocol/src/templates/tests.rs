@@ -90,7 +90,12 @@ fn the_postgres_template_is_read_as_written() {
         .find(|a| a.key == "too_few_standbys")
         .unwrap();
     assert!(!too_few.enabled);
-    assert_eq!(too_few.when.as_deref(), Some("role == 'primary'"));
+    let checksums = template
+        .alerts
+        .iter()
+        .find(|a| a.key == "checksum_failures")
+        .unwrap();
+    assert_eq!(checksums.since.as_deref(), Some("12"));
 }
 
 #[test]
