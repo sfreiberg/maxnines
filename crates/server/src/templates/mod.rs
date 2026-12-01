@@ -290,22 +290,47 @@ pub fn check(template: &Template, facts: &Value, catalog: &Catalog) -> Vec<Probl
     problems
 }
 
-/// A metric that two of a template's queries or counters blocks give with different
-/// labels. A metric's series are named by its labels' values, in order, so each of
-/// the two would name its series its own way. A column only for working others out,
-/// whose name starts with `_`, counts, as it's stored too. Parts that never run
-/// together count as well, as each names the same metric's series.
-fn labelled_apart(template: &Template) -> Vec<Problem> {
+/// A part of a template that gives metrics, by its key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Part {
+    Query(String),
+    Counters(String),
+}
+
+impl std::fmt::Display for Part {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Query(key) => write!(f, "query {key:?}"),
+            Self::Counters(key) => write!(f, "counters {key:?}"),
+        }
+    }
+}
+
+/// A metric one of a template's parts gives, where the part says so, with the
+/// labels its series have there, less what the template runs for.
+struct Given {
+    metric: String,
+    part: Part,
+    place: Place,
+    field: &'static str,
+    labels: Vec<String>,
+}
+
+/// Every metric each of a template's queries and counters blocks gives, in the
+/// order they're written: a query's columns that aren't labels, and the metrics it
+/// says more about that aren't columns, which are worked out from others, and a
+/// counters block's metrics. A column only for working others out, whose name
+/// starts with `_`, is among them, as it's stored too.
+fn given(template: &Template) -> Vec<Given> {
     let own = |labels: Vec<String>| -> Vec<String> {
         labels
             .into_iter()
             .filter(|label| label != INSTANCE_LABEL)
             .collect()
     };
-    // Each metric a part gives, where the part says so, and its labels.
-    let mut given: Vec<(String, Place, &'static str, String, Vec<String>)> = Vec::new();
+    let mut given = Vec::new();
     for (index, query) in template.queries.iter().enumerate() {
-        let part = format!("query {:?}", query.key);
+        let part = Part::Query(query.key.clone());
         let columns = query_columns(template, query).unwrap_or_default();
         let field = |column: &String| match query.columns.contains_key(column) {
             true => "columns",
@@ -315,47 +340,78 @@ fn labelled_apart(template: &Template) -> Vec<Problem> {
             .iter()
             .filter(|column| !query.labels.contains(column))
         {
-            let labels = own(query.labels.clone());
-            given.push((
-                column.clone(),
-                Place::Query(index),
-                field(column),
-                part.clone(),
-                labels,
-            ));
+            given.push(Given {
+                metric: column.clone(),
+                part: part.clone(),
+                place: Place::Query(index),
+                field: field(column),
+                labels: own(query.labels.clone()),
+            });
         }
         for (number, metric) in query.metrics.iter().enumerate() {
             if !columns.contains(&metric.key) {
-                let place = Place::QueryMetric(index, number);
-                let labels = own(query.labels.clone());
-                given.push((metric.key.clone(), place, "key", part.clone(), labels));
+                given.push(Given {
+                    metric: metric.key.clone(),
+                    part: part.clone(),
+                    place: Place::QueryMetric(index, number),
+                    field: "key",
+                    labels: own(query.labels.clone()),
+                });
             }
         }
     }
     for (index, counters) in template.counters.iter().enumerate() {
-        let part = format!("counters {:?}", counters.key);
         for (number, metric) in counters.metrics.iter().enumerate() {
-            let place = Place::CountersMetric(index, number);
-            let labels = own(counters.labels());
-            given.push((metric.key.clone(), place, "key", part.clone(), labels));
+            given.push(Given {
+                metric: metric.key.clone(),
+                part: Part::Counters(counters.key.clone()),
+                place: Place::CountersMetric(index, number),
+                field: "key",
+                labels: own(counters.labels()),
+            });
         }
     }
+    given
+}
 
+/// The parts of a template that give each of its metrics, by the metric's short
+/// name. Several can give one, such as a query for each version of a database,
+/// picked by their `when`.
+pub fn parts_giving(template: &Template) -> HashMap<String, Vec<Part>> {
+    let mut parts: HashMap<String, Vec<Part>> = HashMap::new();
+    for one in given(template) {
+        let giving = parts.entry(one.metric).or_default();
+        if !giving.contains(&one.part) {
+            giving.push(one.part);
+        }
+    }
+    parts
+}
+
+/// A metric that two of a template's queries or counters blocks give with different
+/// labels. A metric's series are named by its labels' values, in order, so each of
+/// the two would name its series its own way. A column only for working others out
+/// counts, as it's stored too. Parts that never run together count as well, as
+/// each names the same metric's series.
+fn labelled_apart(template: &Template) -> Vec<Problem> {
+    let given = given(template);
     let mut problems = Vec::new();
-    for (at, (key, place, field, _, labels)) in given.iter().enumerate() {
-        let first = given[..at].iter().find(|(other, ..)| other == key);
-        let Some((_, _, _, other, theirs)) = first else {
+    for (at, here) in given.iter().enumerate() {
+        let first = given[..at].iter().find(|other| other.metric == here.metric);
+        let Some(there) = first else {
             continue;
         };
-        if theirs != labels {
+        if there.labels != here.labels {
             let message = format!(
-                "{key:?} is given by {other} too, with other labels ({} there, {} here): a \
+                "{:?} is given by {} too, with other labels ({} there, {} here): a \
                  metric's series are all named by the same labels, in the same order, so \
                  give the two the same labels or one of them another name",
-                list_or_none(theirs),
-                list_or_none(labels),
+                here.metric,
+                there.part,
+                list_or_none(&there.labels),
+                list_or_none(&here.labels),
             );
-            problems.push(Problem::new(*place, field, message));
+            problems.push(Problem::new(here.place, here.field, message));
         }
     }
     problems

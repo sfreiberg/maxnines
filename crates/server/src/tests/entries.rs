@@ -679,6 +679,109 @@ async fn a_host_that_is_not_reporting_has_nothing_current() {
     assert_eq!(hosts().await, expected);
 }
 
+/// A template's query runs for a database while its `when` holds of what discovery
+/// found there. Once it doesn't, or the database is gone, nothing newer will be
+/// said of what it read, so what was last said isn't how things are.
+#[tokio::test]
+async fn a_template_query_that_no_longer_runs_has_nothing_current() {
+    use maxnines_protocol::templates::work::Discovered;
+
+    const ROLES: &str = r#"template "stock" {
+  name     = "Stock"
+  database = "postgres"
+  discover "server" {
+    sql = "SELECT 'primary' AS role"
+  }
+  query "orders" {
+    sql = "SELECT count(*) AS waiting FROM orders"
+  }
+  query "standbys" {
+    when = "role == 'primary'"
+    sql  = "SELECT 1 AS lag"
+    metrics = {
+      lag_doubled = { value = "lag * 2" }
+    }
+  }
+}"#;
+
+    let (server, _reader) = start_storing().await;
+    let host = identity();
+    let id = host.id();
+    let mut client = server.connect_approved(&host, "db-1").await;
+    TestServer::next_config(&mut client).await;
+    let databases = |names: &[&str]| AgentMessage::Facts {
+        facts: json!({ "agent": { "databases": names
+            .iter()
+            .map(|name| (name.to_string(), json!("postgres")))
+            .collect::<serde_json::Map<String, Value>>() } }),
+    };
+    send(&mut client, &databases(&["a", "b"])).await;
+    server.wait_for_facts(&id, 1).await;
+    let database = &server.state.database;
+    let template = crate::templates::load(ROLES, &json!({}), &database.catalog()).unwrap();
+    database
+        .create_template(&template, crate::times::now())
+        .await
+        .unwrap();
+    TestServer::next_config(&mut client).await;
+    let found = |role: &str, database: &str| Discovered {
+        template: "stock".to_string(),
+        database: Some(database.to_string()),
+        values: json!({ "role": role }).as_object().unwrap().clone(),
+    };
+    let discovered = AgentMessage::Discovered {
+        time: lately(30),
+        found: vec![found("primary", "a"), found("primary", "b")],
+    };
+    send(&mut client, &discovered).await;
+    TestServer::next_config(&mut client).await;
+
+    say(
+        &mut client,
+        vec![
+            entry("stock.lag", &["a"], lately(20), number("1")),
+            entry("stock.lag", &["b"], lately(20), number("2")),
+            entry("stock.waiting", &["a"], lately(20), number("3")),
+            entry("stock.waiting", &["b"], lately(20), number("4")),
+        ],
+    )
+    .await;
+    let newest = async |name: &str| {
+        let metric = database.catalog().find(name).unwrap().clone();
+        let metrics = &server.state.metrics;
+        let newest = metrics.newest(&metric, crate::times::now()).await.unwrap();
+        let mut read: Vec<(String, f64)> = newest
+            .into_iter()
+            .inspect(|reading| assert_eq!(reading.host_id, id))
+            .map(|reading| (reading.series, reading.value))
+            .collect();
+        read.sort_by(|a, b| a.0.cmp(&b.0));
+        read
+    };
+    let both = |one: f64, two: f64| vec![("a".to_string(), one), ("b".to_string(), two)];
+    assert_eq!(newest("stock.lag").await, both(1.0, 2.0));
+    assert_eq!(newest("stock.lag_doubled").await, both(2.0, 4.0));
+
+    // A replica isn't sent the query, so neither its own metric nor what's worked
+    // out from it is current there. The other query's are as they were.
+    let now_a_replica = AgentMessage::Discovered {
+        time: lately(10),
+        found: vec![found("replica", "a")],
+    };
+    send(&mut client, &now_a_replica).await;
+    TestServer::next_config(&mut client).await;
+    let only_b = |two: f64| vec![("b".to_string(), two)];
+    assert_eq!(newest("stock.lag").await, only_b(2.0));
+    assert_eq!(newest("stock.lag_doubled").await, only_b(4.0));
+    assert_eq!(newest("stock.waiting").await, both(3.0, 4.0));
+
+    // Nor is anything read of a database the host no longer has.
+    send(&mut client, &databases(&["a"])).await;
+    TestServer::next_config(&mut client).await;
+    assert_eq!(newest("stock.lag").await, []);
+    assert_eq!(newest("stock.waiting").await, [("a".to_string(), 3.0)]);
+}
+
 /// A check is something a host is told to run by name. Once it isn't, nothing
 /// newer will be said of it, so what was last said of it isn't how things are.
 #[tokio::test]

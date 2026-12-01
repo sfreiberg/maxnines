@@ -12,7 +12,6 @@
 use std::collections::BTreeMap;
 
 use anyhow::Result;
-use maxnines_checks::databases::is_database;
 use maxnines_checks::templates::entries::ACCOUNT_METRICS;
 use maxnines_protocol::entries::split_metric;
 use maxnines_protocol::templates::work::TemplateWork;
@@ -20,7 +19,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::UP;
-use super::hosts::{DatabaseKinds, agent_databases};
+use super::hosts::{DatabaseKinds, agent_databases, agentless_databases};
 use super::work::{Discoveries, assigned_work, instance_of};
 use crate::app_state::AppState;
 use crate::facts::unflatten;
@@ -185,19 +184,7 @@ pub async fn runs(
         let facts = unflatten(&flat);
         let databases: DatabaseKinds = match host.is_agentless() {
             // What the server reads itself, through its database checks.
-            true => checks
-                .iter()
-                .filter(|check| {
-                    check.input.host_id == host.id
-                        && check.input.enabled
-                        && check.input.read_stats
-                        && is_database(check.input.check.kind)
-                })
-                .map(|check| {
-                    let kind = check.input.check.kind.as_str().to_string();
-                    (check.input.check.name.clone(), kind)
-                })
-                .collect(),
+            true => agentless_databases(&checks, &host.id),
             false => agent_databases(&facts),
         };
         let on = Host::new(&facts, &host.id);

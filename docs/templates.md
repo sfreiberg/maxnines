@@ -507,6 +507,14 @@ labels' values, such as `main, slot_a`, what a database template runs for coming
 first. An alert on them with nothing sent yet doesn't fire, as missing data never
 does.
 
+What a query or counters block read is current for as long as it runs there. Once
+it doesn't, as its `when` or `since` no longer holds of what discovery found, the
+database has gone from the agent's config or the template is no longer for the host,
+nothing newer will be read, so what it last read is left out of what's current on the
+host's page and in the API, and no alert rule sees it: an alert on a replica's lag
+ends when the replica becomes a primary, whatever its own `when` says. Its charts
+still show what was read.
+
 An alert with `when` or `since` is only for the databases where what discovery last
 found fits them, such as only replicas for `role == 'replica'`: it isn't checked on a
 host until discovery has found something there, and only the series of those databases

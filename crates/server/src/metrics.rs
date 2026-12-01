@@ -846,14 +846,14 @@ impl Metrics {
                 .context("reading metrics")??;
         let reported = self.reported(currency).await?;
         newest.retain(|reading| reported.reporting.contains(&reading.host_id));
-        let Some(collector) = configured(metric) else {
+        let collector = configured(metric);
+        if collector.is_none() && metric.template.is_none() {
             return Ok(newest);
-        };
+        }
         let mut current = Vec::with_capacity(newest.len());
         for reading in newest {
             let items = self.items(currency, &reading.host_id).await?;
-            let item = series_values(&reading.series).into_iter().next();
-            if item.is_some_and(|item| items.has(collector, &item)) {
+            if items.reads(metric, &series_values(&reading.series)) {
                 current.push(reading);
             }
         }
@@ -935,13 +935,7 @@ impl Metrics {
         let told = self.items(currency, host_id).await?;
         readings.retain(|reading| {
             let metric = metrics.iter().find(|metric| metric.name == reading.metric);
-            match metric.and_then(|metric| configured(metric)) {
-                Some(collector) => {
-                    let item = reading.series.first();
-                    item.is_some_and(|item| told.has(collector, item))
-                }
-                None => true,
-            }
+            metric.is_none_or(|metric| told.reads(metric, &reading.series))
         });
         Ok(Some(HostCurrent { readings, told }))
     }
@@ -1022,8 +1016,8 @@ struct Reported {
 /// The collector whose items the server knows that reads a metric, for a metric
 /// read an item at a time, the item being the first part of its series. A
 /// template's is read a database at a time, which isn't something a host is told
-/// to read by name here.
-fn configured(metric: &Metric) -> Option<&'static str> {
+/// to read by name.
+pub fn configured(metric: &Metric) -> Option<&'static str> {
     match metric.stored.per_item && metric.template.is_none() {
         true => Items::known_for(&metric.collector),
         false => None,

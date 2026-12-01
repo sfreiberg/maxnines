@@ -1894,7 +1894,14 @@ async fn store_shop(server: &TestServer, host_id: &str, time: Timestamp, waiting
 async fn a_templates_metrics_are_listed_charted_and_alerted_on_like_any_other() {
     let server = start_with_metrics().await;
     let host = identity();
-    let _client = server.connect_approved(&host, "web-1").await;
+    let mut client = server.connect_approved(&host, "web-1").await;
+    TestServer::next_config(&mut client).await;
+    // Its database, which the template reads.
+    let facts = AgentMessage::Facts {
+        facts: json!({ "agent": { "databases": { "main": "postgres" } } }),
+    };
+    send(&mut client, &facts).await;
+    server.wait_for_facts(&host.id(), 1).await;
     let database = &server.state.database;
     let template = crate::templates::load(SHOP, &json!({}), &database.catalog()).unwrap();
     let id = database

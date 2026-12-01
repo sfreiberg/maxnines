@@ -10,7 +10,9 @@
 //! A check, a check command, a watched file or a page is something a host was
 //! told to read by name. Once it's no longer told to, nothing newer will ever be
 //! said of it, so what was last said isn't current: [`Items`] has what a host is
-//! told to read now.
+//! told to read now. The same goes for a template's query or counters block that
+//! no longer runs for a database, as its `when` no longer holds of what discovery
+//! found there, or the database is gone.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -21,10 +23,18 @@ use maxnines_collectors::descriptions::AGENT_COLLECTOR;
 use maxnines_protocol::{CollectorSettings, default_status_page, metrics_page_name};
 use tracing::error;
 
+use maxnines_protocol::entries::split_metric;
+use maxnines_protocol::templates::work::TemplateWork;
+
 use crate::agent_configs::AgentConfigs;
+use crate::facts::{FlatFacts, unflatten};
+use crate::metrics::Metric;
 use crate::models::Database;
 use crate::presence::Presence;
 use crate::registration::{HostRecord, Registry};
+use crate::rule_engine::Host;
+use crate::templates::hosts::{RunningTemplates, agentless_databases};
+use crate::templates::work::work_for;
 use crate::times::Timestamp;
 
 /// A connected host isn't reporting once it has sent nothing for this many of its
@@ -139,16 +149,42 @@ impl Reporting {
     /// config has.
     pub async fn items(&self, host_id: &str) -> Result<Items> {
         let mut items = Items::default();
-        for check in self.database.list_remote_checks().await? {
+        let checks = self.database.list_remote_checks().await?;
+        for check in &checks {
             if check.input.host_id == host_id && check.input.enabled {
-                items.add(CHECKS, check.input.check.name);
+                items.add(CHECKS, check.input.check.name.clone());
             }
         }
         for page in self.database.metrics_pages_of(host_id).await? {
             items.add(OPENMETRICS, page.input.name().to_string());
         }
-        let host = self.registry.get(host_id).await;
-        if host.is_none_or(|host| host.is_local() || host.is_agentless()) {
+        // The server's own database is read as the server starts, whatever its
+        // templates say since, so all of what's read of it is current.
+        let Some(host) = self
+            .registry
+            .get(host_id)
+            .await
+            .filter(|host| !host.is_local())
+        else {
+            return Ok(items);
+        };
+        let templates = self.database.running_templates();
+        if host.is_agentless() {
+            let facts: FlatFacts = self
+                .database
+                .current_facts(host_id)
+                .await?
+                .into_iter()
+                .map(|fact| (fact.name, fact.value))
+                .collect();
+            let facts = unflatten(&facts);
+            let on = Host::new(&facts, host_id);
+            let databases = agentless_databases(&checks, host_id);
+            let found = self.database.discoveries(host_id).await?;
+            items.templates = Some(TemplatesRead {
+                work: work_for(&templates, &on, &databases, &found),
+                templates,
+            });
             return Ok(items);
         }
         let resolved = self.configs.config_for(host_id).await?;
@@ -160,6 +196,10 @@ impl Reporting {
             }
         }
         items.collectors = Some(collectors);
+        items.templates = Some(TemplatesRead {
+            work: resolved.config.templates,
+            templates,
+        });
         Ok(items)
     }
 }
@@ -178,12 +218,21 @@ fn status_page_name(url: &str) -> &str {
 }
 
 /// What a host is told to read now, by the collector that reads it.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Default)]
 pub struct Items {
     items: HashMap<&'static str, HashSet<String>>,
     /// The collectors its agent's config has turned on, or nothing for a host the
     /// server reads itself, which is never told to stop.
     collectors: Option<HashSet<String>>,
+    /// What's read for its templates, or nothing for the server's own host.
+    templates: Option<TemplatesRead>,
+}
+
+/// What's read for a host's templates now, with the templates it's worked out
+/// from.
+struct TemplatesRead {
+    work: Vec<TemplateWork>,
+    templates: Arc<RunningTemplates>,
 }
 
 impl Items {
@@ -244,6 +293,44 @@ impl Items {
     pub fn has(&self, collector: &str, item: &str) -> bool {
         let items = self.items.get(collector);
         items.is_some_and(|items| items.contains(item))
+    }
+
+    /// Whether the host still reads a series of a metric: one of a template's
+    /// while what gives it runs, one read an item at a time while it's told to
+    /// read the item, and any other while the host reports.
+    pub fn reads(&self, metric: &Metric, series: &[String]) -> bool {
+        if metric.template.is_some() {
+            return self.reads_template_metric(&metric.name, series);
+        }
+        match crate::metrics::configured(metric) {
+            Some(collector) => series.first().is_some_and(|item| self.has(collector, item)),
+            None => true,
+        }
+    }
+
+    /// Whether the host still reads a series of a template's metric, by the
+    /// metric's full name: whether what reads it for the database the series is
+    /// of, or on the host, runs. A series with no parts, said of a database
+    /// template's every database, is read while any of them reads it. A metric of
+    /// no template there is isn't read.
+    pub fn reads_template_metric(&self, metric: &str, series: &[String]) -> bool {
+        let Some(read) = &self.templates else {
+            return true;
+        };
+        let Some((key, name)) = split_metric(metric) else {
+            return false;
+        };
+        let Some(template) = read.templates.by_key(key) else {
+            return false;
+        };
+        read.work.iter().any(|work| {
+            work.template == key
+                && work
+                    .database
+                    .as_ref()
+                    .is_none_or(|database| series.first().is_none_or(|first| first == database))
+                && template.reads(work, name)
+        })
     }
 
     /// Whether the host still runs what reads a series of one of a collector's

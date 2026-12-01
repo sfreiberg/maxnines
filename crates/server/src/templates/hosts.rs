@@ -7,14 +7,18 @@
 //! host's databases are those its agent's config has, or, on a host with no agent,
 //! its database checks that read stats.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use serde_json::Value;
 
+use maxnines_checks::databases::is_database;
 use maxnines_protocol::is_page_name;
+use maxnines_protocol::templates::work::TemplateWork;
 use maxnines_protocol::templates::{Target, Template};
 
+use super::{Part, UP, parts_giving};
+use crate::remote_checks::RemoteCheck;
 use crate::rule_engine::{Condition, Host};
 
 /// A template as it runs, with which hosts it's for.
@@ -42,6 +46,8 @@ enum Picks {
 pub struct Assigned {
     pub running: Running,
     picks: Picks,
+    /// The parts that give each of its metrics, by short name.
+    gives: HashMap<String, Vec<Part>>,
 }
 
 impl Assigned {
@@ -50,7 +56,12 @@ impl Assigned {
             None => Picks::Unsaid,
             Some(text) => Condition::compile(text).map_or(Picks::Broken, Picks::Matching),
         };
-        Self { running, picks }
+        let gives = parts_giving(&running.template);
+        Self {
+            running,
+            picks,
+            gives,
+        }
     }
 
     pub fn id(&self) -> i64 {
@@ -89,6 +100,20 @@ impl Assigned {
     pub fn instances(&self, facts: &Value, databases: &DatabaseKinds) -> Vec<Option<String>> {
         instances(self.template(), facts, databases)
     }
+
+    /// Whether `work`, what's read of it for one database or on a host, reads its
+    /// metric `name`, by its short name: whether a part that gives it runs, it's
+    /// waiting for discovery, or it's whether the database is up.
+    pub fn reads(&self, work: &TemplateWork, name: &str) -> bool {
+        if (name == UP && work.database.is_some()) || work.awaiting.iter().any(|m| m == name) {
+            return true;
+        }
+        let parts = self.gives.get(name).map_or(&[][..], Vec::as_slice);
+        parts.iter().any(|part| match part {
+            Part::Query(key) => work.queries.iter().any(|query| query.key == *key),
+            Part::Counters(key) => work.counters.iter().any(|block| block.key == *key),
+        })
+    }
 }
 
 /// The databases on a host that templates can read, by name, with each one's kind.
@@ -103,6 +128,24 @@ pub fn agent_databases(facts: &Value) -> DatabaseKinds {
         .flatten()
         .filter(|(name, _)| is_page_name(name))
         .filter_map(|(name, kind)| Some((name.clone(), kind.as_str()?.to_string())))
+        .collect()
+}
+
+/// The databases the server reads itself for a host with no agent: those its
+/// database checks that read stats are of, by the checks' names.
+pub fn agentless_databases(checks: &[RemoteCheck], host_id: &str) -> DatabaseKinds {
+    checks
+        .iter()
+        .filter(|check| {
+            check.input.host_id == host_id
+                && check.input.enabled
+                && check.input.read_stats
+                && is_database(check.input.check.kind)
+        })
+        .map(|check| {
+            let kind = check.input.check.kind.as_str().to_string();
+            (check.input.check.name.clone(), kind)
+        })
         .collect()
 }
 
@@ -161,6 +204,13 @@ impl RunningTemplates {
 
     pub fn get(&self, id: i64) -> Option<&Assigned> {
         self.all.iter().find(|assigned| assigned.id() == id)
+    }
+
+    /// The template with this key.
+    pub fn by_key(&self, key: &str) -> Option<&Assigned> {
+        self.all
+            .iter()
+            .find(|assigned| assigned.template().key == key)
     }
 
     /// The templates that are on and for this host.
