@@ -452,11 +452,13 @@ async fn serve(path: &Path) -> Result<()> {
         database.clone(),
     ));
     let configs = Arc::new(agent_configs::AgentConfigs::new(database.clone()));
+    let own_work = templates::own_database::OwnWork::default();
     let reporting = reporting::Reporting::new(
         presence.clone(),
         registry.clone(),
         configs.clone(),
         database.clone(),
+        own_work.clone(),
     );
     let metrics = Metrics::new(reader, database.clone(), reporting);
     let state = AppState {
@@ -540,6 +542,7 @@ async fn serve(path: &Path) -> Result<()> {
         state.database.clone(),
         state.writer.clone(),
         state.metric_errors.clone(),
+        own_work,
     );
     // The server is always online to itself, so nothing reads it as missing.
     state

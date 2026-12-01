@@ -15,7 +15,7 @@
 //! found there, or the database is gone.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use anyhow::Result;
 use chrono::TimeDelta;
@@ -34,6 +34,7 @@ use crate::presence::Presence;
 use crate::registration::{HostRecord, Registry};
 use crate::rule_engine::Host;
 use crate::templates::hosts::{RunningTemplates, agentless_databases};
+use crate::templates::own_database::OwnWork;
 use crate::templates::work::work_for;
 use crate::times::Timestamp;
 
@@ -94,6 +95,8 @@ pub struct Reporting {
     registry: Arc<Registry>,
     configs: Arc<AgentConfigs>,
     database: Database,
+    /// What's read of the server's own database now.
+    own_work: OwnWork,
 }
 
 impl Reporting {
@@ -102,12 +105,14 @@ impl Reporting {
         registry: Arc<Registry>,
         configs: Arc<AgentConfigs>,
         database: Database,
+        own_work: OwnWork,
     ) -> Self {
         Self {
             presence,
             registry,
             configs,
             database,
+            own_work,
         }
     }
 
@@ -158,17 +163,20 @@ impl Reporting {
         for page in self.database.metrics_pages_of(host_id).await? {
             items.add(OPENMETRICS, page.input.name().to_string());
         }
-        // The server's own database is read as the server starts, whatever its
-        // templates say since, so all of what's read of it is current.
-        let Some(host) = self
-            .registry
-            .get(host_id)
-            .await
-            .filter(|host| !host.is_local())
-        else {
+        let Some(host) = self.registry.get(host_id).await else {
             return Ok(items);
         };
         let templates = self.database.running_templates();
+        // The server reads its own database itself, with the templates it was
+        // built with.
+        if host.is_local() {
+            let work = self.own_work.lock().unwrap_or_else(PoisonError::into_inner);
+            items.templates = Some(TemplatesRead {
+                work: work.clone(),
+                templates,
+            });
+            return Ok(items);
+        }
         if host.is_agentless() {
             let facts: FlatFacts = self
                 .database
@@ -224,7 +232,8 @@ pub struct Items {
     /// The collectors its agent's config has turned on, or nothing for a host the
     /// server reads itself, which is never told to stop.
     collectors: Option<HashSet<String>>,
-    /// What's read for its templates, or nothing for the server's own host.
+    /// What's read for its templates, or nothing for a host the server doesn't
+    /// know, which is never told to stop.
     templates: Option<TemplatesRead>,
 }
 

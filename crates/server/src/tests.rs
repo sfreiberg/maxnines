@@ -256,6 +256,7 @@ async fn start_with_heartbeat(
         registry.clone(),
         configs.clone(),
         database.clone(),
+        Default::default(),
     );
     let state = AppState {
         presence,

@@ -782,6 +782,58 @@ async fn a_template_query_that_no_longer_runs_has_nothing_current() {
     assert_eq!(newest("stock.waiting").await, [("a".to_string(), 3.0)]);
 }
 
+/// The server reads its own database with its templates itself, so what it read
+/// is current while the server still reads that, as it is of any other host.
+#[tokio::test]
+async fn what_the_server_reads_of_its_own_database_is_current_while_it_reads_it() {
+    use crate::remote_checks::LOCAL_HOST_ID;
+    use crate::templates::own_database::OwnWork;
+    use crate::templates::work::database_work;
+
+    let server = start().await;
+    let state = &server.state;
+    // As a real server knows its own host.
+    let hosts = state.database.load_hosts().await.unwrap();
+    let local = hosts.into_iter().find(|host| host.id == LOCAL_HOST_ID);
+    state.registry.insert_for_test(local.unwrap()).await;
+    let own = OwnWork::default();
+    let reporting = crate::reporting::Reporting::new(
+        state.presence.clone(),
+        state.registry.clone(),
+        state.configs.clone(),
+        state.database.clone(),
+        own.clone(),
+    );
+    let built_in = crate::templates::built_in::all().unwrap();
+    state
+        .database
+        .sync_templates(&built_in, crate::times::now())
+        .await
+        .unwrap();
+    let postgres = built_in
+        .into_iter()
+        .find(|built_in| built_in.template.key == "postgres")
+        .unwrap()
+        .template;
+    let series = ["maxnines".to_string()];
+    let reads = async |metric: &str| {
+        let items = reporting.items(LOCAL_HOST_ID).await.unwrap();
+        items.reads_template_metric(metric, &series)
+    };
+    // Nothing reads it yet.
+    assert!(!reads("postgres.connections_used").await);
+
+    // A primary's: what every PostgreSQL reads, and what only a primary does.
+    let primary = serde_json::json!({ "role": "primary", "version": "16.4" });
+    *own.lock().unwrap() = vec![database_work(&postgres, "maxnines", primary.as_object())];
+    assert!(reads("postgres.connections_used").await);
+    assert!(reads("postgres.standby_repl_lag").await);
+    assert!(!reads("postgres.lag").await);
+    // Nor anything of a database it doesn't read.
+    let items = reporting.items(LOCAL_HOST_ID).await.unwrap();
+    assert!(!items.reads_template_metric("postgres.connections_used", &["other".to_string()]));
+}
+
 /// A check is something a host is told to run by name. Once it isn't, nothing
 /// newer will be said of it, so what was last said of it isn't how things are.
 #[tokio::test]

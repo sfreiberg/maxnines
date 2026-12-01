@@ -1891,6 +1891,7 @@ async fn the_servers_own_database_is_read_with_its_templates_as_built() {
         database.clone(),
         server.state.writer.clone(),
         server.state.metric_errors.clone(),
+        Default::default(),
     );
 
     // On the server's host, which isn't one a person looks up by the API.

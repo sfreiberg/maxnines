@@ -105,13 +105,19 @@ fn kind_of(scheme: &str) -> Option<(CheckKind, u16)> {
     }
 }
 
+/// What's read of the server's own database now, shared with what asks whether
+/// what was read of it is still current. Empty while nothing reads it.
+pub type OwnWork = Arc<Mutex<Vec<TemplateWork>>>;
+
 /// Starts reading the server's own database, at `url`, if this server has any
-/// built-in templates for its kind, which nothing else ever changes.
+/// built-in templates for its kind, which nothing else ever changes, saying what
+/// it reads in `sent`.
 pub fn start(
     url: &str,
     database: Database,
     writer: mpsc::Sender<WriterCommand>,
     errors: Arc<MetricErrors>,
+    sent: OwnWork,
 ) {
     let Some((kind, _)) = url::Url::parse(url)
         .ok()
@@ -134,7 +140,7 @@ pub fn start(
         return;
     }
     match database_of(url) {
-        Ok(Some(own)) => spawn(templates, own, database, writer, errors),
+        Ok(Some(own)) => spawn(templates, own, database, writer, errors, sent),
         Ok(None) => {}
         Err(error) => warn!(
             error = format!("{error:#}"),
@@ -171,11 +177,12 @@ fn spawn(
     database: Database,
     writer: mpsc::Sender<WriterCommand>,
     errors: Arc<MetricErrors>,
+    sent: OwnWork,
 ) {
     if templates.is_empty() {
         return;
     }
-    let mut reading = OwnReader::new(templates, own, database, writer, errors);
+    let mut reading = OwnReader::new(templates, own, database, writer, errors, sent);
     tokio::spawn(async move {
         let mut every = tokio::time::interval(EVERY);
         every.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -202,7 +209,7 @@ pub struct OwnReader {
     errors: Arc<MetricErrors>,
     reader: Reader,
     /// What it reads now.
-    sent: Mutex<Vec<TemplateWork>>,
+    sent: OwnWork,
 }
 
 impl OwnReader {
@@ -212,6 +219,7 @@ impl OwnReader {
         database: Database,
         writer: mpsc::Sender<WriterCommand>,
         errors: Arc<MetricErrors>,
+        sent: OwnWork,
     ) -> Self {
         Self {
             templates,
@@ -220,7 +228,7 @@ impl OwnReader {
             writer,
             errors,
             reader: Reader::new(),
-            sent: Mutex::default(),
+            sent,
         }
     }
 
