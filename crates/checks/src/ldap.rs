@@ -924,35 +924,51 @@ mod tests {
             let (address, seen) = fake(tls, Anonymous::Allowed).await;
             let ldap = check(address, tls);
             let result = run_signed_in(&ldap, None).await;
-            assert_eq!(result["up"], 1, "{tls:?} without signing in: {result}");
-            for stage in ["dns_secs", "connect_secs", "tls_secs", "response_secs"] {
-                assert!(result[stage].is_f64(), "{tls:?} {stage}: {result}");
+            assert!(result.up, "{tls:?} without signing in: {result:?}");
+            for (stage, secs) in [
+                ("dns_secs", result.findings.dns_secs),
+                ("connect_secs", result.findings.connect_secs),
+                ("tls_secs", result.findings.tls_secs),
+                ("response_secs", result.findings.response_secs),
+            ] {
+                assert!(secs.is_some(), "{tls:?} {stage}: {result:?}");
             }
-            assert_eq!(result["server_version"], "Fake Directory 2.1", "{result}");
-            assert!(result["cert_days_left"].is_i64(), "{tls:?}: {result}");
+            assert_eq!(
+                result.findings.server_version.as_deref(),
+                Some("Fake Directory 2.1"),
+                "{result:?}"
+            );
+            assert!(
+                result.findings.cert_days_left.is_some(),
+                "{tls:?}: {result:?}"
+            );
             // Only an account is expected to read the data.
-            assert!(result.get("search_secs").is_none(), "{tls:?}: {result}");
+            assert!(result.findings.search_secs.is_none(), "{tls:?}: {result:?}");
             if tls == Tls::Upgrade {
-                assert_eq!(result["tls_offered"], true, "{result}");
+                assert_eq!(result.findings.tls_offered, Some(true), "{result:?}");
             }
 
             let result = run_signed_in(&ldap, Some(&login(ACCOUNT, "s3cret"))).await;
-            assert_eq!(result["up"], 1, "{tls:?}: {result}");
-            assert_eq!(result["signed_in"], true, "{tls:?}: {result}");
+            assert!(result.up, "{tls:?}: {result:?}");
+            assert_eq!(result.findings.signed_in, Some(true), "{tls:?}: {result:?}");
             // Only the read that worked is timed, not the refused one before it,
             // so its time fits in what's passed since the refusal was sent. The
             // refusal was slow, so a time that started before it wouldn't.
             let since_refused = seen.refused.lock().unwrap().unwrap().elapsed();
-            let searched = result["search_secs"].as_f64().unwrap();
+            let searched = result.findings.search_secs.unwrap();
             assert!(
                 searched <= since_refused.as_secs_f64(),
-                "{tls:?}: {result}, {since_refused:?} since the refusal"
+                "{tls:?}: {result:?}, {since_refused:?} since the refusal"
             );
 
             let result = run_signed_in(&ldap, Some(&login(ACCOUNT, "guess"))).await;
-            assert_eq!(result["up"], 0, "{tls:?} with a wrong password: {result}");
-            assert_eq!(result["signed_in"], false, "{tls:?}: {result}");
-            assert!(!result.to_string().contains("guess"), "{result}");
+            assert!(!result.up, "{tls:?} with a wrong password: {result:?}");
+            assert_eq!(
+                result.findings.signed_in,
+                Some(false),
+                "{tls:?}: {result:?}"
+            );
+            assert!(!format!("{result:?}").contains("guess"), "{result:?}");
             assert!(
                 !seen.leaked.load(Ordering::Relaxed),
                 "{tls:?} sent a password in the clear"
@@ -965,13 +981,13 @@ mod tests {
         let (address, seen) = fake(Tls::Never, Anonymous::Allowed).await;
         let ldap = check(address, Tls::Never);
         let result = run_signed_in(&ldap, None).await;
-        assert_eq!(result["up"], 1, "{result}");
-        assert_eq!(result["tls_offered"], false, "{result}");
-        assert!(result.get("tls_secs").is_none(), "{result}");
+        assert!(result.up, "{result:?}");
+        assert_eq!(result.findings.tls_offered, Some(false), "{result:?}");
+        assert!(result.findings.tls_secs.is_none(), "{result:?}");
 
         let result = run_signed_in(&ldap, Some(&login(ACCOUNT, "s3cret"))).await;
-        assert_eq!(result["up"], 0, "{result}");
-        assert_eq!(result["error"], TLS_NOT_OFFERED, "{result}");
+        assert!(!result.up, "{result:?}");
+        assert_eq!(result.error.as_deref(), Some(TLS_NOT_OFFERED), "{result:?}");
         assert!(
             !seen.leaked.load(Ordering::Relaxed),
             "sent a password in the clear"
@@ -983,16 +999,20 @@ mod tests {
         let (address, seen) = fake(Tls::HangsUp, Anonymous::Allowed).await;
         let ldap = check(address, Tls::HangsUp);
         let result = run_signed_in(&ldap, None).await;
-        assert_eq!(result["up"], 1, "{result}");
-        assert_eq!(result["tls_offered"], false, "{result}");
-        assert_eq!(result["server_version"], "Fake Directory 2.1", "{result}");
+        assert!(result.up, "{result:?}");
+        assert_eq!(result.findings.tls_offered, Some(false), "{result:?}");
+        assert_eq!(
+            result.findings.server_version.as_deref(),
+            Some("Fake Directory 2.1"),
+            "{result:?}"
+        );
 
         // With a login, the second look only chooses what's said, and nothing it
         // read is reported as the check's.
         let result = run_signed_in(&ldap, Some(&login(ACCOUNT, "s3cret"))).await;
-        assert_eq!(result["up"], 0, "{result}");
-        assert_eq!(result["error"], TLS_NOT_OFFERED, "{result}");
-        assert!(result.get("server_version").is_none(), "{result}");
+        assert!(!result.up, "{result:?}");
+        assert_eq!(result.error.as_deref(), Some(TLS_NOT_OFFERED), "{result:?}");
+        assert!(result.findings.server_version.is_none(), "{result:?}");
         assert!(!seen.leaked.load(Ordering::Relaxed));
     }
 
@@ -1006,9 +1026,9 @@ mod tests {
             let ldap = check(address, Tls::Never);
             for login in [None, Some(login(ACCOUNT, "s3cret"))] {
                 let result = run_signed_in(&ldap, login.as_ref()).await;
-                assert_eq!(result["up"], 0, "{result}");
-                assert_eq!(result["error"], why, "{result}");
-                assert!(result.get("tls_offered").is_none(), "{result}");
+                assert!(!result.up, "{result:?}");
+                assert_eq!(result.error.as_deref(), Some(why), "{result:?}");
+                assert!(result.findings.tls_offered.is_none(), "{result:?}");
             }
         }
         assert!(!seen.leaked.load(Ordering::Relaxed));
@@ -1058,9 +1078,13 @@ mod tests {
             }
         });
         let result = run_signed_in(&check(address, Tls::Never), None).await;
-        assert_eq!(result["up"], 0, "{result}");
-        assert_eq!(result["error"], crate::TLS_ANSWER, "{result}");
-        assert!(result.get("tls_offered").is_none(), "{result}");
+        assert!(!result.up, "{result:?}");
+        assert_eq!(
+            result.error.as_deref(),
+            Some(crate::TLS_ANSWER),
+            "{result:?}"
+        );
+        assert!(result.findings.tls_offered.is_none(), "{result:?}");
     }
 
     #[tokio::test]
@@ -1068,17 +1092,21 @@ mod tests {
         let (address, _) = fake(Tls::Upgrade, Anonymous::Allowed).await;
         let result =
             run_signed_in(&check(address, Tls::Upgrade), Some(&login(ACCOUNT, "busy"))).await;
-        assert_eq!(result["up"], 0, "{result}");
-        assert_eq!(result["error"], BUSY, "{result}");
-        assert!(result.get("signed_in").is_none(), "{result}");
+        assert!(!result.up, "{result:?}");
+        assert_eq!(result.error.as_deref(), Some(BUSY), "{result:?}");
+        assert!(result.findings.signed_in.is_none(), "{result:?}");
     }
 
     #[tokio::test]
     async fn an_empty_password_is_not_a_login() {
         let (address, _) = fake(Tls::Upgrade, Anonymous::Allowed).await;
         let result = run_signed_in(&check(address, Tls::Upgrade), Some(&login(ACCOUNT, ""))).await;
-        assert_eq!(result["up"], 0, "{result}");
-        assert_eq!(result["error"], "signing in needs a password", "{result}");
+        assert!(!result.up, "{result:?}");
+        assert_eq!(
+            result.error.as_deref(),
+            Some("signing in needs a password"),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
@@ -1086,14 +1114,15 @@ mod tests {
         let (address, _) = fake(Tls::Upgrade, Anonymous::RootClosed).await;
         let ldap = check(address, Tls::Upgrade);
         let result = run_signed_in(&ldap, None).await;
-        assert_eq!(result["up"], 1, "{result}");
+        assert!(result.up, "{result:?}");
 
         let result = run_signed_in(&ldap, Some(&login(ACCOUNT, "s3cret"))).await;
-        assert_eq!(result["up"], 0, "{result}");
-        assert_eq!(result["signed_in"], true, "{result}");
+        assert!(!result.up, "{result:?}");
+        assert_eq!(result.findings.signed_in, Some(true), "{result:?}");
         assert_eq!(
-            result["error"], "the account isn't allowed to read the directory's root entry",
-            "{result}"
+            result.error.as_deref(),
+            Some("the account isn't allowed to read the directory's root entry"),
+            "{result:?}"
         );
     }
 
@@ -1101,8 +1130,8 @@ mod tests {
     async fn endless_referrals_are_not_taken_for_an_answer() {
         let (address, _) = fake(Tls::Never, Anonymous::Referrals).await;
         let result = run_signed_in(&check(address, Tls::Never), None).await;
-        assert_eq!(result["up"], 0, "{result}");
-        assert_eq!(result["error"], NOT_LDAP, "{result}");
+        assert!(!result.up, "{result:?}");
+        assert_eq!(result.error.as_deref(), Some(NOT_LDAP), "{result:?}");
     }
 
     #[tokio::test]
@@ -1110,12 +1139,12 @@ mod tests {
         let (address, _) = fake(Tls::Upgrade, Anonymous::Refused).await;
         let ldap = check(address, Tls::Upgrade);
         let result = run_signed_in(&ldap, None).await;
-        assert_eq!(result["up"], 1, "{result}");
-        assert!(result.get("server_version").is_none(), "{result}");
+        assert!(result.up, "{result:?}");
+        assert!(result.findings.server_version.is_none(), "{result:?}");
 
         let result = run_signed_in(&ldap, Some(&login(ACCOUNT, "s3cret"))).await;
-        assert_eq!(result["up"], 1, "{result}");
-        assert!(result["search_secs"].is_f64(), "{result}");
+        assert!(result.up, "{result:?}");
+        assert!(result.findings.search_secs.is_some(), "{result:?}");
     }
 
     #[tokio::test]
@@ -1125,8 +1154,11 @@ mod tests {
             let mut strict = check(address, tls);
             strict.insecure = None;
             let result = run_signed_in(&strict, None).await;
-            assert_eq!(result["up"], 0, "{tls:?}: {result}");
-            assert!(result["cert_days_left"].is_i64(), "{tls:?}: {result}");
+            assert!(!result.up, "{tls:?}: {result:?}");
+            assert!(
+                result.findings.cert_days_left.is_some(),
+                "{tls:?}: {result:?}"
+            );
         }
     }
 
@@ -1163,8 +1195,8 @@ mod tests {
                 }
             });
             let result = run_signed_in(&check(address, Tls::Never), None).await;
-            assert_eq!(result["up"], 0, "{result}");
-            assert_eq!(result["error"], NOT_LDAP, "{result}");
+            assert!(!result.up, "{result:?}");
+            assert_eq!(result.error.as_deref(), Some(NOT_LDAP), "{result:?}");
         }
     }
 

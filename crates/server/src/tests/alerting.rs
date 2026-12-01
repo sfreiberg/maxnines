@@ -7918,7 +7918,7 @@ mod remote {
             run_due(&mut scheduler, now + TimeDelta::minutes(1)).await,
             1
         );
-        assert_eq!(server.state.check_results.all()[&id]["up"], 1);
+        assert!(server.state.check_results.all()[&id].up);
     }
 
     #[tokio::test]

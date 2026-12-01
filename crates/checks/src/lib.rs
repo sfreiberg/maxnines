@@ -57,8 +57,6 @@ use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, Error as TlsError, ProtocolVersion,
     RootCertStore, SignatureScheme,
 };
-use serde::Serialize;
-use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UdpSocket, lookup_host};
 #[cfg(unix)]
@@ -127,60 +125,96 @@ fn timed_out() -> anyhow::Error {
 
 /// What a check found out. Stage times are how long each stage took on its own,
 /// so together they add up to about `response_secs`.
-#[derive(Debug, Default, Serialize)]
-struct Findings {
-    response_secs: Option<f64>,
-    dns_secs: Option<f64>,
-    connect_secs: Option<f64>,
-    tls_secs: Option<f64>,
-    first_byte_secs: Option<f64>,
-    download_secs: Option<f64>,
-    status: Option<u16>,
-    protocol: Option<String>,
-    content_length: Option<usize>,
-    compressed: Option<bool>,
-    regex_matched: Option<bool>,
-    tls_version: Option<String>,
-    cert_valid: Option<bool>,
-    hostname_valid: Option<bool>,
-    cert_valid_from: Option<DateTime<Utc>>,
-    cert_valid_until: Option<DateTime<Utc>>,
-    cert_days_left: Option<i64>,
-    records: Option<usize>,
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Findings {
+    pub response_secs: Option<f64>,
+    pub dns_secs: Option<f64>,
+    pub connect_secs: Option<f64>,
+    pub tls_secs: Option<f64>,
+    pub first_byte_secs: Option<f64>,
+    pub download_secs: Option<f64>,
+    pub status: Option<u16>,
+    pub protocol: Option<String>,
+    pub content_length: Option<usize>,
+    pub compressed: Option<bool>,
+    pub regex_matched: Option<bool>,
+    pub tls_version: Option<String>,
+    pub cert_valid: Option<bool>,
+    pub hostname_valid: Option<bool>,
+    pub cert_valid_from: Option<DateTime<Utc>>,
+    pub cert_valid_until: Option<DateTime<Utc>>,
+    pub cert_days_left: Option<i64>,
+    pub records: Option<usize>,
     /// postgres, mail, ftp and ldap: whether it offers TLS, asked without signing in.
-    tls_offered: Option<bool>,
+    pub tls_offered: Option<bool>,
     /// What the server says it is, such as 16.4 or 8.4.3.
-    server_version: Option<String>,
+    pub server_version: Option<String>,
     /// Whether it signed in, when it was given a way to.
-    signed_in: Option<bool>,
+    pub signed_in: Option<bool>,
     /// ssh: the SHA-256 fingerprint of the server's host key.
-    host_key: Option<String>,
+    pub host_key: Option<String>,
     /// ssh: the ways it offers to sign in, when not signing in.
-    sign_in_methods: Option<String>,
-    /// ssh: 1 if it offers signing in with a password, which an alert can watch.
-    password_sign_in: Option<u8>,
+    pub sign_in_methods: Option<String>,
+    /// ssh: whether it offers signing in with a password, which an alert can watch.
+    pub password_sign_in: Option<bool>,
     /// http: when the site's domain registration runs out, and how many days
     /// that leaves, or why that couldn't be found out.
-    domain_expires_at: Option<DateTime<Utc>>,
-    domain_days_left: Option<i64>,
-    domain_error: Option<String>,
+    pub domain_expires_at: Option<DateTime<Utc>>,
+    pub domain_days_left: Option<i64>,
+    pub domain_error: Option<String>,
     /// memcached: since it started, the share of reads it had the key for, and how
     /// many keys it's dropped to make room.
-    hit_rate_percent: Option<f64>,
-    evictions: Option<u64>,
+    pub hit_rate_percent: Option<f64>,
+    pub evictions: Option<u64>,
     /// memcached: the memory its keys take, and how much they're allowed.
-    memory_used_bytes: Option<u64>,
-    memory_limit_bytes: Option<u64>,
+    pub memory_used_bytes: Option<u64>,
+    pub memory_limit_bytes: Option<u64>,
     /// memcached: how many connections it has open, this one included.
-    connections: Option<u64>,
+    pub connections: Option<u64>,
     /// ldap: reading the entry the directory's data starts at, once signed in.
-    search_secs: Option<f64>,
+    pub search_secs: Option<f64>,
     /// mqtt: a test message going to the broker and coming back.
-    round_trip_secs: Option<f64>,
-    packet_loss_percent: Option<f64>,
-    rtt_min_secs: Option<f64>,
-    rtt_max_secs: Option<f64>,
-    rtt_stddev_secs: Option<f64>,
+    pub round_trip_secs: Option<f64>,
+    pub packet_loss_percent: Option<f64>,
+    pub rtt_min_secs: Option<f64>,
+    pub rtt_max_secs: Option<f64>,
+    pub rtt_stddev_secs: Option<f64>,
+}
+
+/// What running a check found: whether it's up, why not, and whatever it found out
+/// along the way, which a check that's down still says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckResult {
+    pub name: String,
+    pub kind: CheckKind,
+    pub up: bool,
+    /// Why it's down.
+    pub error: Option<String>,
+    pub findings: Findings,
+}
+
+impl CheckResult {
+    /// What a check that ended with `result` found.
+    fn new(check: &Check, findings: Findings, result: Result<()>) -> Self {
+        Self {
+            name: check.name.clone(),
+            kind: check.kind,
+            up: result.is_ok(),
+            error: result.err().map(|error| format!("{error:#}")),
+            findings,
+        }
+    }
+
+    /// What a check that never finished found, such as one left stuck by the
+    /// system's resolver.
+    pub fn timed_out(check: &Check) -> Self {
+        Self::new(check, Findings::default(), Err(timed_out()))
+    }
+
+    /// What a check that couldn't be run found, which is only why.
+    pub fn failed(check: &Check, why: &str) -> Self {
+        Self::new(check, Findings::default(), Err(anyhow!("{why}")))
+    }
 }
 
 /// A server closing the connection where an answer was due.
@@ -234,39 +268,14 @@ fn elapsed_secs(since: Instant) -> f64 {
     since.elapsed().as_secs_f64()
 }
 
-fn report(check: &Check, findings: Findings, result: Result<()>) -> Value {
-    let mut output = serde_json::to_value(&findings).unwrap_or_else(|_| json!({}));
-    if let Some(fields) = output.as_object_mut() {
-        fields.retain(|_, value| !value.is_null());
-        fields.insert("name".to_string(), json!(check.name));
-        fields.insert("kind".to_string(), json!(check.kind.as_str()));
-        fields.insert("up".to_string(), json!(u8::from(result.is_ok())));
-        if let Err(error) = result {
-            fields.insert("error".to_string(), json!(format!("{error:#}")));
-        }
-    }
-    output
-}
-
-/// What to report for a check that never finished, such as one left stuck by
-/// the system's resolver.
-pub fn timed_out_report(check: &Check) -> Value {
-    report(check, Findings::default(), Err(timed_out()))
-}
-
-/// What to report for a check that couldn't be run, saying why.
-pub fn failed_report(check: &Check, why: &str) -> Value {
-    report(check, Findings::default(), Err(anyhow!("{why}")))
-}
-
 /// Runs a check, until it's done or out of time. Always gives a result, and
 /// whatever was learned before running out of time is kept.
-pub async fn run(check: &Check) -> Value {
+pub async fn run(check: &Check) -> CheckResult {
     run_signed_in(check, None).await
 }
 
 /// As [`run`], signing in with these where the check's kind can.
-pub async fn run_signed_in(check: &Check, credentials: Option<&Credentials>) -> Value {
+pub async fn run_signed_in(check: &Check, credentials: Option<&Credentials>) -> CheckResult {
     let started = Instant::now();
     let mut findings = Findings::default();
     let work = async {
@@ -319,7 +328,7 @@ pub async fn run_signed_in(check: &Check, credentials: Option<&Credentials>) -> 
         let left = limit(check).saturating_sub(started.elapsed());
         domain_expiry(check, left, &mut findings).await;
     }
-    report(check, findings, result)
+    CheckResult::new(check, findings, result)
 }
 
 /// Looks up when the site's domain registration runs out, in whatever's left of
@@ -1335,7 +1344,7 @@ mod tests {
     }
 
     /// Runs a check the way a collector does.
-    fn run(check: &Check) -> Value {
+    fn run(check: &Check) -> CheckResult {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1405,33 +1414,33 @@ mod tests {
         let target = listener.local_addr().unwrap().to_string();
 
         let output = run(&check(CheckKind::Tcp, &target));
-        assert_eq!(output["up"], 1, "{output}");
-        assert_eq!(output["name"], "a");
-        assert_eq!(output["kind"], "tcp");
-        assert!(output["response_secs"].as_f64().unwrap() >= 0.0);
-        assert!(output["connect_secs"].as_f64().unwrap() >= 0.0);
-        assert!(output["dns_secs"].as_f64().unwrap() >= 0.0);
+        assert!(output.up, "{output:?}");
+        assert_eq!(output.name, "a");
+        assert_eq!(output.kind, CheckKind::Tcp);
+        assert!(output.findings.response_secs.unwrap() >= 0.0);
+        assert!(output.findings.connect_secs.unwrap() >= 0.0);
+        assert!(output.findings.dns_secs.unwrap() >= 0.0);
     }
 
     #[test]
     fn a_closed_port_is_down_and_says_why() {
         let output = run(&check(CheckKind::Tcp, CLOSED_ADDRESS));
-        assert_eq!(output["up"], 0);
-        assert_eq!(output["error"], "couldn't connect");
-        assert!(output.get("response_secs").is_none());
+        assert!(!output.up);
+        assert_eq!(output.error.as_deref(), Some("couldn't connect"));
+        assert!(output.findings.response_secs.is_none());
     }
 
     #[test]
     fn a_failure_keeps_what_was_learned_before_it() {
         let output = run(&check(CheckKind::Tcp, CLOSED_ADDRESS));
-        assert!(output["dns_secs"].is_f64(), "{output}");
+        assert!(output.findings.dns_secs.is_some(), "{output:?}");
     }
 
     #[test]
     fn an_unknown_name_is_down() {
         let output = run(&check(CheckKind::Tcp, "no-such-host.invalid:80"));
-        assert_eq!(output["up"], 0);
-        assert_eq!(output["error"], "the name wasn't found");
+        assert!(!output.up);
+        assert_eq!(output.error.as_deref(), Some("the name wasn't found"));
     }
 
     #[test]
@@ -1439,21 +1448,21 @@ mod tests {
         let (address, _) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
         let output = run(&http_check(&address));
 
-        assert_eq!(output["up"], 1, "{output}");
-        assert_eq!(output["status"], 200);
-        assert_eq!(output["protocol"], "HTTP/1.1");
-        assert_eq!(output["content_length"], 5);
-        assert_eq!(output["compressed"], false);
-        for stage in [
-            "dns_secs",
-            "connect_secs",
-            "first_byte_secs",
-            "download_secs",
-            "response_secs",
+        assert!(output.up, "{output:?}");
+        assert_eq!(output.findings.status, Some(200));
+        assert_eq!(output.findings.protocol.as_deref(), Some("HTTP/1.1"));
+        assert_eq!(output.findings.content_length, Some(5));
+        assert_eq!(output.findings.compressed, Some(false));
+        for (stage, secs) in [
+            ("dns_secs", output.findings.dns_secs),
+            ("connect_secs", output.findings.connect_secs),
+            ("first_byte_secs", output.findings.first_byte_secs),
+            ("download_secs", output.findings.download_secs),
+            ("response_secs", output.findings.response_secs),
         ] {
-            assert!(output[stage].is_f64(), "{stage}: {output}");
+            assert!(secs.is_some(), "{stage}: {output:?}");
         }
-        assert!(output.get("tls_secs").is_none());
+        assert!(output.findings.tls_secs.is_none());
     }
 
     #[test]
@@ -1480,7 +1489,7 @@ mod tests {
             ..http_check(&address)
         });
 
-        assert_eq!(output["up"], 1, "{output}");
+        assert!(output.up, "{output:?}");
         let request = request.join().unwrap();
         assert!(request.starts_with("POST /health"), "{request}");
         assert!(request.ends_with("hello=world"), "{request}");
@@ -1490,9 +1499,12 @@ mod tests {
     fn a_web_error_is_down_and_gives_the_status() {
         let (address, _) = serve_once(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n");
         let output = run(&http_check(&address));
-        assert_eq!(output["up"], 0);
-        assert_eq!(output["status"], 503);
-        assert_eq!(output["error"], "the server returned status 503");
+        assert!(!output.up);
+        assert_eq!(output.findings.status, Some(503));
+        assert_eq!(
+            output.error.as_deref(),
+            Some("the server returned status 503")
+        );
     }
 
     #[test]
@@ -1500,8 +1512,8 @@ mod tests {
         let (address, _) =
             serve_once(b"HTTP/1.1 301 Moved\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n");
         let output = run(&http_check(&address));
-        assert_eq!(output["up"], 1, "{output}");
-        assert_eq!(output["status"], 301);
+        assert!(output.up, "{output:?}");
+        assert_eq!(output.findings.status, Some(301));
     }
 
     #[test]
@@ -1513,17 +1525,17 @@ mod tests {
             regex: Some("^Welcome".to_string()),
             ..http_check(&address)
         });
-        assert_eq!(output["up"], 1, "{output}");
-        assert_eq!(output["regex_matched"], true);
+        assert!(output.up, "{output:?}");
+        assert_eq!(output.findings.regex_matched, Some(true));
 
         let (address, _) = serve_once(page);
         let output = run(&Check {
             regex: Some("Goodbye".to_string()),
             ..http_check(&address)
         });
-        assert_eq!(output["up"], 0);
-        assert_eq!(output["regex_matched"], false);
-        assert_eq!(output["error"], "the page didn't match");
+        assert!(!output.up);
+        assert_eq!(output.findings.regex_matched, Some(false));
+        assert_eq!(output.error.as_deref(), Some("the page didn't match"));
     }
 
     fn gzipped(text: &str) -> Vec<u8> {
@@ -1547,10 +1559,10 @@ mod tests {
             regex: Some("Welcome".to_string()),
             ..http_check(&address)
         });
-        assert_eq!(output["up"], 1, "{output}");
-        assert_eq!(output["compressed"], true);
-        assert_eq!(output["content_length"], 14);
-        assert_eq!(output["regex_matched"], true);
+        assert!(output.up, "{output:?}");
+        assert_eq!(output.findings.compressed, Some(true));
+        assert_eq!(output.findings.content_length, Some(14));
+        assert_eq!(output.findings.regex_matched, Some(true));
     }
 
     #[test]
@@ -1590,9 +1602,9 @@ mod tests {
     fn a_failed_web_check_does_not_repeat_its_url() {
         let target = format!("http://user:secret@{CLOSED_ADDRESS}/token");
         let output = run(&check(CheckKind::Http, &target));
-        assert_eq!(output["up"], 0);
-        assert!(!output.to_string().contains("secret"), "{output}");
-        assert!(!output.to_string().contains("token"), "{output}");
+        assert!(!output.up);
+        assert!(!format!("{output:?}").contains("secret"), "{output:?}");
+        assert!(!format!("{output:?}").contains("token"), "{output:?}");
     }
 
     fn fetch(url: &str) -> Result<String> {
@@ -1660,8 +1672,8 @@ mod tests {
     #[test]
     fn any_other_web_failure_does_not_repeat_its_url_either() {
         let output = run(&check(CheckKind::Http, "http://[secret-token"));
-        assert_eq!(output["up"], 0);
-        assert_eq!(output["error"], "the request failed");
+        assert!(!output.up);
+        assert_eq!(output.error.as_deref(), Some("the request failed"));
     }
 
     #[test]
@@ -1674,9 +1686,9 @@ mod tests {
             ..http_check(&address)
         });
 
-        assert_eq!(output["up"], 0);
-        assert_eq!(output["error"], "timed out");
-        assert!(output["connect_secs"].is_f64(), "{output}");
+        assert!(!output.up);
+        assert_eq!(output.error.as_deref(), Some("timed out"));
+        assert!(output.findings.connect_secs.is_some(), "{output:?}");
         // Well short of the 10 seconds a check gets when it doesn't say.
         assert!(started.elapsed() < Duration::from_secs(8));
         drop(listener);
@@ -1686,8 +1698,8 @@ mod tests {
     fn a_server_that_will_not_speak_tls_is_down() {
         let (address, _) = serve_once(b"this isn't TLS\r\n");
         let output = run(&check(CheckKind::Tls, &address));
-        assert_eq!(output["up"], 0);
-        assert_eq!(output["error"], "the TLS handshake failed");
+        assert!(!output.up);
+        assert_eq!(output.error.as_deref(), Some("the TLS handshake failed"));
     }
 
     /// A TLS server for one connection, with a certificate nothing trusts.
@@ -1743,18 +1755,23 @@ mod tests {
     fn an_untrusted_certificate_is_down_but_still_measured() {
         let output = run(&check(CheckKind::Tls, &serve_tls(&["localhost"])));
 
-        assert_eq!(output["up"], 0, "{output}");
-        assert_eq!(output["error"], "the certificate isn't trusted");
-        assert_eq!(output["cert_valid"], false);
-        assert_eq!(output["hostname_valid"], true);
-        assert!(output["tls_secs"].is_f64(), "{output}");
+        assert!(!output.up, "{output:?}");
+        assert_eq!(
+            output.error.as_deref(),
+            Some("the certificate isn't trusted")
+        );
+        assert_eq!(output.findings.cert_valid, Some(false));
+        assert_eq!(output.findings.hostname_valid, Some(true));
+        assert!(output.findings.tls_secs.is_some(), "{output:?}");
         assert!(
-            output["tls_version"]
-                .as_str()
+            output
+                .findings
+                .tls_version
+                .as_deref()
                 .unwrap()
                 .starts_with("TLS 1.")
         );
-        assert!(output["cert_days_left"].as_i64().unwrap() > 300);
+        assert!(output.findings.cert_days_left.unwrap() > 300);
     }
 
     /// A server can send certificates beyond the ones its own rests on, such as an
@@ -1764,13 +1781,13 @@ mod tests {
         let expired = certificate(2000, 2001);
         let address = serve_tls_sending(&["localhost"], vec![expired]);
         let output = run(&check(CheckKind::Tls, &address));
-        assert!(output["cert_days_left"].as_i64().unwrap() > 300, "{output}");
+        assert!(output.findings.cert_days_left.unwrap() > 300, "{output:?}");
     }
 
     #[test]
     fn a_certificate_for_another_name_is_noticed() {
         let output = run(&check(CheckKind::Tls, &serve_tls(&["example.org"])));
-        assert_eq!(output["hostname_valid"], false, "{output}");
+        assert_eq!(output.findings.hostname_valid, Some(false), "{output:?}");
     }
 
     #[test]
@@ -1779,8 +1796,8 @@ mod tests {
             insecure: Some(true),
             ..check(CheckKind::Tls, &serve_tls(&["localhost"]))
         });
-        assert_eq!(output["up"], 1, "{output}");
-        assert_eq!(output["cert_valid"], false);
+        assert!(output.up, "{output:?}");
+        assert_eq!(output.findings.cert_valid, Some(false));
     }
 
     /// The request could carry a password in its URL, so it's never sent to a
@@ -1791,12 +1808,15 @@ mod tests {
         let target = format!("https://{}/secret?token=abc", serve_tls(&["localhost"]));
         let output = run(&check(CheckKind::Http, &target));
 
-        assert_eq!(output["up"], 0, "{output}");
-        assert_eq!(output["error"], "the certificate isn't trusted");
-        assert_eq!(output["cert_valid"], false);
-        assert!(output["tls_secs"].is_f64(), "{output}");
-        assert!(output["status"].is_null(), "{output}");
-        assert!(output["first_byte_secs"].is_null(), "{output}");
+        assert!(!output.up, "{output:?}");
+        assert_eq!(
+            output.error.as_deref(),
+            Some("the certificate isn't trusted")
+        );
+        assert_eq!(output.findings.cert_valid, Some(false));
+        assert!(output.findings.tls_secs.is_some(), "{output:?}");
+        assert!(output.findings.status.is_none(), "{output:?}");
+        assert!(output.findings.first_byte_secs.is_none(), "{output:?}");
     }
 
     #[test]
@@ -1806,8 +1826,8 @@ mod tests {
             insecure: Some(true),
             ..check(CheckKind::Http, &target)
         });
-        assert_eq!(output["up"], 1, "{output}");
-        assert_eq!(output["status"], 200);
+        assert!(output.up, "{output:?}");
+        assert_eq!(output.findings.status, Some(200));
     }
 
     #[test]
@@ -1893,9 +1913,9 @@ mod tests {
     #[test]
     fn dns_checks_can_use_the_system_resolver() {
         let output = run(&check(CheckKind::Dns, "localhost"));
-        assert_eq!(output["up"], 1, "{output}");
-        assert!(output["records"].as_u64().unwrap() >= 1);
-        assert_eq!(run(&check(CheckKind::Dns, "no-such-host.invalid"))["up"], 0);
+        assert!(output.up, "{output:?}");
+        assert!(output.findings.records.unwrap() >= 1);
+        assert!(!run(&check(CheckKind::Dns, "no-such-host.invalid")).up);
     }
 
     /// A DNS server for one question, answering with an A record or `code`.
@@ -1939,22 +1959,22 @@ mod tests {
     #[test]
     fn a_dns_server_can_be_asked_directly() {
         let output = run(&dns_check(serve_dns(ResponseCode::NoError, 2)));
-        assert_eq!(output["up"], 1, "{output}");
-        assert_eq!(output["records"], 2);
-        assert!(output["dns_secs"].is_f64());
+        assert!(output.up, "{output:?}");
+        assert_eq!(output.findings.records, Some(2));
+        assert!(output.findings.dns_secs.is_some());
     }
 
     #[test]
     fn a_dns_server_with_no_answer_is_down() {
         let output = run(&dns_check(serve_dns(ResponseCode::NoError, 0)));
-        assert_eq!(output["up"], 0);
-        assert_eq!(output["error"], "no records were returned");
+        assert!(!output.up);
+        assert_eq!(output.error.as_deref(), Some("no records were returned"));
     }
 
     #[test]
     fn an_unknown_name_from_a_dns_server_is_down() {
         let output = run(&dns_check(serve_dns(ResponseCode::NXDomain, 0)));
-        assert_eq!(output["error"], "the name wasn't found");
+        assert_eq!(output.error.as_deref(), Some("the name wasn't found"));
     }
 
     /// An answer for `question` with `answers` A records.
@@ -1993,8 +2013,8 @@ mod tests {
             socket.send_to(&answer, from).unwrap();
         });
         let output = run(&dns_check(address));
-        assert_eq!(output["up"], 1, "{output}");
-        assert_eq!(output["records"], 1);
+        assert!(output.up, "{output:?}");
+        assert_eq!(output.findings.records, Some(1));
     }
 
     /// One too big for a datagram comes over TCP, as it's said to be cut short.
@@ -2031,8 +2051,8 @@ mod tests {
             stream.write_all(&sent).unwrap();
         });
         let output = run(&dns_check(address.to_string()));
-        assert_eq!(output["up"], 1, "{output}");
-        assert_eq!(output["records"], 40);
+        assert!(output.up, "{output:?}");
+        assert_eq!(output.findings.records, Some(40));
     }
 
     #[test]
@@ -2168,9 +2188,9 @@ mod tests {
             count: Some(2),
             ..check(CheckKind::Ping, "127.0.0.1")
         });
-        assert_eq!(output["up"], 1, "{output}");
-        assert_eq!(output["packet_loss_percent"], 0.0);
-        assert!(output["rtt_max_secs"].is_f64(), "{output}");
-        assert!(output["dns_secs"].is_f64(), "{output}");
+        assert!(output.up, "{output:?}");
+        assert_eq!(output.findings.packet_loss_percent, Some(0.0));
+        assert!(output.findings.rtt_max_secs.is_some(), "{output:?}");
+        assert!(output.findings.dns_secs.is_some(), "{output:?}");
     }
 }

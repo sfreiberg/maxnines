@@ -3,53 +3,109 @@
 //! are described in [`crate::descriptions`].
 
 use chrono::{DateTime, Utc};
-use maxnines_collectors::entries::{Entries, at, filled, named, percent};
+use maxnines_collectors::entries::values::{count, flag, moment, number, text};
+use maxnines_collectors::entries::{Entries, share};
 use maxnines_protocol::CheckKind;
-use maxnines_protocol::entries::Entry;
-use serde_json::Value;
+use maxnines_protocol::entries::{Entry, EntryValue};
 
+use crate::CheckResult;
 use crate::descriptions::CHECK;
 
-/// What each of these results says, read at `time`: each check under its own name
-/// only and with the metrics of its kind only, as each runs apart from the others.
-/// A result without a name can't be told from the others, so it says nothing.
-pub fn entries(results: &[Value], time: DateTime<Utc>) -> Vec<Entry> {
-    let mut entries = Entries::at(time, &CHECK);
-    for (name, check) in named(results, "name") {
-        let series = [name];
-        // One that couldn't be run doesn't say its kind, so any metric might
-        // be its.
-        let kind = at(check, "kind").as_str().and_then(CheckKind::parse);
-        // Why the domain's registration couldn't be looked up, which is the
-        // error of what the lookup would have said.
-        let no_domain = filled(at(check, "domain_error")).as_str();
-        for (metric, field, kinds) in &CHECK_FIELDS {
-            let read = filled(at(check, field));
-            let why = no_domain.filter(|_| DOMAIN_METRICS.contains(metric));
+impl CheckResult {
+    /// What this result says, read at `time`: under the check's own name only, and
+    /// with the metrics of its kind and whatever else it found, as each check runs
+    /// apart from the others. A result without a name can't be told from the
+    /// others, so it says nothing.
+    pub fn entries(&self, time: DateTime<Utc>) -> Vec<Entry> {
+        let mut entries = Entries::at(time, &CHECK);
+        let series = [self.name.as_str()];
+        // Why the domain's registration couldn't be looked up, which is the error
+        // of what the lookup would have said.
+        let no_domain = self.findings.domain_error.as_deref();
+        for (metric, value) in self.values() {
+            let why = no_domain.filter(|_| DOMAIN_METRICS.contains(&metric));
             // What it found is said whatever its kind.
-            if kinds.has(kind) || !read.is_null() || why.is_some() {
-                entries.read_or(metric, &series, read, why);
+            if kinds_of(metric).is_none_or(|kinds| kinds.has(self.kind))
+                || value.is_some()
+                || why.is_some()
+            {
+                entries.value_or(metric, &series, value, why);
             }
         }
-        let usage = percent(
-            at(check, "memory_used_bytes"),
-            at(check, "memory_limit_bytes"),
-        );
-        if MEMCACHED.has(kind) || usage.is_some() {
-            entries.number("check.memory_usage", &series, usage);
-        }
+        entries.done()
     }
-    entries.done()
+
+    /// Each of a check's metrics, in the order they're described, with what this
+    /// result has for it.
+    fn values(&self) -> [(&'static str, Option<EntryValue>); 41] {
+        let found = &self.findings;
+        // Worked out, as Memcached says what it uses and what it may, not the share.
+        let memory_usage = found
+            .memory_used_bytes
+            .zip(found.memory_limit_bytes)
+            .and_then(|(used, limit)| share(used, limit));
+        [
+            ("check.up", flag(Some(self.up))),
+            ("check.kind", text(Some(self.kind.as_str()))),
+            ("check.error", text(self.error.as_deref())),
+            ("check.response", number(found.response_secs)),
+            ("check.dns", number(found.dns_secs)),
+            ("check.connect", number(found.connect_secs)),
+            ("check.tls", number(found.tls_secs)),
+            ("check.tls_version", text(found.tls_version.as_deref())),
+            ("check.cert_valid", flag(found.cert_valid)),
+            ("check.hostname_valid", flag(found.hostname_valid)),
+            ("check.cert_valid_from", moment(found.cert_valid_from)),
+            ("check.cert_valid_until", moment(found.cert_valid_until)),
+            ("check.cert_days", count(found.cert_days_left)),
+            ("check.tls_offered", flag(found.tls_offered)),
+            (
+                "check.server_version",
+                text(found.server_version.as_deref()),
+            ),
+            ("check.signed_in", flag(found.signed_in)),
+            ("check.first_byte", number(found.first_byte_secs)),
+            ("check.download", number(found.download_secs)),
+            ("check.status", count(found.status)),
+            ("check.protocol", text(found.protocol.as_deref())),
+            ("check.size", count(found.content_length)),
+            ("check.compressed", flag(found.compressed)),
+            ("check.regex_matched", flag(found.regex_matched)),
+            ("check.domain_days", count(found.domain_days_left)),
+            ("check.domain_expires_at", moment(found.domain_expires_at)),
+            ("check.records", count(found.records)),
+            ("check.packet_loss", number(found.packet_loss_percent)),
+            ("check.rtt_min", number(found.rtt_min_secs)),
+            ("check.rtt_max", number(found.rtt_max_secs)),
+            ("check.rtt_stddev", number(found.rtt_stddev_secs)),
+            ("check.host_key", text(found.host_key.as_deref())),
+            (
+                "check.sign_in_methods",
+                text(found.sign_in_methods.as_deref()),
+            ),
+            ("check.password_sign_in", flag(found.password_sign_in)),
+            ("check.hit_rate", number(found.hit_rate_percent)),
+            ("check.memory_used", count(found.memory_used_bytes)),
+            ("check.memory_limit", count(found.memory_limit_bytes)),
+            ("check.evictions", count(found.evictions)),
+            ("check.connections", count(found.connections)),
+            ("check.search", number(found.search_secs)),
+            ("check.round_trip", number(found.round_trip_secs)),
+            ("check.memory_usage", number(memory_usage)),
+        ]
+    }
 }
 
 /// Whether a check of `kind` can say anything of `metric`, as a page of the
 /// check's charts asks.
 pub fn reads(metric: &str, kind: CheckKind) -> bool {
-    let kinds = CHECK_FIELDS.iter().find(|(read, ..)| *read == metric);
-    match kinds {
-        Some((_, _, kinds)) => kinds.has(Some(kind)),
-        None => metric != "check.memory_usage" || MEMCACHED.has(Some(kind)),
-    }
+    kinds_of(metric).is_none_or(|kinds| kinds.has(kind))
+}
+
+/// The kinds of check that read a metric, if it's one of a check's.
+fn kinds_of(metric: &str) -> Option<&'static Kinds> {
+    let found = CHECK_KINDS.iter().find(|(read, _)| *read == metric);
+    found.map(|(_, kinds)| kinds)
 }
 
 /// The kinds of check a metric is read from.
@@ -60,10 +116,12 @@ enum Kinds {
 }
 
 impl Kinds {
-    /// Whether a check of this kind reads the metric. One whose kind isn't known
-    /// might.
-    fn has(&self, kind: Option<CheckKind>) -> bool {
-        let Some(kind) = kind else { return true };
+    /// Whether a check of this kind reads the metric. One of a kind this build
+    /// doesn't know might.
+    fn has(&self, kind: CheckKind) -> bool {
+        if kind == CheckKind::Unknown {
+            return true;
+        }
         match self {
             Self::Every => true,
             Self::Only(kinds) => kinds.contains(&kind),
@@ -117,50 +175,51 @@ const MEMCACHED: Kinds = Kinds::Only(&[CheckKind::Memcached]);
 const LDAP: Kinds = Kinds::Only(&[CheckKind::Ldap]);
 const MQTT: Kinds = Kinds::Only(&[CheckKind::Mqtt]);
 
-/// A check's metrics that are read as they are, what each is read from, and the
-/// kinds of check that read it. Being down is a value of `check.up`, and why is
-/// the text of `check.error`, as a check that's down has still found things out.
-const CHECK_FIELDS: [(&str, &str, Kinds); 40] = [
-    ("check.up", "up", Kinds::Every),
-    ("check.kind", "kind", Kinds::Every),
-    ("check.error", "error", Kinds::Every),
-    ("check.response", "response_secs", Kinds::Every),
-    ("check.dns", "dns_secs", REACHES),
-    ("check.connect", "connect_secs", CONNECTS),
-    ("check.tls", "tls_secs", SECURED),
-    ("check.tls_version", "tls_version", SECURED),
-    ("check.cert_valid", "cert_valid", SECURED),
-    ("check.hostname_valid", "hostname_valid", SECURED),
-    ("check.cert_valid_from", "cert_valid_from", SECURED),
-    ("check.cert_valid_until", "cert_valid_until", SECURED),
-    ("check.cert_days", "cert_days_left", SECURED),
-    ("check.tls_offered", "tls_offered", OFFERS_TLS),
-    ("check.server_version", "server_version", SIGNS_IN),
-    ("check.signed_in", "signed_in", SIGNS_IN),
-    ("check.first_byte", "first_byte_secs", REQUESTS),
-    ("check.download", "download_secs", REQUESTS),
-    ("check.status", "status", REQUESTS),
-    ("check.protocol", "protocol", REQUESTS),
-    ("check.size", "content_length", HTTP),
-    ("check.compressed", "compressed", REQUESTS),
-    ("check.regex_matched", "regex_matched", HTTP),
-    ("check.domain_days", "domain_days_left", HTTP),
-    ("check.domain_expires_at", "domain_expires_at", HTTP),
-    ("check.records", "records", DNS),
-    ("check.packet_loss", "packet_loss_percent", PING),
-    ("check.rtt_min", "rtt_min_secs", PING),
-    ("check.rtt_max", "rtt_max_secs", PING),
-    ("check.rtt_stddev", "rtt_stddev_secs", PING),
-    ("check.host_key", "host_key", SSH),
-    ("check.sign_in_methods", "sign_in_methods", SSH),
-    ("check.password_sign_in", "password_sign_in", SSH),
-    ("check.hit_rate", "hit_rate_percent", MEMCACHED),
-    ("check.memory_used", "memory_used_bytes", MEMCACHED),
-    ("check.memory_limit", "memory_limit_bytes", MEMCACHED),
-    ("check.evictions", "evictions", MEMCACHED),
-    ("check.connections", "connections", MEMCACHED),
-    ("check.search", "search_secs", LDAP),
-    ("check.round_trip", "round_trip_secs", MQTT),
+/// Each of a check's metrics, in the order they're described, and the kinds of
+/// check that read it. Being down is a value of `check.up`, and why is the text of
+/// `check.error`, as a check that's down has still found things out.
+const CHECK_KINDS: [(&str, Kinds); 41] = [
+    ("check.up", Kinds::Every),
+    ("check.kind", Kinds::Every),
+    ("check.error", Kinds::Every),
+    ("check.response", Kinds::Every),
+    ("check.dns", REACHES),
+    ("check.connect", CONNECTS),
+    ("check.tls", SECURED),
+    ("check.tls_version", SECURED),
+    ("check.cert_valid", SECURED),
+    ("check.hostname_valid", SECURED),
+    ("check.cert_valid_from", SECURED),
+    ("check.cert_valid_until", SECURED),
+    ("check.cert_days", SECURED),
+    ("check.tls_offered", OFFERS_TLS),
+    ("check.server_version", SIGNS_IN),
+    ("check.signed_in", SIGNS_IN),
+    ("check.first_byte", REQUESTS),
+    ("check.download", REQUESTS),
+    ("check.status", REQUESTS),
+    ("check.protocol", REQUESTS),
+    ("check.size", HTTP),
+    ("check.compressed", REQUESTS),
+    ("check.regex_matched", HTTP),
+    ("check.domain_days", HTTP),
+    ("check.domain_expires_at", HTTP),
+    ("check.records", DNS),
+    ("check.packet_loss", PING),
+    ("check.rtt_min", PING),
+    ("check.rtt_max", PING),
+    ("check.rtt_stddev", PING),
+    ("check.host_key", SSH),
+    ("check.sign_in_methods", SSH),
+    ("check.password_sign_in", SSH),
+    ("check.hit_rate", MEMCACHED),
+    ("check.memory_used", MEMCACHED),
+    ("check.memory_limit", MEMCACHED),
+    ("check.evictions", MEMCACHED),
+    ("check.connections", MEMCACHED),
+    ("check.search", LDAP),
+    ("check.round_trip", MQTT),
+    ("check.memory_usage", MEMCACHED),
 ];
 
 /// What looking up a domain's registration says, which have why it couldn't be
@@ -172,17 +231,37 @@ mod tests {
     use maxnines_collectors::entries::testing::{said, time};
     use maxnines_protocol::Check;
     use maxnines_protocol::descriptions::find;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
-    use crate::{failed_report, timed_out_report};
+    use crate::Findings;
 
     /// What a check that broke says of why.
     const BROKE: &str = "it failed unexpectedly";
 
-    /// Every metric a check has: those read as they are, then the share of its
-    /// memory Memcached uses, which is worked out.
+    /// Every metric a check has, in the order they're described.
     const CHECK_METRICS: [&str; 41] = maxnines_protocol::descriptions::names_of(&CHECK);
+
+    /// What a check named `name` found, down for `error` if there is one.
+    fn found(name: &str, kind: CheckKind, error: Option<&str>, findings: Findings) -> CheckResult {
+        CheckResult {
+            name: name.to_string(),
+            kind,
+            up: error.is_none(),
+            error: error.map(String::from),
+            findings,
+        }
+    }
+
+    /// What each of these results says.
+    fn entries(results: &[CheckResult]) -> Vec<Entry> {
+        let each = results.iter();
+        each.flat_map(|result| result.entries(time())).collect()
+    }
+
+    fn moment(text: &str) -> Option<DateTime<Utc>> {
+        Some(text.parse().unwrap())
+    }
 
     /// What the entries say of one check, without its name.
     fn said_of(entries: &[Entry], check: &str) -> Vec<(String, Value)> {
@@ -191,11 +270,6 @@ mod tests {
             .into_iter()
             .filter_map(|(name, value)| Some((name.strip_suffix(&series)?.to_string(), value)))
             .collect()
-    }
-
-    /// The results in a list of them.
-    fn rows(output: &Value) -> &[Value] {
-        output.as_array().unwrap()
     }
 
     /// One check's result speaks only for its own series, where an entry with no
@@ -213,12 +287,16 @@ mod tests {
         }
     }
 
-    /// So none is described and never read, or read under a name nothing describes.
+    /// So none is described and never read, or read under a name nothing describes,
+    /// and every one a result says has the kinds that read it.
     #[test]
-    fn every_field_of_a_check_is_a_metric_it_describes() {
-        let fields: Vec<&str> = CHECK_FIELDS.iter().map(|(metric, ..)| *metric).collect();
-        assert_eq!(fields, CHECK_METRICS[..CHECK_FIELDS.len()]);
-        assert_eq!(CHECK_METRICS[CHECK_FIELDS.len()..], ["check.memory_usage"]);
+    fn every_metric_a_check_describes_is_read_and_has_the_kinds_that_read_it() {
+        let kinds: Vec<&str> = CHECK_KINDS.iter().map(|(metric, _)| *metric).collect();
+        assert_eq!(kinds, CHECK_METRICS);
+        let ping = Check::new("gateway", CheckKind::Ping, "192.0.2.1");
+        let values = CheckResult::timed_out(&ping).values();
+        let read: Vec<&str> = values.iter().map(|(metric, _)| *metric).collect();
+        assert_eq!(read, CHECK_METRICS);
         for metric in DOMAIN_METRICS {
             assert!(CHECK_METRICS.contains(&metric), "{metric}");
         }
@@ -226,25 +304,62 @@ mod tests {
 
     #[test]
     fn check_entries_have_a_series_for_each_check_with_the_metrics_of_its_kind() {
-        let output = json!([
-            { "name": "port", "kind": "tcp", "up": 1, "response_secs": 0.02,
-              "dns_secs": 0.001, "connect_secs": 0.019 },
+        let results = [
+            found(
+                "port",
+                CheckKind::Tcp,
+                None,
+                Findings {
+                    response_secs: Some(0.02),
+                    dns_secs: Some(0.001),
+                    connect_secs: Some(0.019),
+                    ..Findings::default()
+                },
+            ),
             // Down, with what it found out before it failed.
-            { "name": "site", "kind": "http", "up": 0, "error": "it answered 503",
-              "dns_secs": 0.001, "connect_secs": 0.01, "tls_secs": 0.03,
-              "first_byte_secs": 0.2, "download_secs": 0.01, "status": 503,
-              "protocol": "HTTP/2.0", "content_length": 512, "compressed": true,
-              "tls_version": "TLS 1.3", "cert_valid": true, "hostname_valid": true,
-              "cert_valid_from": "2026-10-01T00:00:00Z",
-              "cert_valid_until": "2026-12-30T00:00:00Z", "cert_days_left": 32,
-              "domain_error": "the registry didn't answer in time" },
-            { "name": "cache", "kind": "memcached", "up": 1, "response_secs": 0.01,
-              "server_version": "1.6.31", "hit_rate_percent": 90.0, "evictions": 4,
-              "memory_used_bytes": 250, "memory_limit_bytes": 1000, "connections": 3 },
+            found(
+                "site",
+                CheckKind::Http,
+                Some("it answered 503"),
+                Findings {
+                    dns_secs: Some(0.001),
+                    connect_secs: Some(0.01),
+                    tls_secs: Some(0.03),
+                    first_byte_secs: Some(0.2),
+                    download_secs: Some(0.01),
+                    status: Some(503),
+                    protocol: Some("HTTP/2.0".to_string()),
+                    content_length: Some(512),
+                    compressed: Some(true),
+                    tls_version: Some("TLS 1.3".to_string()),
+                    cert_valid: Some(true),
+                    hostname_valid: Some(true),
+                    cert_valid_from: moment("2026-10-01T00:00:00Z"),
+                    cert_valid_until: moment("2026-12-30T00:00:00Z"),
+                    cert_days_left: Some(32),
+                    domain_error: Some("the registry didn't answer in time".to_string()),
+                    ..Findings::default()
+                },
+            ),
+            found(
+                "cache",
+                CheckKind::Memcached,
+                None,
+                Findings {
+                    response_secs: Some(0.01),
+                    server_version: Some("1.6.31".to_string()),
+                    hit_rate_percent: Some(90.0),
+                    evictions: Some(4),
+                    memory_used_bytes: Some(250),
+                    memory_limit_bytes: Some(1000),
+                    connections: Some(3),
+                    ..Findings::default()
+                },
+            ),
             // One without a name can't be told from the others.
-            { "kind": "tcp", "up": 1 },
-        ]);
-        let read = entries(rows(&output), time());
+            found("", CheckKind::Tcp, None, Findings::default()),
+        ];
+        let read = entries(&results);
         let of = |name: &str| name.to_string();
         assert_eq!(
             said_of(&read, "port"),
@@ -320,24 +435,38 @@ mod tests {
             ]
         );
         // The metrics no check here is of the kind for aren't said at all, as
-        // nothing one check says is about the others.
+        // nothing one check says is about the others, and the one without a name
+        // says nothing.
+        let named = said_of(&read, "port").len() + said_of(&read, "site").len();
+        assert_eq!(read.len(), named + said_of(&read, "cache").len());
         each_is_for_a_series(&read);
         each_is_as_described(&read);
 
         // Nor is anything with no checks, or none run yet.
-        assert_eq!(entries(&[], time()), []);
+        assert_eq!(entries(&[]), []);
     }
 
     #[test]
-    fn a_check_says_what_it_found_whatever_its_kind_and_one_of_no_kind_might_say_anything() {
-        let output = json!([
+    fn a_check_says_what_it_found_whatever_its_kind_and_one_of_an_unknown_kind_might_say_anything()
+    {
+        let why = "this agent doesn't know this kind of check";
+        let results = [
             // Not something a TCP check finds out, but it's there.
-            { "name": "port", "kind": "tcp", "up": 1, "records": 2,
-              "memory_used_bytes": 1, "memory_limit_bytes": 4 },
+            found(
+                "port",
+                CheckKind::Tcp,
+                None,
+                Findings {
+                    records: Some(2),
+                    memory_used_bytes: Some(1),
+                    memory_limit_bytes: Some(4),
+                    ..Findings::default()
+                },
+            ),
             // One the agent couldn't run says only that, and why.
-            { "name": "nowhere", "up": 0, "error": "the agent's config has no check named \"nowhere\"" },
-        ]);
-        let read = entries(rows(&output), time());
+            CheckResult::failed(&Check::new("nowhere", CheckKind::Unknown, ""), why),
+        ];
+        let read = entries(&results);
         let of = |name: &str| name.to_string();
         assert_eq!(
             said_of(&read, "port"),
@@ -360,7 +489,8 @@ mod tests {
         for (metric, value) in &nowhere {
             let expected = match metric.as_str() {
                 "check.up" => json!(false),
-                "check.error" => json!("the agent's config has no check named \"nowhere\""),
+                "check.kind" => json!("unknown"),
+                "check.error" => json!(why),
                 _ => Value::Null,
             };
             assert_eq!(value, &expected, "{metric}");
@@ -376,8 +506,10 @@ mod tests {
     fn a_unifi_check_has_its_requests_metrics_and_a_heartbeat_none_of_a_connection() {
         let console = Check::new("network", CheckKind::Unifi, "https://192.0.2.1");
         let heartbeat = Check::new("backup", CheckKind::Heartbeat, "");
-        let output = json!([timed_out_report(&console), failed_report(&heartbeat, BROKE)]);
-        let read = entries(rows(&output), time());
+        let read = entries(&[
+            CheckResult::timed_out(&console),
+            CheckResult::failed(&heartbeat, BROKE),
+        ]);
         let metrics = |check: &str| -> Vec<String> {
             let said = said_of(&read, check).into_iter();
             said.map(|(metric, _)| metric).collect()
@@ -415,35 +547,27 @@ mod tests {
         each_is_as_described(&read);
     }
 
-    /// The server asks a check's page for only what its kind reports, by the
-    /// fields [`CheckKind::reports`] names, so what's said here of each of those
-    /// fields has to be for the same kinds.
+    /// The server's page of a check charts only what its kind reads.
     #[test]
-    fn each_kind_says_the_metrics_of_the_fields_it_reports() {
-        let own: Vec<&str> = CheckKind::KNOWN
-            .iter()
-            .flat_map(|kind| kind.reports().iter().copied())
-            .collect();
-        for (metric, field, kinds) in &CHECK_FIELDS {
-            if !own.contains(field) {
-                continue;
-            }
-            for kind in CheckKind::KNOWN {
-                assert_eq!(
-                    kinds.has(Some(kind)),
-                    kind.reports().contains(field),
-                    "{metric} {kind:?}"
-                );
-            }
-        }
+    fn a_check_page_asks_for_only_what_its_kind_reads() {
+        assert!(reads("check.up", CheckKind::Heartbeat));
+        assert!(reads("check.first_byte", CheckKind::Unifi));
+        assert!(!reads("check.size", CheckKind::Unifi));
+        assert!(reads("check.password_sign_in", CheckKind::Ssh));
+        assert!(!reads("check.password_sign_in", CheckKind::Http));
+        assert!(reads("check.memory_usage", CheckKind::Memcached));
+        assert!(!reads("check.memory_usage", CheckKind::Redis));
+        assert!(!reads("check.dns", CheckKind::Heartbeat));
     }
 
     #[test]
     fn what_a_check_that_never_finished_reports_becomes_entries() {
         let ping = Check::new("gateway", CheckKind::Ping, "192.0.2.1");
         let web = Check::new("site", CheckKind::Http, "https://example.com/");
-        let output = json!([timed_out_report(&ping), failed_report(&web, BROKE)]);
-        let read = entries(rows(&output), time());
+        let read = entries(&[
+            CheckResult::timed_out(&ping),
+            CheckResult::failed(&web, BROKE),
+        ]);
         let of = |name: &str| name.to_string();
         assert_eq!(
             said_of(&read, "gateway"),

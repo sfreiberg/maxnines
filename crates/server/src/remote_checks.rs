@@ -10,11 +10,10 @@ use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
 use chrono::TimeDelta;
-use maxnines_checks::Credentials;
 use maxnines_checks::databases::is_database;
+use maxnines_checks::{CheckResult, Credentials};
 use maxnines_protocol::{Check, CheckKind};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
@@ -404,13 +403,13 @@ pub fn check_input(input: &RemoteCheckInput) -> Result<()> {
 /// refills within one interval.
 #[derive(Default)]
 pub struct LatestResults {
-    results: Mutex<BTreeMap<i64, Value>>,
+    results: Mutex<BTreeMap<i64, CheckResult>>,
     /// When each last ran.
     ran_at: Mutex<BTreeMap<i64, Timestamp>>,
 }
 
 impl LatestResults {
-    fn set(&self, id: i64, result: Value) {
+    fn set(&self, id: i64, result: CheckResult) {
         let mut results = self.results.lock().unwrap_or_else(PoisonError::into_inner);
         results.insert(id, result);
         let mut ran_at = self.ran_at.lock().unwrap_or_else(PoisonError::into_inner);
@@ -432,7 +431,7 @@ impl LatestResults {
     }
 
     /// A check's last result and when it ran, if it has since the server started.
-    pub fn latest(&self, id: i64) -> Option<(Value, Timestamp)> {
+    pub fn latest(&self, id: i64) -> Option<(CheckResult, Timestamp)> {
         let result = self
             .results
             .lock()
@@ -442,7 +441,7 @@ impl LatestResults {
         Some((result, self.ran_at(id)?))
     }
 
-    pub fn all(&self) -> BTreeMap<i64, Value> {
+    pub fn all(&self) -> BTreeMap<i64, CheckResult> {
         self.results
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -644,7 +643,7 @@ impl Scheduler {
             None => self.started_at,
         });
         let result = heartbeats::status(check, pings, since, now);
-        let up = result["up"] == 1;
+        let up = result.up;
         let due = watched.saved.is_none_or(|(saved_at, was_up, pinged_at)| {
             was_up != up
                 || pinged_at != pings.pinged_at
@@ -732,7 +731,7 @@ pub async fn run(check: &RemoteCheck, hostname: String, to: Running<'_>) {
         Ok(credentials) => {
             maxnines_checks::run_signed_in(&check.input.check, credentials.as_ref()).await
         }
-        Err(why) => maxnines_checks::failed_report(&check.input.check, &why),
+        Err(why) => CheckResult::failed(&check.input.check, &why),
     };
     keep(check, hostname, result, keeping).await;
 }
@@ -748,16 +747,16 @@ pub struct Keeping<'a> {
 /// Keeps what a check found: as its latest result, as what's known of its host,
 /// and, said as entries read now, in the metrics store, with what couldn't be
 /// read among what's going wrong on its host.
-pub async fn keep(check: &RemoteCheck, hostname: String, result: Value, to: Keeping<'_>) {
+pub async fn keep(check: &RemoteCheck, hostname: String, result: CheckResult, to: Keeping<'_>) {
     let host_id = &check.input.host_id;
-    to.results.set(check.id, result.clone());
     // One that's turned off says nothing about whether its host is there.
     if check.input.enabled {
         to.presence
-            .reached(host_id, Reached::Check(check.id), result["up"] == 1);
+            .reached(host_id, Reached::Check(check.id), result.up);
     }
     let time = times::now();
-    let entries = maxnines_checks::entries::entries(&[result], time);
+    let entries = result.entries(time);
+    to.results.set(check.id, result);
     if let Err(error) = to.errors.keep(host_id, &entries).await {
         warn!(
             host_id,
@@ -783,7 +782,6 @@ fn is_heartbeat(check: &RemoteCheck) -> bool {
 #[cfg(test)]
 mod tests {
     use maxnines_protocol::CheckKind;
-    use serde_json::json;
 
     use super::*;
 
@@ -868,10 +866,11 @@ mod tests {
     #[test]
     fn results_for_deleted_checks_are_forgotten() {
         let results = LatestResults::default();
-        results.set(1, json!(1));
-        results.set(2, json!(2));
+        let ran = |name: &str| CheckResult::timed_out(&Check::new(name, CheckKind::Tcp, "a:1"));
+        results.set(1, ran("one"));
+        results.set(2, ran("two"));
         results.keep_only(&BTreeSet::from([2]));
         assert_eq!(results.all().len(), 1);
-        assert_eq!(results.all()[&2], 2);
+        assert_eq!(results.all()[&2], ran("two"));
     }
 }

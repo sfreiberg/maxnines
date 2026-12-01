@@ -421,15 +421,18 @@ mod tests {
             let (address, _) = fake(broker).await;
             let mut mqtt = check(address, broker);
             let result = run_signed_in(&mqtt, None).await;
-            assert_eq!(result["up"], 1, "tls {tls}: {result}");
-            assert!(result.get("round_trip_secs").is_none(), "{result}");
-            assert_eq!(result["tls_secs"].is_f64(), tls, "{result}");
-            assert_eq!(result["cert_days_left"].is_i64(), tls, "{result}");
+            assert!(result.up, "tls {tls}: {result:?}");
+            assert!(result.findings.round_trip_secs.is_none(), "{result:?}");
+            assert_eq!(result.findings.tls_secs.is_some(), tls, "{result:?}");
+            assert_eq!(result.findings.cert_days_left.is_some(), tls, "{result:?}");
 
             mqtt.topic = Some("monitoring/maxnines".to_string());
             let result = run_signed_in(&mqtt, None).await;
-            assert_eq!(result["up"], 1, "tls {tls}: {result}");
-            assert!(result["round_trip_secs"].is_f64(), "tls {tls}: {result}");
+            assert!(result.up, "tls {tls}: {result:?}");
+            assert!(
+                result.findings.round_trip_secs.is_some(),
+                "tls {tls}: {result:?}"
+            );
         }
     }
 
@@ -444,36 +447,40 @@ mod tests {
         let mut mqtt = check(address, broker);
         mqtt.topic = Some("monitoring/maxnines".to_string());
         let result = run_signed_in(&mqtt, Some(&login("s3cret"))).await;
-        assert_eq!(result["up"], 1, "{result}");
-        assert_eq!(result["signed_in"], true, "{result}");
-        assert!(result["round_trip_secs"].is_f64(), "{result}");
+        assert!(result.up, "{result:?}");
+        assert_eq!(result.findings.signed_in, Some(true), "{result:?}");
+        assert!(result.findings.round_trip_secs.is_some(), "{result:?}");
 
         let result = run_signed_in(&mqtt, Some(&login("guess"))).await;
-        assert_eq!(result["up"], 0, "{result}");
-        assert_eq!(result["signed_in"], false, "{result}");
-        assert!(!result.to_string().contains("guess"), "{result}");
+        assert!(!result.up, "{result:?}");
+        assert_eq!(result.findings.signed_in, Some(false), "{result:?}");
+        assert!(!format!("{result:?}").contains("guess"), "{result:?}");
 
         // No password was sent, so it isn't blamed.
         let result = run_signed_in(&mqtt, Some(&login(""))).await;
-        assert_eq!(result["signed_in"], false, "{result}");
-        let error = result["error"].as_str().unwrap();
+        assert_eq!(result.findings.signed_in, Some(false), "{result:?}");
+        let error = result.error.as_deref().unwrap();
         assert!(error.contains("username alone"), "{error}");
 
         // Without a login, a broker that needs one is up, unless there's a message
         // to send.
         let result = run_signed_in(&mqtt, None).await;
-        assert_eq!(result["up"], 0, "{result}");
+        assert!(!result.up, "{result:?}");
         mqtt.topic = None;
         let result = run_signed_in(&mqtt, None).await;
-        assert_eq!(result["up"], 1, "{result}");
+        assert!(result.up, "{result:?}");
         assert!(!leaked.load(Ordering::Relaxed));
 
         // The fake's address is this host, so one elsewhere is made up here.
         let mut elsewhere = Check::new("broker", CheckKind::Mqtt, "192.0.2.1:1883");
         elsewhere.timeout = Some(Duration::from_secs(1));
         let result = run_signed_in(&elsewhere, Some(&login("s3cret"))).await;
-        assert_eq!(result["error"], TLS_NEEDED_ELSEWHERE, "{result}");
-        assert!(result.get("connect_secs").is_none(), "{result}");
+        assert_eq!(
+            result.error.as_deref(),
+            Some(TLS_NEEDED_ELSEWHERE),
+            "{result:?}"
+        );
+        assert!(result.findings.connect_secs.is_none(), "{result:?}");
     }
 
     #[tokio::test]
@@ -487,8 +494,8 @@ mod tests {
         mqtt.topic = Some("monitoring/maxnines".to_string());
         mqtt.timeout = Some(Duration::from_secs(1));
         let result = run_signed_in(&mqtt, None).await;
-        assert_eq!(result["up"], 0, "{result}");
-        let error = result["error"].as_str().unwrap();
+        assert!(!result.up, "{result:?}");
+        let error = result.error.as_deref().unwrap();
         assert!(
             error.starts_with("the test message didn't come back in the 0."),
             "{error}"
@@ -503,12 +510,13 @@ mod tests {
         };
         let (address, _) = fake(broker).await;
         let result = run_signed_in(&check(address, broker), Some(&login("s3cret"))).await;
-        assert_eq!(result["up"], 0, "{result}");
+        assert!(!result.up, "{result:?}");
         assert_eq!(
-            result["error"], "it isn't taking connections now",
-            "{result}"
+            result.error.as_deref(),
+            Some("it isn't taking connections now"),
+            "{result:?}"
         );
-        assert!(result.get("signed_in").is_none(), "{result}");
+        assert!(result.findings.signed_in.is_none(), "{result:?}");
     }
 
     #[tokio::test]
@@ -518,8 +526,8 @@ mod tests {
         let mut strict = check(address, broker);
         strict.insecure = None;
         let result = run_signed_in(&strict, None).await;
-        assert_eq!(result["up"], 0, "{result}");
-        assert!(result["cert_days_left"].is_i64(), "{result}");
+        assert!(!result.up, "{result:?}");
+        assert!(result.findings.cert_days_left.is_some(), "{result:?}");
     }
 
     /// A broker's TLS port reached without tls set answers in TLS, or hangs up
@@ -532,8 +540,8 @@ mod tests {
             let mut check = check(address, OPEN);
             check.topic = Some("monitoring".to_string());
             let result = run_signed_in(&check, Some(&login("s3cret"))).await;
-            assert_eq!(result["up"], 0, "{result}");
-            assert_eq!(result["error"], why, "{result}");
+            assert!(!result.up, "{result:?}");
+            assert_eq!(result.error.as_deref(), Some(why), "{result:?}");
         }
         assert!(!leaked.load(Ordering::Relaxed));
     }
@@ -560,8 +568,8 @@ mod tests {
                 }
             });
             let result = run_signed_in(&check(address, OPEN), None).await;
-            assert_eq!(result["up"], 0, "{result}");
-            assert_eq!(result["error"], NOT_MQTT, "{result}");
+            assert!(!result.up, "{result:?}");
+            assert_eq!(result.error.as_deref(), Some(NOT_MQTT), "{result:?}");
         }
     }
 

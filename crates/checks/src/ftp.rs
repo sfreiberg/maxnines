@@ -159,7 +159,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use maxnines_protocol::CheckKind;
-    use serde_json::Value;
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
 
@@ -310,30 +309,50 @@ mod tests {
             let (address, leaked) = fake(tls).await;
             let ftp = check(address, tls);
             let result = run_signed_in(&ftp, None).await;
-            assert_eq!(result["up"], 1, "{tls:?} without signing in: {result}");
-            for stage in ["dns_secs", "connect_secs", "tls_secs", "response_secs"] {
-                assert!(result[stage].is_f64(), "{tls:?} {stage}: {result}");
+            assert!(result.up, "{tls:?} without signing in: {result:?}");
+            for (stage, secs) in [
+                ("dns_secs", result.findings.dns_secs),
+                ("connect_secs", result.findings.connect_secs),
+                ("tls_secs", result.findings.tls_secs),
+                ("response_secs", result.findings.response_secs),
+            ] {
+                assert!(secs.is_some(), "{tls:?} {stage}: {result:?}");
             }
             // It read the certificate even without signing in.
-            assert!(result["cert_days_left"].is_i64(), "{tls:?}: {result}");
-            assert_eq!(result["cert_valid"], false, "{tls:?}: {result}");
+            assert!(
+                result.findings.cert_days_left.is_some(),
+                "{tls:?}: {result:?}"
+            );
+            assert_eq!(
+                result.findings.cert_valid,
+                Some(false),
+                "{tls:?}: {result:?}"
+            );
             if tls == Tls::Upgrade {
-                assert_eq!(result["tls_offered"], true, "{result}");
+                assert_eq!(result.findings.tls_offered, Some(true), "{result:?}");
             }
 
             let result = run_signed_in(&ftp, Some(&login("s3cret"))).await;
-            assert_eq!(result["up"], 1, "{tls:?}: {result}");
-            assert_eq!(result["signed_in"], true, "{tls:?}: {result}");
+            assert!(result.up, "{tls:?}: {result:?}");
+            assert_eq!(result.findings.signed_in, Some(true), "{tls:?}: {result:?}");
 
             let result = run_signed_in(&ftp, Some(&login("guess"))).await;
-            assert_eq!(result["up"], 0, "{tls:?} with a wrong password: {result}");
-            assert_eq!(result["signed_in"], false, "{tls:?}: {result}");
-            assert!(!result.to_string().contains("guess"), "{result}");
+            assert!(!result.up, "{tls:?} with a wrong password: {result:?}");
+            assert_eq!(
+                result.findings.signed_in,
+                Some(false),
+                "{tls:?}: {result:?}"
+            );
+            assert!(!format!("{result:?}").contains("guess"), "{result:?}");
 
             // Turned down for now, which says nothing about the login.
             let result = run_signed_in(&ftp, Some(&login("busy"))).await;
-            assert_eq!(result["error"], crate::BUSY, "{tls:?}: {result}");
-            assert!(result.get("signed_in").is_none(), "{tls:?}: {result}");
+            assert_eq!(
+                result.error.as_deref(),
+                Some(crate::BUSY),
+                "{tls:?}: {result:?}"
+            );
+            assert!(result.findings.signed_in.is_none(), "{tls:?}: {result:?}");
             assert!(
                 !leaked.load(Ordering::Relaxed),
                 "{tls:?} sent a password in the clear"
@@ -346,13 +365,13 @@ mod tests {
         let (address, leaked) = fake(Tls::Never).await;
         let ftp = check(address, Tls::Never);
         let result = run_signed_in(&ftp, None).await;
-        assert_eq!(result["up"], 1, "{result}");
-        assert_eq!(result["tls_offered"], false, "{result}");
-        assert!(result.get("tls_secs").is_none(), "{result}");
+        assert!(result.up, "{result:?}");
+        assert_eq!(result.findings.tls_offered, Some(false), "{result:?}");
+        assert!(result.findings.tls_secs.is_none(), "{result:?}");
 
         let result = run_signed_in(&ftp, Some(&login("s3cret"))).await;
-        assert_eq!(result["up"], 0, "{result}");
-        assert_eq!(result["error"], TLS_NOT_OFFERED, "{result}");
+        assert!(!result.up, "{result:?}");
+        assert_eq!(result.error.as_deref(), Some(TLS_NOT_OFFERED), "{result:?}");
         assert!(
             !leaked.load(Ordering::Relaxed),
             "sent a password in the clear"
@@ -366,8 +385,11 @@ mod tests {
             let mut strict = check(address, tls);
             strict.insecure = None;
             let result = run_signed_in(&strict, None).await;
-            assert_eq!(result["up"], 0, "{tls:?}: {result}");
-            assert!(result["cert_days_left"].is_i64(), "{tls:?}: {result}");
+            assert!(!result.up, "{tls:?}: {result:?}");
+            assert!(
+                result.findings.cert_days_left.is_some(),
+                "{tls:?}: {result:?}"
+            );
         }
     }
 
@@ -390,8 +412,8 @@ mod tests {
                     });
                 }
             });
-            let result: Value = run_signed_in(&check(address, Tls::Never), None).await;
-            assert_eq!(result["up"], 0, "{greeting:?}: {result}");
+            let result = run_signed_in(&check(address, Tls::Never), None).await;
+            assert!(!result.up, "{greeting:?}: {result:?}");
         }
     }
 }

@@ -87,8 +87,8 @@ async fn each_device_becomes_a_host_kept_through_runs_and_offline_once_gone() {
     let mut scheduler = scheduler(&server);
     run(&server, &mut scheduler, 0).await;
     let result = server.state.check_results.latest(id).unwrap().0;
-    assert_eq!(result["up"], 1, "{result}");
-    assert_eq!(result["server_version"], "9.1.120");
+    assert!(result.up, "{result:?}");
+    assert_eq!(result.findings.server_version.as_deref(), Some("9.1.120"));
 
     let hosts = device_hosts(&server, id).await;
     assert_eq!(hosts.len(), 3, "{hosts:?}");
@@ -155,8 +155,11 @@ async fn each_device_becomes_a_host_kept_through_runs_and_offline_once_gone() {
     assert_eq!(status, 204, "{answer}");
     run(&server, &mut scheduler, 4).await;
     let result = server.state.check_results.latest(id).unwrap().0;
-    assert_eq!(result["up"], 0, "{result}");
-    assert_eq!(result["error"], "the console refused the API key");
+    assert!(!result.up, "{result:?}");
+    assert_eq!(
+        result.error.as_deref(),
+        Some("the console refused the API key")
+    );
     assert_eq!(online(&server, gateway), Some(true));
     assert_eq!(online(&server, switch), Some(false));
     // Why is what's going wrong reading everything each device it still lists

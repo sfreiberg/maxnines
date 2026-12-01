@@ -651,7 +651,7 @@ pub(crate) async fn check_ssh(
                     let takes_password = names
                         .iter()
                         .any(|name| matches!(*name, "password" | "keyboard-interactive"));
-                    findings.password_sign_in = Some(u8::from(takes_password));
+                    findings.password_sign_in = Some(takes_password);
                     findings.sign_in_methods = Some(names.join(", "));
                 }
             }
@@ -701,12 +701,11 @@ mod tests {
     use std::net::SocketAddr;
 
     use maxnines_protocol::CheckKind;
-    use serde_json::Value;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::run_signed_in;
+    use crate::{CheckResult, run_signed_in};
 
     /// A login is taken as the kind's description says it needs one.
     #[test]
@@ -801,7 +800,7 @@ mod tests {
         address
     }
 
-    async fn run(check: &Check, credentials: Option<&Credentials>) -> Value {
+    async fn run(check: &Check, credentials: Option<&Credentials>) -> CheckResult {
         run_signed_in(check, credentials).await
     }
 
@@ -817,14 +816,14 @@ mod tests {
         })
         .await;
         let result = run(&check(CheckKind::Postgres, address), None).await;
-        assert_eq!(result["up"], 1, "{result}");
-        assert_eq!(result["tls_offered"], true);
-        assert!(result.get("signed_in").is_none(), "{result}");
+        assert!(result.up, "{result:?}");
+        assert_eq!(result.findings.tls_offered, Some(true));
+        assert!(result.findings.signed_in.is_none(), "{result:?}");
 
         // Something else on the port, which just hangs up.
         let other = serve(|socket| async move { drop(socket) }).await;
         let result = run(&check(CheckKind::Postgres, other), None).await;
-        assert_eq!(result["up"], 0, "{result}");
+        assert!(!result.up, "{result:?}");
     }
 
     /// MySQL counts a client that only reads its greeting and hangs up toward
@@ -841,8 +840,8 @@ mod tests {
         })
         .await;
         let result = run(&check(CheckKind::Mysql, address), None).await;
-        assert_eq!(result["up"], 0, "{result}");
-        assert_eq!(result["error"], SIGN_IN_REQUIRED);
+        assert!(!result.up, "{result:?}");
+        assert_eq!(result.error.as_deref(), Some(SIGN_IN_REQUIRED));
         assert!(!greeted.load(Ordering::Relaxed), "it connected");
         let mysql = check(CheckKind::Mysql, address);
         assert_eq!(
@@ -907,31 +906,31 @@ mod tests {
     async fn redis_answers_and_signs_in() {
         let open = fake_redis(None).await;
         let result = run(&check(CheckKind::Redis, open), None).await;
-        assert_eq!(result["up"], 1, "{result}");
-        assert_eq!(result["server_version"], "7.4.1");
+        assert!(result.up, "{result:?}");
+        assert_eq!(result.findings.server_version.as_deref(), Some("7.4.1"));
 
         let locked = fake_redis(Some("s3cret")).await;
         // It answers as Redis does, so it's there, though it wants signing in.
         let result = run(&check(CheckKind::Redis, locked), None).await;
-        assert_eq!(result["up"], 1, "{result}");
+        assert!(result.up, "{result:?}");
         let result = run(
             &check(CheckKind::Redis, locked),
             Some(&login("default", "s3cret")),
         )
         .await;
         assert_eq!(
-            (&result["up"], &result["signed_in"]),
-            (&Value::from(1), &Value::from(true)),
-            "{result}"
+            (result.up, result.findings.signed_in),
+            (true, Some(true)),
+            "{result:?}"
         );
         let result = run(
             &check(CheckKind::Redis, locked),
             Some(&login("default", "guess")),
         )
         .await;
-        assert_eq!(result["up"], 0, "{result}");
-        assert_eq!(result["signed_in"], false, "{result}");
-        assert!(!result.to_string().contains("guess"), "{result}");
+        assert!(!result.up, "{result:?}");
+        assert_eq!(result.findings.signed_in, Some(false), "{result:?}");
+        assert!(!format!("{result:?}").contains("guess"), "{result:?}");
     }
 
     /// Slower than the driver's own half a second, well within the check's limit.
@@ -939,7 +938,7 @@ mod tests {
     async fn a_slow_redis_is_up() {
         let slow = slow_redis(None, std::time::Duration::from_millis(800)).await;
         let result = run(&check(CheckKind::Redis, slow), None).await;
-        assert_eq!(result["up"], 1, "{result}");
+        assert!(result.up, "{result:?}");
     }
 
     struct TestServer;
@@ -1007,11 +1006,11 @@ mod tests {
         )
         .await;
         let result = run(&check(CheckKind::Ssh, pam), None).await;
-        assert_eq!(result["password_sign_in"], 1, "{result}");
+        assert_eq!(result.findings.password_sign_in, Some(true), "{result:?}");
 
         let keys = ssh_server_offering([MethodKind::PublicKey][..].into()).await;
         let result = run(&check(CheckKind::Ssh, keys), None).await;
-        assert_eq!(result["password_sign_in"], 0, "{result}");
+        assert_eq!(result.findings.password_sign_in, Some(false), "{result:?}");
     }
 
     #[tokio::test]
@@ -1019,25 +1018,31 @@ mod tests {
         let address = ssh_server().await;
         let plain = check(CheckKind::Ssh, address);
         let result = run(&plain, None).await;
-        assert_eq!(result["up"], 1, "{result}");
-        assert_eq!(result["host_key"], HOST_KEY_FINGERPRINT);
-        let methods = result["sign_in_methods"].as_str().unwrap();
+        assert!(result.up, "{result:?}");
+        assert_eq!(
+            result.findings.host_key.as_deref(),
+            Some(HOST_KEY_FINGERPRINT)
+        );
+        let methods = result.findings.sign_in_methods.as_deref().unwrap();
         assert!(
             methods.contains("password") && methods.contains("publickey"),
             "{methods}"
         );
-        assert_eq!(result["password_sign_in"], 1);
+        assert_eq!(result.findings.password_sign_in, Some(true));
 
         let mut pinned = plain.clone();
         pinned.host_key = Some(HOST_KEY_FINGERPRINT.to_string());
-        assert_eq!(run(&pinned, None).await["up"], 1);
+        assert!(run(&pinned, None).await.up);
         pinned.host_key = Some("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string());
         let result = run(&pinned, Some(&login("monitor", "s3cret"))).await;
-        assert_eq!(result["up"], 0);
-        assert_eq!(result["error"], "its host key isn't the one expected");
+        assert!(!result.up);
+        assert_eq!(
+            result.error.as_deref(),
+            Some("its host key isn't the one expected")
+        );
         assert!(
-            result.get("signed_in").is_none(),
-            "nothing was tried: {result}"
+            result.findings.signed_in.is_none(),
+            "nothing was tried: {result:?}"
         );
     }
 
@@ -1046,14 +1051,14 @@ mod tests {
         let address = ssh_server().await;
         let ssh = check(CheckKind::Ssh, address);
         let result = run(&ssh, Some(&login("monitor", "s3cret"))).await;
-        assert_eq!(result["signed_in"], true, "{result}");
-        assert_eq!(result["up"], 1);
+        assert_eq!(result.findings.signed_in, Some(true), "{result:?}");
+        assert!(result.up);
 
         let result = run(&ssh, Some(&login("monitor", "guess"))).await;
         assert_eq!(
-            (&result["up"], &result["signed_in"]),
-            (&Value::from(0), &Value::from(false)),
-            "{result}"
+            (result.up, result.findings.signed_in),
+            (false, Some(false)),
+            "{result:?}"
         );
 
         let keyed = Credentials {
@@ -1062,8 +1067,8 @@ mod tests {
             private_key: Some(CLIENT_KEY.to_string()),
         };
         let result = run(&ssh, Some(&keyed)).await;
-        assert_eq!(result["signed_in"], true, "{result}");
-        assert!(!result.to_string().contains("PRIVATE KEY"), "{result}");
+        assert_eq!(result.findings.signed_in, Some(true), "{result:?}");
+        assert!(!format!("{result:?}").contains("PRIVATE KEY"), "{result:?}");
     }
 
     /// A real server named by an environment variable, as `host:port username`,
@@ -1094,11 +1099,15 @@ mod tests {
             let check = Check::new("real", kind, &target);
             let result = run(&check, None).await;
             // MySQL is never checked without signing in.
-            let up = u8::from(kind != CheckKind::Mysql);
-            assert_eq!(result["up"], up, "{variable} without signing in: {result}");
+            let up = kind != CheckKind::Mysql;
+            assert_eq!(result.up, up, "{variable} without signing in: {result:?}");
             let result = run(&check, Some(&credentials)).await;
-            assert_eq!(result["signed_in"], true, "{variable}: {result}");
-            assert!(result["server_version"].is_string(), "{result}");
+            assert_eq!(
+                result.findings.signed_in,
+                Some(true),
+                "{variable}: {result:?}"
+            );
+            assert!(result.findings.server_version.is_some(), "{result:?}");
             // A user it hasn't got, and a wrong password for one it has, except on
             // PostgreSQL, which may trust whoever connects from the machine itself.
             let known = credentials.username.as_deref().unwrap();
@@ -1113,10 +1122,11 @@ mod tests {
                     ..credentials.clone()
                 };
                 let result = run(&check, Some(&wrong)).await;
-                assert_eq!(result["up"], 0, "{variable} as {username}: {result}");
+                assert!(!result.up, "{variable} as {username}: {result:?}");
                 assert_eq!(
-                    result["signed_in"], false,
-                    "{variable} as {username}: {result}"
+                    result.findings.signed_in,
+                    Some(false),
+                    "{variable} as {username}: {result:?}"
                 );
             }
         }
@@ -1126,8 +1136,8 @@ mod tests {
     async fn mongodb_that_isnt_there_says_why_in_a_few_words() {
         let check = Check::new("test", CheckKind::Mongodb, "127.0.0.1:0");
         let result = run(&check, None).await;
-        assert_eq!(result["up"], 0, "{result}");
-        let error = result["error"].as_str().unwrap();
+        assert!(!result.up, "{result:?}");
+        let error = result.error.as_deref().unwrap();
         assert!(error.contains("connect"), "{error}");
     }
 
@@ -1145,10 +1155,10 @@ mod tests {
         let mut check = check(CheckKind::Mongodb, address);
         check.timeout = Some(std::time::Duration::from_secs(2));
         let result = run(&check, Some(&login("monitor", "s3cret"))).await;
-        assert_eq!(result["up"], 0, "{result}");
-        assert!(result.get("signed_in").is_none(), "{result}");
+        assert!(!result.up, "{result:?}");
+        assert!(result.findings.signed_in.is_none(), "{result:?}");
         // Saying so, rather than running out of time.
-        let error = result["error"].as_str().unwrap();
+        let error = result.error.as_deref().unwrap();
         assert_eq!(error, "it didn't answer as MongoDB does");
     }
 

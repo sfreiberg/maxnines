@@ -19,12 +19,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use maxnines_protocol::{Check, CheckKind};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
 use tokio::time::timeout;
 
 use crate::{
-    Answer, Findings, Login, TOO_BIG, WebConnection, decompress, elapsed_secs, limit, open_web,
-    report, timed_out,
+    Answer, CheckResult, Findings, Login, TOO_BIG, WebConnection, decompress, elapsed_secs, limit,
+    open_web, timed_out,
 };
 
 /// Where the API is on a console, under its address.
@@ -101,7 +100,7 @@ pub struct Uplink {
 /// What reading a console found: the check's own result, and its devices when it
 /// could read them.
 pub struct Console {
-    pub report: Value,
+    pub result: CheckResult,
     pub devices: Option<Vec<Device>>,
 }
 
@@ -124,7 +123,7 @@ pub async fn read(check: &Check, api_key: Option<&str>) -> Console {
         Err(error) => (Err(error), None),
     };
     Console {
-        report: report(check, findings, result),
+        result: CheckResult::new(check, findings, result),
         devices,
     }
 }
@@ -393,9 +392,12 @@ mod tests {
         let console = FakeConsole::start().await;
         let read = read(&check(&console), Some(KEY)).await;
 
-        assert_eq!(read.report["up"], 1, "{}", read.report);
-        assert_eq!(read.report["server_version"], "9.1.120");
-        assert!(read.report["response_secs"].as_f64().is_some());
+        assert!(read.result.up, "{:?}", read.result);
+        assert_eq!(
+            read.result.findings.server_version.as_deref(),
+            Some("9.1.120")
+        );
+        assert!(read.result.findings.response_secs.is_some());
         let devices = read.devices.unwrap();
         assert_eq!(devices.len(), 3, "every page of devices is read");
 
@@ -443,16 +445,16 @@ mod tests {
     async fn a_refused_key_fails_the_check_and_gives_no_devices() {
         let console = FakeConsole::start().await;
         let read = read(&check(&console), Some("wrong")).await;
-        assert_eq!(read.report["up"], 0);
-        assert_eq!(read.report["error"], REFUSED);
+        assert!(!read.result.up);
+        assert_eq!(read.result.error.as_deref(), Some(REFUSED));
         assert!(read.devices.is_none());
         assert!(
-            !read.report.to_string().contains("wrong"),
+            !format!("{:?}", read.result).contains("wrong"),
             "the key is never told"
         );
 
         let read = super::read(&check(&console), None).await;
-        assert_eq!(read.report["up"], 0);
+        assert!(!read.result.up);
         assert!(read.devices.is_none());
     }
 
@@ -462,9 +464,9 @@ mod tests {
         let mut strict = check(&console);
         strict.insecure = None;
         let read = read(&strict, Some(KEY)).await;
-        assert_eq!(read.report["up"], 0);
+        assert!(!read.result.up);
         assert!(read.devices.is_none());
-        assert_eq!(read.report["cert_valid"], false);
+        assert_eq!(read.result.findings.cert_valid, Some(false));
         assert!(console.asked().is_empty(), "the key is never sent to it");
     }
 
@@ -473,7 +475,7 @@ mod tests {
         // Port 0 is never listening.
         let closed = Check::new("UniFi", CheckKind::Unifi, "https://127.0.0.1:0");
         let read = read(&closed, Some(KEY)).await;
-        assert_eq!(read.report["up"], 0);
+        assert!(!read.result.up);
         assert!(read.devices.is_none());
     }
 
@@ -489,10 +491,10 @@ mod tests {
         let mut missing = check(&console);
         missing.site = Some("Lake house".to_string());
         let read = read(&missing, Some(KEY)).await;
-        assert_eq!(read.report["up"], 0);
+        assert!(!read.result.up);
         assert_eq!(
-            read.report["error"],
-            "the console has no site called \"Lake house\""
+            read.result.error.as_deref(),
+            Some("the console has no site called \"Lake house\"")
         );
     }
 }

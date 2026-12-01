@@ -487,13 +487,12 @@ mod tests {
 
     use base64::Engine;
     use maxnines_protocol::CheckKind;
-    use serde_json::Value;
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
 
     use super::*;
-    use crate::run_signed_in;
     use crate::test_tls::acceptor;
+    use crate::{CheckResult, run_signed_in};
 
     #[derive(Clone, Copy, PartialEq)]
     enum Protocol {
@@ -736,7 +735,7 @@ mod tests {
         }
     }
 
-    async fn run(check: &Check, credentials: Option<&Credentials>) -> Value {
+    async fn run(check: &Check, credentials: Option<&Credentials>) -> CheckResult {
         run_signed_in(check, credentials).await
     }
 
@@ -751,35 +750,62 @@ mod tests {
                 let (address, leaked) = fake(protocol, implicit, true).await;
                 let mail = check(kind, address, implicit);
                 let result = run(&mail, None).await;
-                assert_eq!(
-                    result["up"], 1,
-                    "{kind:?} {implicit} without signing in: {result}"
+                assert!(
+                    result.up,
+                    "{kind:?} {implicit} without signing in: {result:?}"
                 );
                 // Every kind is timed the same way, and says whether it offers TLS.
-                for stage in ["dns_secs", "connect_secs", "response_secs"] {
-                    assert!(result[stage].is_f64(), "{kind:?} {stage}: {result}");
+                for (stage, secs) in [
+                    ("dns_secs", result.findings.dns_secs),
+                    ("connect_secs", result.findings.connect_secs),
+                    ("response_secs", result.findings.response_secs),
+                ] {
+                    assert!(secs.is_some(), "{kind:?} {stage}: {result:?}");
                 }
                 if implicit {
-                    assert!(result["tls_secs"].is_f64(), "{kind:?}: {result}");
-                    assert_eq!(result["cert_valid"], false, "{kind:?}: {result}");
+                    assert!(result.findings.tls_secs.is_some(), "{kind:?}: {result:?}");
+                    assert_eq!(
+                        result.findings.cert_valid,
+                        Some(false),
+                        "{kind:?}: {result:?}"
+                    );
                 } else {
-                    assert_eq!(result["tls_offered"], true, "{kind:?}: {result}");
+                    assert_eq!(
+                        result.findings.tls_offered,
+                        Some(true),
+                        "{kind:?}: {result:?}"
+                    );
                 }
                 let result = run(&mail, Some(&login("s3cret"))).await;
-                assert_eq!(result["signed_in"], true, "{kind:?} {implicit}: {result}");
-                assert!(result["tls_secs"].is_f64(), "{kind:?} {implicit}: {result}");
-                let result = run(&mail, Some(&login("guess"))).await;
                 assert_eq!(
-                    result["up"], 0,
-                    "{kind:?} {implicit} with a wrong password: {result}"
+                    result.findings.signed_in,
+                    Some(true),
+                    "{kind:?} {implicit}: {result:?}"
                 );
-                assert_eq!(result["signed_in"], false, "{kind:?}: {result}");
-                assert!(!result.to_string().contains("guess"), "{result}");
+                assert!(
+                    result.findings.tls_secs.is_some(),
+                    "{kind:?} {implicit}: {result:?}"
+                );
+                let result = run(&mail, Some(&login("guess"))).await;
+                assert!(
+                    !result.up,
+                    "{kind:?} {implicit} with a wrong password: {result:?}"
+                );
+                assert_eq!(
+                    result.findings.signed_in,
+                    Some(false),
+                    "{kind:?}: {result:?}"
+                );
+                assert!(!format!("{result:?}").contains("guess"), "{result:?}");
                 // Turned down for now, which says nothing about the login.
                 let result = run(&mail, Some(&login("busy"))).await;
-                assert_eq!(result["up"], 0, "{kind:?} busy: {result}");
-                assert_eq!(result["error"], crate::BUSY, "{kind:?}: {result}");
-                assert!(result.get("signed_in").is_none(), "{kind:?}: {result}");
+                assert!(!result.up, "{kind:?} busy: {result:?}");
+                assert_eq!(
+                    result.error.as_deref(),
+                    Some(crate::BUSY),
+                    "{kind:?}: {result:?}"
+                );
+                assert!(result.findings.signed_in.is_none(), "{kind:?}: {result:?}");
                 assert!(
                     !leaked.load(Ordering::Relaxed),
                     "{kind:?} sent a password in the clear"
@@ -829,10 +855,10 @@ mod tests {
         let imap = check(CheckKind::Imap, address, false);
 
         let result = run(&imap, None).await;
-        assert_eq!(result["up"], 1, "{result}");
+        assert!(result.up, "{result:?}");
         assert_eq!(heard.recv().await, Some(true), "without a login");
         let result = run(&imap, Some(&login("s3cret"))).await;
-        assert_eq!(result["error"], TLS_NOT_OFFERED, "{result}");
+        assert_eq!(result.error.as_deref(), Some(TLS_NOT_OFFERED), "{result:?}");
         assert_eq!(heard.recv().await, Some(true), "when it can't sign in");
     }
 
@@ -906,7 +932,11 @@ mod tests {
             let (address, mut heard) = imap_turning_logins_down(implicit).await;
             let mut imap = check(CheckKind::Imap, address, implicit);
             let result = run(&imap, Some(&login("guess"))).await;
-            assert_eq!(result["signed_in"], false, "{implicit}: {result}");
+            assert_eq!(
+                result.findings.signed_in,
+                Some(false),
+                "{implicit}: {result:?}"
+            );
             assert_eq!(
                 heard.recv().await,
                 Some(true),
@@ -915,8 +945,11 @@ mod tests {
 
             imap.insecure = None;
             let result = run(&imap, Some(&login("s3cret"))).await;
-            assert_eq!(result["up"], 0, "{implicit}: {result}");
-            assert!(result.get("signed_in").is_none(), "{implicit}: {result}");
+            assert!(!result.up, "{implicit}: {result:?}");
+            assert!(
+                result.findings.signed_in.is_none(),
+                "{implicit}: {result:?}"
+            );
             assert_eq!(
                 heard.recv().await,
                 Some(true),
@@ -937,10 +970,10 @@ mod tests {
             }
         });
         let result = run(&check(CheckKind::Imap, address, false), None).await;
-        assert_eq!(result["up"], 0, "{result}");
+        assert!(!result.up, "{result:?}");
         assert_eq!(
-            result["error"],
-            "it turned the connection away: Too many connections"
+            result.error.as_deref(),
+            Some("it turned the connection away: Too many connections")
         );
     }
 
@@ -954,11 +987,19 @@ mod tests {
             let (address, leaked) = fake(protocol, false, false).await;
             let mail = check(kind, address, false);
             let result = run(&mail, None).await;
-            assert_eq!(result["up"], 1, "{kind:?} answers");
-            assert_eq!(result["tls_offered"], false, "{kind:?}: {result}");
+            assert!(result.up, "{kind:?} answers");
+            assert_eq!(
+                result.findings.tls_offered,
+                Some(false),
+                "{kind:?}: {result:?}"
+            );
             let result = run(&mail, Some(&login("s3cret"))).await;
-            assert_eq!(result["up"], 0, "{kind:?}: {result}");
-            assert_eq!(result["error"], TLS_NOT_OFFERED, "{kind:?}: {result}");
+            assert!(!result.up, "{kind:?}: {result:?}");
+            assert_eq!(
+                result.error.as_deref(),
+                Some(TLS_NOT_OFFERED),
+                "{kind:?}: {result:?}"
+            );
             assert!(
                 !leaked.load(Ordering::Relaxed),
                 "{kind:?} sent a password in the clear"

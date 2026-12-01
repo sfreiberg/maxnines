@@ -6,9 +6,9 @@ use axum::routing::get;
 use axum_csrf::CsrfToken;
 use chrono::TimeDelta;
 use chrono_tz::Tz;
+use maxnines_checks::CheckResult;
 use maxnines_protocol::descriptions::Chart as Charted;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::task::JoinSet;
 
 use super::host_list::{HostSearch, address, page_number, paginate};
@@ -76,8 +76,7 @@ async fn index(
         .render()
 }
 
-/// A check's latest result. Agents send this, so nothing about it is trusted to
-/// be the right shape: anything unusable is just left blank.
+/// A check's latest result, as a row of a host's checks.
 #[derive(Serialize)]
 pub struct CheckRow {
     name: String,
@@ -127,24 +126,23 @@ fn status_words(status: u64) -> (&'static str, &'static str) {
     }
 }
 
-pub fn check_row(check: &Value) -> Option<CheckRow> {
-    let text = |name: &str| check[name].as_str().map(String::from);
-    let time = |name: &str| {
-        let value = check[name].as_f64()?;
-        Some(metric_charts::format_value(Unit::Seconds, value))
-    };
-    Some(CheckRow {
-        name: text("name")?,
-        kind: text("kind").unwrap_or_default(),
-        up: check["up"].as_u64() == Some(1),
-        error: text("error"),
-        response: time("response_secs"),
-        first_byte: time("first_byte_secs"),
-        status: check["status"].as_u64(),
-        protocol: text("protocol"),
-        tls_version: text("tls_version"),
-        cert_days_left: check["cert_days_left"].as_i64(),
-    })
+/// The row of a check the server runs, from its latest result.
+pub fn check_row(result: &CheckResult) -> CheckRow {
+    let found = &result.findings;
+    let time =
+        |secs: Option<f64>| secs.map(|secs| metric_charts::format_value(Unit::Seconds, secs));
+    CheckRow {
+        name: result.name.clone(),
+        kind: result.kind.as_str().to_string(),
+        up: result.up,
+        error: result.error.clone(),
+        response: time(found.response_secs),
+        first_byte: time(found.first_byte_secs),
+        status: found.status.map(u64::from),
+        protocol: found.protocol.clone(),
+        tls_version: found.tls_version.clone(),
+        cert_days_left: found.cert_days_left,
+    }
 }
 
 /// What a check's row is read from.
@@ -544,7 +542,7 @@ pub(super) async fn host_page(
             let here = checks
                 .into_iter()
                 .filter(|check| check.input.host_id == host.id);
-            here.filter_map(|check| check_row(&results.remove(&check.id)?))
+            here.filter_map(|check| Some(check_row(&results.remove(&check.id)?)))
                 .collect()
         })
     } else {

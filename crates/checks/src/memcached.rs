@@ -104,7 +104,6 @@ mod tests {
     use std::net::SocketAddr;
 
     use maxnines_protocol::CheckKind;
-    use serde_json::Value;
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
@@ -166,20 +165,36 @@ mod tests {
     async fn it_reports_what_memcached_says_of_itself() {
         for tls in [false, true] {
             let result = run(&check(fake(STATS, tls).await, tls)).await;
-            assert_eq!(result["up"], 1, "{result}");
-            assert_eq!(result["server_version"], "1.6.29", "{result}");
-            assert_eq!(result["connections"], 7, "{result}");
-            assert_eq!(result["hit_rate_percent"], 75.0, "{result}");
-            assert_eq!(result["memory_used_bytes"], 1_048_576, "{result}");
-            assert_eq!(result["memory_limit_bytes"], 67_108_864, "{result}");
-            assert_eq!(result["evictions"], 3, "{result}");
-            for stage in ["dns_secs", "connect_secs", "response_secs"] {
-                assert!(result[stage].is_f64(), "{stage}: {result}");
+            assert!(result.up, "{result:?}");
+            assert_eq!(
+                result.findings.server_version.as_deref(),
+                Some("1.6.29"),
+                "{result:?}"
+            );
+            assert_eq!(result.findings.connections, Some(7), "{result:?}");
+            assert_eq!(result.findings.hit_rate_percent, Some(75.0), "{result:?}");
+            assert_eq!(
+                result.findings.memory_used_bytes,
+                Some(1_048_576),
+                "{result:?}"
+            );
+            assert_eq!(
+                result.findings.memory_limit_bytes,
+                Some(67_108_864),
+                "{result:?}"
+            );
+            assert_eq!(result.findings.evictions, Some(3), "{result:?}");
+            for (stage, secs) in [
+                ("dns_secs", result.findings.dns_secs),
+                ("connect_secs", result.findings.connect_secs),
+                ("response_secs", result.findings.response_secs),
+            ] {
+                assert!(secs.is_some(), "{stage}: {result:?}");
             }
-            assert_eq!(result["tls_secs"].is_f64(), tls, "{result}");
+            assert_eq!(result.findings.tls_secs.is_some(), tls, "{result:?}");
             if tls {
                 // A self-signed certificate, which the check was told not to mind.
-                assert_eq!(result["cert_valid"], false, "{result}");
+                assert_eq!(result.findings.cert_valid, Some(false), "{result:?}");
             }
         }
     }
@@ -190,32 +205,36 @@ mod tests {
         let mut strict = check(address, true);
         strict.insecure = None;
         let result = run(&strict).await;
-        assert_eq!(result["up"], 0, "{result}");
-        assert!(result["cert_days_left"].is_i64(), "{result}");
+        assert!(!result.up, "{result:?}");
+        assert!(result.findings.cert_days_left.is_some(), "{result:?}");
     }
 
     #[tokio::test]
     async fn a_new_memcached_has_no_hit_rate_yet() {
         let fresh = "STAT version 1.6.29\r\nSTAT get_hits 0\r\nSTAT get_misses 0\r\nEND\r\n";
         let result = run(&check(fake(fresh, false).await, false)).await;
-        assert_eq!(result["up"], 1, "{result}");
-        assert!(result.get("hit_rate_percent").is_none(), "{result}");
+        assert!(result.up, "{result:?}");
+        assert!(result.findings.hit_rate_percent.is_none(), "{result:?}");
     }
 
     #[tokio::test]
     async fn a_memcached_that_wants_a_login_is_up_with_nothing_more_to_say() {
         let answer = "CLIENT_ERROR unauthenticated\r\n";
         let result = run(&check(fake(answer, false).await, false)).await;
-        assert_eq!(result["up"], 1, "{result}");
-        assert!(result.get("server_version").is_none(), "{result}");
+        assert!(result.up, "{result:?}");
+        assert!(result.findings.server_version.is_none(), "{result:?}");
     }
 
     #[tokio::test]
     async fn something_else_is_not_taken_for_memcached() {
         for answer in ["ERROR\r\n", "+PONG\r\n", "STAT pid 1\r\nEND\r\n"] {
-            let result: Value = run(&check(fake(answer, false).await, false)).await;
-            assert_eq!(result["up"], 0, "{answer:?}: {result}");
-            assert_eq!(result["error"], NOT_MEMCACHED, "{answer:?}: {result}");
+            let result = run(&check(fake(answer, false).await, false)).await;
+            assert!(!result.up, "{answer:?}: {result:?}");
+            assert_eq!(
+                result.error.as_deref(),
+                Some(NOT_MEMCACHED),
+                "{answer:?}: {result:?}"
+            );
         }
     }
 
@@ -229,6 +248,6 @@ mod tests {
             }
         });
         let result = run(&check(address, false)).await;
-        assert_eq!(result["up"], 0, "{result}");
+        assert!(!result.up, "{result:?}");
     }
 }

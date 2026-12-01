@@ -102,7 +102,7 @@ async fn index(State(state): State<AppState>, token: CsrfToken) -> Response {
         .filter(|check| check.input.enabled)
         .map(|check| CheckTile {
             id: check.id,
-            latest: latest.get(&check.id).and_then(check_row),
+            latest: latest.get(&check.id).map(check_row),
             name: check.input.check.name,
         })
         .collect();

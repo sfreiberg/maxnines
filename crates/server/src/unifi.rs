@@ -16,6 +16,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::Result;
+use maxnines_checks::CheckResult;
 use maxnines_checks::unifi::{self, Device};
 use maxnines_collectors::entries::{Entries, NO_REASON, failed};
 use maxnines_protocol::descriptions::{Description, Unit, names_of};
@@ -73,20 +74,20 @@ const LOAD: [&str; 3] = ["1 minute", "5 minutes", "15 minutes"];
 
 /// Reads a UniFi check's console, keeps what it found of each device, and gives the
 /// check's own result.
-pub async fn run(check: &RemoteCheck, to: &Running<'_>) -> Value {
+pub async fn run(check: &RemoteCheck, to: &Running<'_>) -> CheckResult {
     // An API key named as an environment variable is read each time, so a changed
     // one is used without restarting.
     let console = match check.input.sign_in.api_key() {
         Ok(key) => unifi::read(&check.input.check, key.as_deref()).await,
         Err(why) => unifi::Console {
-            report: maxnines_checks::failed_report(&check.input.check, &why),
+            result: CheckResult::failed(&check.input.check, &why),
             devices: None,
         },
     };
     let kept = match &console.devices {
         Some(devices) => keep_devices(check, devices, to).await,
         None => {
-            let why = console.report["error"].as_str().unwrap_or(NO_REASON);
+            let why = console.result.error.as_deref().unwrap_or(NO_REASON);
             say_unread(check, why, to).await
         }
     };
@@ -97,7 +98,7 @@ pub async fn run(check: &RemoteCheck, to: &Running<'_>) -> Value {
             "keeping what a UniFi check found failed"
         );
     }
-    console.report
+    console.result
 }
 
 /// Says of each device the check has a host for that nothing could be read of it,

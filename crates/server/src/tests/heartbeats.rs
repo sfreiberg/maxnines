@@ -2,6 +2,7 @@
 //! hasn't in time.
 
 use chrono::TimeDelta;
+use maxnines_checks::CheckResult;
 use maxnines_protocol::CheckKind;
 
 use super::*;
@@ -52,7 +53,7 @@ async fn add_heartbeat(server: &TestServer) -> (i64, String, String) {
     (added["id"].as_i64().unwrap(), host_id, url)
 }
 
-fn latest(server: &TestServer, id: i64) -> Value {
+fn latest(server: &TestServer, id: i64) -> CheckResult {
     server.state.check_results.latest(id).unwrap().0
 }
 
@@ -76,7 +77,7 @@ async fn a_late_heartbeat_is_seen_while_every_check_is_busy() {
     assert!(waiting.await.is_err(), "the check waits for a slot");
 
     let result = latest(&server, id);
-    assert_eq!(result["up"], 0, "{result}");
+    assert!(!result.up, "{result:?}");
 }
 
 #[tokio::test]
@@ -101,7 +102,7 @@ async fn a_heartbeat_is_up_while_pinged_in_time_and_down_once_it_is_late_or_fail
 
     // A ping, with no sign in, says the work ran, at once.
     assert_eq!(ping(&server, "POST", &url).await, (200, "OK\n".to_string()));
-    assert_eq!(latest(&server, id)["up"], 1);
+    assert!(latest(&server, id).up);
     assert!(server.state.presence.get(&host_id).unwrap().online);
 
     // Within its hour and five minutes it's up, and after that it's late.
@@ -111,35 +112,35 @@ async fn a_heartbeat_is_up_while_pinged_in_time_and_down_once_it_is_late_or_fail
         .start_due(now + TimeDelta::minutes(64))
         .await
         .unwrap();
-    assert_eq!(latest(&server, id)["up"], 1);
+    assert!(latest(&server, id).up);
     scheduler
         .start_due(now + TimeDelta::minutes(66))
         .await
         .unwrap();
     let late = latest(&server, id);
-    assert_eq!(late["up"], 0, "{late}");
-    assert_eq!(late["error"], "it wasn't pinged within 1 h 5 min");
+    assert!(!late.up, "{late:?}");
+    assert_eq!(
+        late.error.as_deref(),
+        Some("it wasn't pinged within 1 h 5 min")
+    );
     assert!(!server.state.presence.get(&host_id).unwrap().online);
 
     // A run that times itself, then one that fails, each over a second after the
     // last ping, as pings closer together aren't counted.
     sleep(Duration::from_millis(1100)).await;
     assert_eq!(ping(&server, "GET", &format!("{url}/start")).await.0, 200);
-    assert_eq!(
-        latest(&server, id)["up"],
-        0,
-        "starting doesn't say it worked"
-    );
+    assert!(!latest(&server, id).up, "starting doesn't say it worked");
     sleep(Duration::from_millis(1100)).await;
     assert_eq!(ping(&server, "HEAD", &url).await.0, 200);
     let timed = latest(&server, id);
-    assert_eq!(timed["up"], 1, "{timed}");
-    assert!(timed["response_secs"].as_f64().unwrap() >= 1.0, "{timed}");
+    assert!(timed.up, "{timed:?}");
+    let took = timed.findings.response_secs.unwrap();
+    assert!(took >= 1.0, "{timed:?}");
     sleep(Duration::from_millis(1100)).await;
     assert_eq!(ping(&server, "POST", &format!("{url}/fail")).await.0, 200);
     let failed = latest(&server, id);
-    assert_eq!(failed["up"], 0, "{failed}");
-    assert_eq!(failed["error"], "its last run said it failed");
+    assert!(!failed.up, "{failed:?}");
+    assert_eq!(failed.error.as_deref(), Some("its last run said it failed"));
 
     // What it found is saved as its host's, as any check's is.
     let path = format!("/api/v1/hosts/{host_id}/metrics/check.up?range=1h");
@@ -161,16 +162,16 @@ async fn one_never_pinged_is_given_its_time_from_when_it_is_first_watched() {
     let mut scheduler = scheduler(&server);
     let now = crate::times::now();
     scheduler.start_due(now).await.unwrap();
-    assert_eq!(latest(&server, id)["up"], 1);
+    assert!(latest(&server, id).up);
     scheduler
         .start_due(now + TimeDelta::minutes(66))
         .await
         .unwrap();
     let late = latest(&server, id);
-    assert_eq!(late["up"], 0, "{late}");
+    assert!(!late.up, "{late:?}");
     assert_eq!(
-        late["error"],
-        "it hasn't been pinged, in the 1 h 5 min it was given"
+        late.error.as_deref(),
+        Some("it hasn't been pinged, in the 1 h 5 min it was given")
     );
 }
 

@@ -20,7 +20,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use serde_json::{Value, json};
+use maxnines_checks::{CheckResult, Findings};
 use tracing::warn;
 
 use crate::app_state::AppState;
@@ -142,20 +142,9 @@ pub fn length_text(length: Duration) -> String {
 /// How a heartbeat is at `now`, as a check's result. `since` is when it began being
 /// watched as it is now, which a run that's due counts from if it's never been
 /// pinged, or was last pinged before that.
-pub fn status(check: &RemoteCheck, pings: &Pings, since: Timestamp, now: Timestamp) -> Value {
+pub fn status(check: &RemoteCheck, pings: &Pings, since: Timestamp, now: Timestamp) -> CheckResult {
     let input = &check.input;
     let allowed = input.interval + input.grace.unwrap_or_default();
-    let mut result = json!({
-        "name": input.check.name,
-        "kind": input.check.kind.as_str(),
-    });
-    let fields = result.as_object_mut().expect("made as an object");
-    if let Some(pinged) = pings.pinged_at {
-        fields.insert("pinged_at".to_string(), json!(pinged));
-    }
-    if let Some(started) = pings.started_at {
-        fields.insert("started_at".to_string(), json!(started));
-    }
     let from = pings.pinged_at.map_or(since, |pinged| pinged.max(since));
     let due = from + chrono::TimeDelta::from_std(allowed).unwrap_or(chrono::TimeDelta::MAX);
     let error = if pings.failed {
@@ -171,19 +160,18 @@ pub fn status(check: &RemoteCheck, pings: &Pings, since: Timestamp, now: Timesta
     } else {
         None
     };
-    fields.insert("up".to_string(), json!(u8::from(error.is_none())));
-    match error {
-        Some(error) => {
-            fields.insert("error".to_string(), json!(error));
-        }
+    let findings = Findings {
         // How long the last run took, as a check's response time is how long it took.
-        None => {
-            if let Some(secs) = pings.run_secs {
-                fields.insert("response_secs".to_string(), json!(secs));
-            }
-        }
+        response_secs: pings.run_secs.filter(|_| error.is_none()),
+        ..Findings::default()
+    };
+    CheckResult {
+        name: input.check.name.clone(),
+        kind: input.check.kind,
+        up: error.is_none(),
+        error,
+        findings,
     }
-    result
 }
 
 /// Turns away pings that come too fast: to one heartbeat, closer together than a
@@ -339,28 +327,32 @@ mod tests {
     fn it_is_up_until_its_period_and_grace_pass_without_a_ping() {
         let check = heartbeat(3600, 300);
         let pinged = Pings::default().after(Ping::Finished, at(0));
-        assert_eq!(status(&check, &pinged, at(0), at(3900))["up"], 1);
+        assert!(status(&check, &pinged, at(0), at(3900)).up);
         let late = status(&check, &pinged, at(0), at(3901));
-        assert_eq!(late["up"], 0, "{late}");
-        assert_eq!(late["error"], "it wasn't pinged within 1 h 5 min", "{late}");
+        assert!(!late.up, "{late:?}");
+        assert_eq!(
+            late.error.as_deref(),
+            Some("it wasn't pinged within 1 h 5 min"),
+            "{late:?}"
+        );
         // Pinged again, it's up again.
         let again = pinged.after(Ping::Finished, at(4000));
-        assert_eq!(status(&check, &again, at(0), at(4001))["up"], 1);
+        assert!(status(&check, &again, at(0), at(4001)).up);
     }
 
     #[test]
     fn one_never_pinged_is_given_its_time_from_when_it_was_watched() {
         let check = heartbeat(60, 0);
         let never = Pings::default();
-        assert_eq!(status(&check, &never, at(100), at(160))["up"], 1);
+        assert!(status(&check, &never, at(100), at(160)).up);
         let late = status(&check, &never, at(100), at(161));
         assert_eq!(
-            late["error"],
-            "it hasn't been pinged, in the 1 min it was given"
+            late.error.as_deref(),
+            Some("it hasn't been pinged, in the 1 min it was given")
         );
         // Resumed or changed after its last ping, it's given its time again.
         let old = never.after(Ping::Finished, at(0));
-        assert_eq!(status(&check, &old, at(100), at(150))["up"], 1);
+        assert!(status(&check, &old, at(100), at(150)).up);
     }
 
     #[test]
@@ -368,10 +360,10 @@ mod tests {
         let check = heartbeat(3600, 0);
         let failed = Pings::default().after(Ping::Failed, at(0));
         let result = status(&check, &failed, at(0), at(1));
-        assert_eq!(result["up"], 0);
-        assert_eq!(result["error"], "its last run said it failed");
+        assert!(!result.up);
+        assert_eq!(result.error.as_deref(), Some("its last run said it failed"));
         let worked = failed.after(Ping::Finished, at(10));
-        assert_eq!(status(&check, &worked, at(0), at(11))["up"], 1);
+        assert!(status(&check, &worked, at(0), at(11)).up);
     }
 
     #[test]
@@ -382,7 +374,11 @@ mod tests {
         let done = started.after(Ping::Finished, at(90));
         assert_eq!(done.run_secs, Some(90.0));
         assert_eq!(done.started_at, None);
-        assert_eq!(status(&check, &done, at(0), at(91))["response_secs"], 90.0);
+        let result = status(&check, &done, at(0), at(91));
+        assert_eq!(result.findings.response_secs, Some(90.0));
+        // A run that's late again says how long it took only once it's up.
+        let late = status(&check, &done, at(0), at(3691));
+        assert_eq!(late.findings.response_secs, None, "{late:?}");
         // The next run didn't say it started, so it isn't timed.
         let untimed = done.after(Ping::Finished, at(4000));
         assert_eq!(untimed.run_secs, None);

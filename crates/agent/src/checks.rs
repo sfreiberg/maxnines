@@ -18,10 +18,8 @@ use chrono::{DateTime, Utc};
 use maxnines_checks::descriptions::CHECK;
 use maxnines_checks::{Credentials, limit, run_signed_in};
 use maxnines_protocol::descriptions::Description;
-use maxnines_protocol::entries::Entry;
 use maxnines_protocol::{Check, CheckKind, LocalCheck, MAX_CHECK_NAME_LEN, is_check_name};
 use serde::Deserialize;
-use serde_json::Value;
 
 use crate::collector::Collector;
 use maxnines_collectors::{Reading, Schedule};
@@ -286,7 +284,7 @@ impl Collector for CheckCollector {
             match &self.ready {
                 Ready::Run(check, credentials) => {
                     let result = run_signed_in(check, credentials.as_ref()).await;
-                    Ok(result_entries(&result, time))
+                    Ok(result.entries(time))
                 }
                 Ready::Broken { why, .. } => Err(anyhow!("{why}")),
             }
@@ -294,15 +292,9 @@ impl Collector for CheckCollector {
     }
 }
 
-/// What one check found, as the checks themselves say it, which the server says
-/// the same way of the checks it runs.
-fn result_entries(result: &Value, time: DateTime<Utc>) -> Vec<Entry> {
-    maxnines_checks::entries::entries(std::slice::from_ref(result), time)
-}
-
 #[cfg(test)]
 mod tests {
-    use maxnines_checks::timed_out_report;
+    use maxnines_checks::{CheckResult, Findings};
     use std::sync::Arc;
 
     use serde_json::json;
@@ -312,7 +304,7 @@ mod tests {
     use maxnines_collectors::entries::testing::{
         every_entry_is_for_its_metrics, time, try_read_now,
     };
-    use maxnines_protocol::entries::EntryValue;
+    use maxnines_protocol::entries::{Entry, EntryValue};
 
     use super::*;
     use crate::running::testing::each_is_for_a_series;
@@ -354,28 +346,60 @@ mod tests {
     }
 
     /// What a result says is in `maxnines_checks`, which the server shares. Here
-    /// it's only that the collector says the same, of metrics it says are its own
+    /// it's only that what the collector says is of metrics it says are its own
     /// and as it describes them.
     #[test]
-    fn the_collector_says_what_the_checks_say_of_each_result() {
+    fn the_collector_says_what_each_result_says_of_its_own_metrics() {
         let collector = checking_nothing();
-        let ping = Check::new("gateway", CheckKind::Ping, "192.0.2.1");
-        let output = json!([
-            { "name": "port", "kind": "tcp", "up": 1, "response_secs": 0.02 },
-            { "name": "site", "kind": "http", "up": 0, "error": "it answered 503",
-              "status": 503, "compressed": true, "cert_valid_until": "2026-12-30T00:00:00Z",
-              "domain_error": "the registry didn't answer in time" },
-            { "name": "cache", "kind": "memcached", "up": 1, "memory_used_bytes": 250,
-              "memory_limit_bytes": 1000 },
-            { "name": "nowhere", "up": 0, "error": "the agent's config has no check named that" },
-            timed_out_report(&ping),
-        ]);
-        let results = output.as_array().unwrap();
+        let found = |check: Check, findings: Findings| CheckResult {
+            name: check.name,
+            kind: check.kind,
+            up: true,
+            error: None,
+            findings,
+        };
+        let site = Check::new("site", CheckKind::Http, "https://example.com/");
+        let site = CheckResult {
+            up: false,
+            error: Some("it answered 503".to_string()),
+            ..found(
+                site,
+                Findings {
+                    status: Some(503),
+                    compressed: Some(true),
+                    cert_valid_until: Some("2026-12-30T00:00:00Z".parse().unwrap()),
+                    domain_error: Some("the registry didn't answer in time".to_string()),
+                    ..Findings::default()
+                },
+            )
+        };
+        let results = [
+            found(
+                Check::new("port", CheckKind::Tcp, "192.0.2.1:22"),
+                Findings {
+                    response_secs: Some(0.02),
+                    ..Findings::default()
+                },
+            ),
+            site,
+            found(
+                Check::new("cache", CheckKind::Memcached, "192.0.2.1:11211"),
+                Findings {
+                    memory_used_bytes: Some(250),
+                    memory_limit_bytes: Some(1000),
+                    ..Findings::default()
+                },
+            ),
+            CheckResult::failed(
+                &Check::new("burrow", CheckKind::Unknown, ""),
+                CheckKind::UNKNOWN_MESSAGE,
+            ),
+            CheckResult::timed_out(&Check::new("gateway", CheckKind::Ping, "192.0.2.1")),
+        ];
         let entries: Vec<Entry> = results
             .iter()
-            .flat_map(|result| result_entries(result, time()))
+            .flat_map(|result| result.entries(time()))
             .collect();
-        assert_eq!(entries, maxnines_checks::entries::entries(results, time()));
         assert!(!entries.is_empty());
         each_is_for_a_series(&entries);
         every_entry_is_for_its_metrics(&collector, &entries);

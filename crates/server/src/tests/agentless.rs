@@ -3,6 +3,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::TimeDelta;
+use maxnines_checks::{CheckResult, Findings};
+use maxnines_protocol::CheckKind;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -733,10 +735,22 @@ async fn what_a_check_could_not_read_is_going_wrong_on_its_host_until_it_can() {
     };
 
     // The site answered, and its domain's registration couldn't be looked up.
-    let unread = json!({
-        "name": "site", "kind": "http", "up": 1, "response_secs": 0.2, "status": 200,
-        "domain_error": "the registry didn't answer in time",
-    });
+    let site = |error: Option<&str>, findings: Findings| CheckResult {
+        name: "site".to_string(),
+        kind: CheckKind::Http,
+        up: error.is_none(),
+        error: error.map(String::from),
+        findings,
+    };
+    let unread = site(
+        None,
+        Findings {
+            response_secs: Some(0.2),
+            status: Some(200),
+            domain_error: Some("the registry didn't answer in time".to_string()),
+            ..Findings::default()
+        },
+    );
     keep(&check, "shop".to_string(), unread, keeping()).await;
     let wrong = database.metric_errors(&id).await.unwrap();
     let said: Vec<(&str, &[String], &str)> = wrong
@@ -761,11 +775,15 @@ async fn what_a_check_could_not_read_is_going_wrong_on_its_host_until_it_can() {
 
     // A check that's down isn't something that couldn't be read: it's what was
     // found. The next run looks the domain up, and that's the end of it.
-    let read = json!({
-        "name": "site", "kind": "http", "up": 0, "error": "the server returned status 503",
-        "status": 503, "domain_days_left": 200,
-        "domain_expires_at": "2027-06-17T00:00:00Z",
-    });
+    let read = site(
+        Some("the server returned status 503"),
+        Findings {
+            status: Some(503),
+            domain_days_left: Some(200),
+            domain_expires_at: Some("2027-06-17T00:00:00Z".parse().unwrap()),
+            ..Findings::default()
+        },
+    );
     keep(&check, "shop".to_string(), read, keeping()).await;
     assert!(database.metric_errors(&id).await.unwrap().is_empty());
 }
@@ -1221,8 +1239,8 @@ async fn a_checks_password_is_kept_but_never_given_back() {
     run_due(&mut check_scheduler(&server), crate::times::now()).await;
     let result = &server.state.check_results.all()[&id];
     assert_eq!(
-        result["error"],
-        "the environment variable MAXNINES_SECRET_NEVER_SET isn't set"
+        result.error.as_deref(),
+        Some("the environment variable MAXNINES_SECRET_NEVER_SET isn't set")
     );
 
     // The form never has it either.

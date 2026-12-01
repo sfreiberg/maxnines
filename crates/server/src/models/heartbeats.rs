@@ -42,6 +42,16 @@ impl Database {
             .collect())
     }
 
+    /// What heartbeat check `id` was last pinged with, which is nothing for one
+    /// that never has been.
+    pub async fn heartbeat_pings_of(&self, id: i64) -> Result<Pings> {
+        let row = heartbeat::Entity::find_by_id(id)
+            .one(&self.connection)
+            .await
+            .context("loading a heartbeat")?;
+        Ok(row.map(to_pings).unwrap_or_default())
+    }
+
     /// Notes a ping of check `id` at `at`, and gives what it's been pinged with since.
     pub async fn record_ping(&self, id: i64, ping: Ping, at: Timestamp) -> Result<Pings> {
         let transaction = self.connection.begin().await.context("saving a ping")?;

@@ -331,14 +331,6 @@ pub fn at<'a>(output: &'a Value, path: &str) -> &'a Value {
         .unwrap_or(&Value::Null)
 }
 
-/// The rows of a list that say what they're called, each with its name: the text
-/// under `key`, which is what a row's series is named by. A row without one can't
-/// be told from the others, so it's left out.
-pub fn named<'a>(rows: &'a [Value], key: &'a str) -> impl Iterator<Item = (&'a str, &'a Value)> {
-    rows.iter()
-        .filter_map(move |row| Some((row.get(key)?.as_str()?, row)))
-}
-
 /// What a name adds to the one it's under, `jobs` for `app.jobs` under `app` where
 /// a dot joins them, or nothing for a name that isn't under it. The name it's under
 /// is taken off whole rather than the name split where the two join, as either part
@@ -401,13 +393,6 @@ pub fn filled(value: &Value) -> &Value {
         Some(text) if text.trim().is_empty() => &Value::Null,
         _ => value,
     }
-}
-
-/// `part` as a percentage of `whole`, or nothing when either isn't a number or
-/// there's no whole to be a share of.
-pub fn percent(part: &Value, whole: &Value) -> Option<f64> {
-    let (part, whole) = (part.as_f64()?, whole.as_f64()?);
-    (whole > 0.0).then(|| part / whole * 100.0)
 }
 
 /// `part` as a percentage of `whole`, or nothing when there's no whole to be a
@@ -948,21 +933,6 @@ mod tests {
     }
 
     #[test]
-    fn rows_are_named_by_the_text_under_their_key() {
-        let rows = [
-            json!({ "path": "/var/log", "size": 1 }),
-            // Without one, or with one that isn't text.
-            json!({ "size": 2 }),
-            json!({ "path": 3 }),
-            json!("/etc"),
-            json!({ "path": "/etc", "size": 4 }),
-        ];
-        let found: Vec<(&str, &Value)> = named(&rows, "path").collect();
-        assert_eq!(found, [("/var/log", &rows[0]), ("/etc", &rows[4])]);
-        assert_eq!(named(&[], "path").count(), 0);
-    }
-
-    #[test]
     fn a_name_under_another_gives_what_it_adds() {
         assert_eq!(under("app.jobs", "app", '.'), Some("jobs"));
         // Either part can hold a dot, so the name isn't split at one.
@@ -1046,16 +1016,6 @@ mod tests {
         for kept in [json!("ext4"), json!(0), json!(false), Value::Null] {
             assert_eq!(filled(&kept), &kept);
         }
-    }
-
-    #[test]
-    fn a_percentage_needs_both_numbers_and_a_whole() {
-        assert_eq!(percent(&json!(1), &json!(4)), Some(25.0));
-        assert_eq!(percent(&json!(0), &json!(4)), Some(0.0));
-        assert_eq!(percent(&json!(1), &json!(0)), None);
-        assert_eq!(percent(&Value::Null, &json!(4)), None);
-        assert_eq!(percent(&json!(1), &Value::Null), None);
-        assert_eq!(percent(&json!("1"), &json!(4)), None);
     }
 
     #[test]

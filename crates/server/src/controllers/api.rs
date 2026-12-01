@@ -2216,9 +2216,9 @@ impl RemoteCheckView {
         let latest = results
             .latest(check.id)
             .map(|(result, ran_at)| LatestCheck {
-                up: result["up"] == 1,
+                up: result.up,
                 ran_at,
-                error: result["error"].as_str().map(String::from),
+                error: result.error,
             });
         let input = check.input;
         let sign_in = input.sign_in;

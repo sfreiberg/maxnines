@@ -807,55 +807,6 @@ impl CheckKind {
         self.sign_in().is_some()
     }
 
-    /// What only this kind reports, of what a check reports, by field name. The
-    /// rest, such as `up` and the time each stage took, any kind can report.
-    pub fn reports(self) -> &'static [&'static str] {
-        const WEBSITE: &[&str] = &[
-            "domain_days_left",
-            "content_length",
-            "first_byte_secs",
-            "download_secs",
-            "status",
-        ];
-        match self {
-            Self::Http => WEBSITE,
-            // What the request it times says, which is its first, for what
-            // version the console runs: how long the answer took and its status.
-            // It never looks at a page, so it has no size to give, nor a domain.
-            Self::Unifi => &WEBSITE[2..],
-            Self::Dns => &["records"],
-            Self::Ping => &[
-                "packet_loss_percent",
-                "rtt_min_secs",
-                "rtt_max_secs",
-                "rtt_stddev_secs",
-            ],
-            Self::Ssh => &["password_sign_in"],
-            Self::Memcached => &[
-                "hit_rate_percent",
-                "memory_used_bytes",
-                "memory_limit_bytes",
-                "evictions",
-                "connections",
-            ],
-            Self::Ldap => &["search_secs"],
-            Self::Mqtt => &["round_trip_secs"],
-            Self::Tcp
-            | Self::Tls
-            | Self::Postgres
-            | Self::Mysql
-            | Self::Redis
-            | Self::Mongodb
-            | Self::Clickhouse
-            | Self::Smtp
-            | Self::Imap
-            | Self::Pop3
-            | Self::Ftp
-            | Self::Heartbeat
-            | Self::Unknown => &[],
-        }
-    }
-
     /// One of the kinds this build knows, by its name.
     pub fn parse(text: &str) -> Option<Self> {
         Self::KNOWN.into_iter().find(|kind| kind.as_str() == text)

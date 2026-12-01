@@ -398,10 +398,8 @@ pub async fn check_rows(state: &AppState, host_id: &str) -> Result<Vec<CheckRow>
                 id: check.id,
                 kind: input.check.kind.as_str(),
                 run: result.is_some(),
-                up: result.is_some_and(|result| result["up"] == 1),
-                error: result
-                    .and_then(|result| result["error"].as_str())
-                    .map(String::from),
+                up: result.is_some_and(|result| result.up),
+                error: result.and_then(|result| result.error.clone()),
                 name: input.check.name,
                 target: input.check.target,
                 interval_secs: input.interval.as_secs(),

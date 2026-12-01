@@ -13,7 +13,6 @@ use chrono::TimeDelta;
 use maxnines_checks::databases::is_database;
 use maxnines_protocol::{Check, CheckKind, CheckOption};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::host_list::address;
 use super::hosts::{described, maintenance_choices, maintenance_length};
@@ -362,7 +361,7 @@ async fn index(
                 id: check.id,
                 host: hosts.iter().find(|host| host.id == input.host_id).cloned(),
                 kind: input.check.kind.as_str(),
-                latest: latest.get(&check.id).and_then(check_row),
+                latest: latest.get(&check.id).map(check_row),
                 name: input.check.name,
                 target: input.check.target,
                 interval_secs: input.interval.as_secs(),
@@ -785,8 +784,7 @@ fn ran_text(ran_at: Timestamp, now: Timestamp) -> String {
 }
 
 /// The day a check said something runs out, such as its certificate.
-fn until_text(result: &Value, field: &str) -> String {
-    let until = result[field].as_str().and_then(times::parse_moment);
+fn until_text(until: Option<Timestamp>) -> String {
     match until {
         Some(until) => format!("left, until {}", super::local_date(until)),
         None => "left".to_string(),
@@ -841,10 +839,11 @@ async fn page(
     let hostname = host
         .as_ref()
         .map_or_else(|| input.host_id.clone(), |host| host.hostname.clone());
-    let latest = state.check_results.all().remove(&id).and_then(|result| {
-        let row = check_row(&result)?;
-        Some((row, result))
-    });
+    let latest = state
+        .check_results
+        .all()
+        .remove(&id)
+        .map(|result| (check_row(&result), result.findings));
 
     // How it's been: the last day in bars, then longer stretches in figures.
     let (day, day_range) = passing(state, &input.host_id, name, DAY).await?;
@@ -899,10 +898,7 @@ async fn page(
     };
     tiles.push(status);
     if heartbeat {
-        let pinged = latest
-            .as_ref()
-            .and_then(|(_, result)| result["pinged_at"].as_str())
-            .and_then(times::parse_moment);
+        let pinged = state.database.heartbeat_pings_of(id).await?.pinged_at;
         let grace = input.grace.unwrap_or_default();
         tiles.push(Tile {
             label: "Last ping",
@@ -925,7 +921,7 @@ async fn page(
             tone: "",
         });
     }
-    if let Some((row, result)) = &latest {
+    if let Some((row, found)) = &latest {
         if let Some(response) = &row.response {
             let mut parts: Vec<String> = Vec::new();
             if let Some(status) = row.status {
@@ -949,11 +945,11 @@ async fn page(
                 tone: "",
             });
         }
-        if let Some(days) = result["cert_days_left"].as_i64() {
+        if let Some(days) = found.cert_days_left {
             tiles.push(Tile {
                 label: "Certificate",
                 value: format!("{days} day{}", if days == 1 { "" } else { "s" }),
-                note: until_text(result, "cert_valid_until"),
+                note: until_text(found.cert_valid_until),
                 tone: if days < 14 { "bad" } else { "" },
             });
         }
@@ -962,21 +958,21 @@ async fn page(
             .username
             .as_deref()
             .unwrap_or("the default user");
-        let signed_in = result["signed_in"].as_bool();
+        let signed_in = found.signed_in;
         let sign_in_note = match signed_in {
             Some(true) => format!("signed in as {username}"),
             Some(false) => format!("couldn't sign in as {username}"),
             None => "without signing in".to_string(),
         };
-        if let Some(days) = result["domain_days_left"].as_i64() {
+        if let Some(days) = found.domain_days_left {
             tiles.push(Tile {
                 label: "Domain",
                 value: format!("{days} day{}", if days == 1 { "" } else { "s" }),
-                note: until_text(result, "domain_expires_at"),
+                note: until_text(found.domain_expires_at),
                 tone: if days < 30 { "bad" } else { "" },
             });
         }
-        if let Some(fingerprint) = result["host_key"].as_str() {
+        if let Some(fingerprint) = &found.host_key {
             tiles.push(Tile {
                 label: "Host key",
                 value: if input.check.host_key.is_some() {
@@ -985,10 +981,10 @@ async fn page(
                     "Not pinned"
                 }
                 .to_string(),
-                note: fingerprint.to_string(),
+                note: fingerprint.clone(),
                 tone: "",
             });
-            let methods = result["sign_in_methods"].as_str();
+            let methods = found.sign_in_methods.as_deref();
             tiles.push(Tile {
                 label: "Signing in",
                 value: match signed_in {
@@ -1003,12 +999,13 @@ async fn page(
                 },
                 tone: if signed_in == Some(false) { "bad" } else { "" },
             });
-        } else if input.check.kind.signs_in() || result["server_version"].is_string() {
+        } else if input.check.kind.signs_in() || found.server_version.is_some() {
             tiles.push(Tile {
                 label: "Server",
-                value: result["server_version"]
-                    .as_str()
-                    .map_or("Answering".to_string(), String::from),
+                value: found
+                    .server_version
+                    .clone()
+                    .unwrap_or_else(|| "Answering".to_string()),
                 note: sign_in_note,
                 tone: "",
             });
