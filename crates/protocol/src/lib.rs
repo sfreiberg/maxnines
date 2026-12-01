@@ -13,7 +13,6 @@ pub mod stopping;
 pub mod suffix;
 pub mod templates;
 pub mod time;
-pub mod totals;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
