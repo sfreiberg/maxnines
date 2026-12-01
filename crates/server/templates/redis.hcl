@@ -90,8 +90,8 @@ template "redis" {
         description = "Lookups that found their key"
       }
       changes_since_save = { title = "Redis changes since the last save", description = "Writes an RDB snapshot doesn't have yet" }
-      last_save_ok       = { title = "Redis last background save worked" }
-      aof_write_ok       = { title = "Redis last AOF write worked", description = "Always true with the append-only file turned off" }
+      last_save_ok       = { title = "Redis last background save worked", unit = "yes/no" }
+      aof_write_ok       = { title = "Redis last AOF write worked", description = "Always true with the append-only file turned off", unit = "yes/no" }
     }
   }
 
@@ -159,9 +159,9 @@ template "redis" {
     }
     metrics = {
       replica       = { title = "Redis is a replica", value = "true" }
-      receiving     = { title = "Redis replica receiving", description = "Whether its link to its primary is up" }
+      receiving     = { title = "Redis replica receiving", description = "Whether its link to its primary is up", unit = "yes/no" }
       last_received = { title = "Redis time since the replica heard from its primary", value = "_last_io >= 0 ? _last_io : null", unit = "s", description = "Its primary pings every 10 seconds when there's nothing to send" }
-      syncing       = { title = "Redis replica copying everything from its primary" }
+      syncing       = { title = "Redis replica copying everything from its primary", unit = "yes/no" }
     }
   }
 

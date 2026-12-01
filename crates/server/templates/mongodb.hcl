@@ -99,8 +99,8 @@ template "mongodb" {
       _warning_asserts      = { total = true }
       asserts               = { title = "MongoDB assertions", value = "rate(_regular_asserts) + rate(_warning_asserts)", unit = "/s" }
       memory                = { title = "MongoDB memory in use", value = "_resident_mb * 1048576", unit = "bytes" }
-      flow_control_lagged   = { title = "MongoDB held back by flow control", description = "On a primary, whether flow control is holding writes back" }
-      replica               = { title = "MongoDB is a replica" }
+      flow_control_lagged   = { title = "MongoDB held back by flow control", description = "On a primary, whether flow control is holding writes back", unit = "yes/no" }
+      replica               = { title = "MongoDB is a replica", unit = "yes/no" }
     }
   }
 

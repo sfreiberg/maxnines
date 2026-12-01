@@ -206,6 +206,10 @@ pub struct QueryWork {
     /// server shows as how fast they change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub totals: Vec<String>,
+    /// The columns that say yes or no, sent as true or false, as a database with
+    /// no true or false says them as 1 or 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flags: Vec<String>,
     /// The columns it reads as metrics, as far as the server can tell from the
     /// statement, so a run says something of each before any has given a row: one
     /// that fails on its first try is still an error on what it would have read.
@@ -482,6 +486,7 @@ mod tests {
                 labels: Vec::new(),
                 columns: Default::default(),
                 totals: Vec::new(),
+                flags: Vec::new(),
                 metrics: vec!["connections".to_string()],
                 omit: Vec::new(),
             }],

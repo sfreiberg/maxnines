@@ -25,8 +25,8 @@ use maxnines_protocol::templates::work::{
     MAX_COLUMNS, MAX_WORK, QueryWork, RegistryWork, TemplateWork,
 };
 use maxnines_protocol::templates::{
-    Asked, Counters, DEFAULT_DISCOVERY_INTERVAL, Metric, Query, Target, Template, Version, fill,
-    is_helper, is_key, parse_duration, redis_command, redis_command_sent,
+    Asked, Counters, DEFAULT_DISCOVERY_INTERVAL, Metric, Query, Target, Template, Version,
+    YES_OR_NO, fill, is_helper, is_key, parse_duration, redis_command, redis_command_sent,
 };
 use tracing::warn;
 
@@ -506,6 +506,12 @@ fn query_work(template: &Template, found: Option<&Map<String, Value>>) -> Vec<Qu
                     .metrics
                     .iter()
                     .filter(|metric| metric.total)
+                    .map(|metric| metric.key.clone())
+                    .collect(),
+                flags: query
+                    .metrics
+                    .iter()
+                    .filter(|metric| metric.unit.as_deref() == Some(YES_OR_NO))
                     .map(|metric| metric.key.clone())
                     .collect(),
                 metrics: metrics_read(query, columns, &omit),

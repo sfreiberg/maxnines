@@ -265,9 +265,9 @@ template "clickhouse" {
       relative_lag            = { title = "ClickHouse replica lag behind the freshest", unit = "s", description = "How far behind the freshest replica it is" }
       parts_total             = { title = "ClickHouse parts in total" }
       max_replication_queue   = { title = "ClickHouse longest replication queue" }
-      keeper_leader           = { title = "ClickHouse embedded Keeper is leader" }
+      keeper_leader           = { title = "ClickHouse embedded Keeper is leader", unit = "yes/no" }
       keeper_synced_followers = { title = "ClickHouse embedded Keeper synced followers" }
-      keeper_memory_limit_hit = { title = "ClickHouse embedded Keeper over its memory limit" }
+      keeper_memory_limit_hit = { title = "ClickHouse embedded Keeper over its memory limit", unit = "yes/no" }
     }
   }
 
@@ -324,7 +324,7 @@ template "clickhouse" {
     SQL
     metrics = {
       keeper_session   = { title = "ClickHouse Keeper session age", unit = "s", description = "How long its Keeper session has lasted" }
-      keeper_connected = { title = "ClickHouse connected to Keeper" }
+      keeper_connected = { title = "ClickHouse connected to Keeper", unit = "yes/no" }
     }
   }
 
@@ -406,8 +406,8 @@ template "clickhouse" {
     metrics = {
       disk_free      = { title = "ClickHouse disk free", unit = "bytes" }
       disk_used      = { title = "ClickHouse disk used", unit = "%" }
-      disk_broken    = { title = "ClickHouse disk broken" }
-      disk_read_only = { title = "ClickHouse disk read only" }
+      disk_broken    = { title = "ClickHouse disk broken", unit = "yes/no" }
+      disk_read_only = { title = "ClickHouse disk read only", unit = "yes/no" }
     }
   }
 

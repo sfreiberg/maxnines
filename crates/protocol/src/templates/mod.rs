@@ -38,7 +38,11 @@ pub const OPERATING_SYSTEMS: [&str; 4] = ["freebsd", "linux", "macos", "windows"
 pub const DEFAULT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(3600);
 
 /// The units a metric can be given, when its name or its column's type doesn't say.
-pub const UNITS: [&str; 6] = ["%", "s", "bytes", "bytes/s", "/s", "°C"];
+pub const UNITS: [&str; 7] = ["%", "s", "bytes", "bytes/s", "/s", "°C", YES_OR_NO];
+
+/// The unit of a column that says yes or no, as 1 or 0 where a database has no
+/// true or false, which is read as true or false.
+pub const YES_OR_NO: &str = "yes/no";
 
 /// A template, as written.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -518,7 +522,7 @@ pub struct Metric {
     #[serde(default)]
     pub total: bool,
     pub description: Option<String>,
-    /// CEL working it out as each sample arrives.
+    /// CEL working it out from the others whenever it's read.
     pub value: Option<String>,
     pub since: Option<String>,
     /// A word for each number it can be.
@@ -1237,6 +1241,22 @@ fn check_metric(
             "unit",
             format!("{unit:?} isn't a unit: use {}", UNITS.join(", ")),
         );
+    }
+    if metric.unit.as_deref() == Some(YES_OR_NO) {
+        let why = if counters {
+            Some("is for a query's column, as a counter is always a number")
+        } else if metric.total {
+            Some("can't be a running total, which is a number")
+        } else if metric.value.is_some() {
+            Some(
+                "isn't for a metric worked out from others, which is yes or no when its value is true or false",
+            )
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            say(place, "unit", format!("{YES_OR_NO:?} {why}"));
+        }
     }
     if let Some(title) = &metric.title {
         if title.trim().is_empty() {

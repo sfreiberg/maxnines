@@ -118,9 +118,9 @@ from the channel `east` is the series `shop, east`.
 | `mysql.pool_dirty` | % | Each database | Buffer pool pages changed and not written yet |
 | `mysql.pool_waits` | A second | Each database | Times InnoDB had to wait for a free page in the buffer pool |
 | `mysql.lock_waits` | Number | Each database | Row lock waits going on now |
-| `mysql.read_only` | 1 or 0 | Each database | Whether it's read only, in any of MariaDB's read-only modes. A replica should be, and a primary not |
-| `mysql.super_read_only` | 1 or 0 | Each database | Whether it's read only even to accounts with `SUPER`. MySQL only |
-| `mysql.semi_sync` | 1 or 0 | Each database | Whether semi-synchronous replication is on. Off while it's enabled means it fell back to waiting for no replica |
+| `mysql.read_only` | Yes or no | Each database | Whether it's read only, in any of MariaDB's read-only modes. A replica should be, and a primary not |
+| `mysql.super_read_only` | Yes or no | Each database | Whether it's read only even to accounts with `SUPER`. MySQL only |
+| `mysql.semi_sync` | Yes or no | Each database | Whether semi-synchronous replication is on. Off while it's enabled means it fell back to waiting for no replica |
 | `mysql.semi_sync_clients` | Number | Each database | Semi-synchronous replicas connected |
 | `mysql.semi_sync_misses` | A second | Each database | Commits that went ahead without a replica acknowledging them |
 | `mysql.cache_hit` | % | Each database | Reads served from the buffer pool rather than disk, worked out from `pool_requests` and `pool_reads` |
@@ -128,12 +128,12 @@ from the channel `east` is the series `shop, east`.
 | `mysql.history_length` | Number | Each database | InnoDB undo history length. A long history means purge is held back, usually by a long transaction |
 | `mysql.commits` | A second | Each database | Transactions committed |
 | `mysql.rollbacks` | A second | Each database | Transactions rolled back |
-| `mysql.replica` | 1 or 0 | Each database | Whether it's set up as a replica, whether or not it's replicating now. On MariaDB, only where it has `information_schema.SLAVE_STATUS`, as an older one only says so with `SHOW` |
-| `mysql.galera_primary` | 1 or 0 | Each database | Whether this Galera node is in the primary component, where wsrep is on |
+| `mysql.replica` | Yes or no | Each database | Whether it's set up as a replica, whether or not it's replicating now. On MariaDB, only where it has `information_schema.SLAVE_STATUS`, as an older one only says so with `SHOW` |
+| `mysql.galera_primary` | Yes or no | Each database | Whether this Galera node is in the primary component, where wsrep is on |
 | `mysql.galera_size` | Number | Each database | Nodes in the Galera cluster |
-| `mysql.galera_ready` | 1 or 0 | Each database | Whether the node is ready to take queries |
-| `mysql.galera_connected` | 1 or 0 | Each database | Whether the node is connected to the cluster |
-| `mysql.galera_synced` | 1 or 0 | Each database | Whether the node is synced |
+| `mysql.galera_ready` | Yes or no | Each database | Whether the node is ready to take queries |
+| `mysql.galera_connected` | Yes or no | Each database | Whether the node is connected to the cluster |
+| `mysql.galera_synced` | Yes or no | Each database | Whether the node is synced |
 | `mysql.galera_receive_queue` | Number | Each database | Write sets waiting to be applied |
 | `mysql.galera_send_queue` | Number | Each database | Write sets waiting to be sent |
 | `mysql.galera_cert_failures` | A second | Each database | Transactions that failed certification |
@@ -141,8 +141,8 @@ from the channel `east` is the series `shop, east`.
 | `mysql.open_transactions` | Number | Each database | InnoDB transactions open |
 | `mysql.oldest_transaction` | Seconds | Each database | How long the longest open transaction has been open |
 | `mysql.oldest_query` | Seconds | Each database | How long the longest-running query has been running |
-| `mysql.receiving` | 1 or 0 | Each database and replication channel | Whether the replica is receiving from its source, for each channel |
-| `mysql.applying` | 1 or 0 | Each database and replication channel | Whether the replica is applying what it received, for each channel |
+| `mysql.receiving` | Yes or no | Each database and replication channel | Whether the replica is receiving from its source, for each channel |
+| `mysql.applying` | Yes or no | Each database and replication channel | Whether the replica is applying what it received, for each channel |
 | `mysql.behind` | Seconds | Each database and replication channel | How far behind the replica says it is (`Seconds_Behind_Source`), which lag is worked out from |
 | `mysql.delay` | Seconds | Each database and replication channel | The delay the replica is set to keep (`SQL_Delay`) |
 | `mysql.relay_log` | Bytes | Each database and replication channel | The relay log's size on disk |
@@ -155,7 +155,7 @@ from the channel `east` is the series `shop, east`.
 | `mysql.applier_queue` | Number | Each database | Transactions waiting to be applied on this member |
 | `mysql.certifier_queue` | Number | Each database | Transactions waiting to be certified on this member |
 | `mysql.group_conflicts` | A second | Each database | Transactions that failed certification for conflicting with another member's |
-| `mysql.member_online` | 1 or 0 | Each database and group member | Whether each group member is online |
+| `mysql.member_online` | Yes or no | Each database and group member | Whether each group member is online |
 | `mysql.size` | Bytes | Each database and database in it | Each database's size on disk, with the `sizes` query turned on |
 | `mysql.binlog_size` | Bytes | Each database | Binary logs on disk, with the `binary_logs` query turned on, where binary logging is |
 

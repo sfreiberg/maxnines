@@ -119,6 +119,15 @@ fn value(cell: &Cell) -> Value {
     }
 }
 
+/// A column that says yes or no as true or false: 1 or 0 as a database with no
+/// true or false says it, and anything but a number as it was.
+fn yes_or_no(value: Value) -> Value {
+    match value.as_f64() {
+        Some(number) => json!(number != 0.0),
+        None => value,
+    }
+}
+
 /// One run of a query that worked, read at `time`: each row's columns under the
 /// database and the row's labels, and nothing, under the database alone, for each
 /// of `columns` no row said anything of, as when there were no rows.
@@ -141,7 +150,11 @@ pub fn read(
                 continue;
             }
             if let Some(metric) = metric(template, name) {
-                entries.read_row(&metric, &series, &value(cell));
+                let read = match query.flags.contains(name) {
+                    true => yes_or_no(value(cell)),
+                    false => value(cell),
+                };
+                entries.read_row(&metric, &series, &read);
             }
         }
     }
@@ -311,6 +324,7 @@ mod tests {
             labels: names(labels),
             columns: Default::default(),
             totals: names(totals),
+            flags: Vec::new(),
             metrics: Vec::new(),
             omit: vec!["later".to_string()],
         }
@@ -390,6 +404,33 @@ mod tests {
             let entries = read("pg", "main", &query, &rows, &names(&["commits"]), time());
             assert_eq!(said(&entries), all(&[("pg.commits[main]", json!(total))]));
         }
+    }
+
+    /// MySQL has no true or false, so a column a template says is yes or no is
+    /// sent as true or false whatever it's read as.
+    #[test]
+    fn a_yes_or_no_column_is_said_as_true_or_false() {
+        let mut query = query(&[], &[]);
+        query.flags = names(&["read_only", "replica", "role"]);
+        let rows = [row(&[
+            ("read_only", Cell::Number(1.0)),
+            ("replica", Cell::Bool(false)),
+            ("role", Cell::Text("primary".into())),
+            ("connections", Cell::Number(1.0)),
+        ])];
+        let columns = names(&["read_only", "replica", "role", "connections"]);
+        let entries = read("mysql", "main", &query, &rows, &columns, time());
+        let mut said = said(&entries);
+        said.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            said,
+            all(&[
+                ("mysql.connections[main]", json!(1.0)),
+                ("mysql.read_only[main]", json!(true)),
+                ("mysql.replica[main]", json!(false)),
+                ("mysql.role[main]", json!("primary")),
+            ])
+        );
     }
 
     #[test]

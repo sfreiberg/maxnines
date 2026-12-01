@@ -117,19 +117,19 @@ about replication.
 | `mongodb.cursors_timed_out` | A second | Each database | Cursors that timed out |
 | `mongodb.asserts` | A second | Each database | Assertions raised |
 | `mongodb.memory` | Bytes | Each database | Memory in use |
-| `mongodb.flow_control_lagged` | 1 or 0 | Each database | On a primary, whether it's slowing writes for lagging secondaries |
-| `mongodb.replica` | 1 or 0 | Each database | In a replica set, whether it's a secondary |
+| `mongodb.flow_control_lagged` | Yes or no | Each database | On a primary, whether it's slowing writes for lagging secondaries |
+| `mongodb.replica` | Yes or no | Each database | In a replica set, whether it's a secondary |
 | `mongodb.operations` | A second | Each database and operation | Operations, for each kind, such as `documents, insert` |
 | `mongodb.oldest_query` | Seconds | Each database | How long the longest-running operation a client asked for has been running |
 | `mongodb.size` | Bytes | Each database and database in it | Each database's size on disk, with the `sizes` query turned on, such as `documents, sales` |
 | `mongodb.members` | Number | Each database | Members of its replica set, as this member sees it |
 | `mongodb.members_healthy` | Number | Each database | Members healthy |
-| `mongodb.has_primary` | 1 or 0 | Each database | Whether the set has a primary |
+| `mongodb.has_primary` | Yes or no | Each database | Whether the set has a primary |
 | `mongodb.term` | Number | Each database | The election term, which rises with each election |
-| `mongodb.member_healthy` | 1 or 0 | Each database and member | Whether each member is healthy, as this one sees it, such as `documents, db2:27017` |
+| `mongodb.member_healthy` | Yes or no | Each database and member | Whether each member is healthy, as this one sees it, such as `documents, db2:27017` |
 | `mongodb.member_lag` | Seconds | Each database and member | How far behind the primary each secondary is, as this one sees it |
 | `mongodb.lag` | Seconds | Each database | On a secondary, how far behind the primary it is |
-| `mongodb.receiving` | 1 or 0 | Each database | On a secondary, whether it's copying from another member |
+| `mongodb.receiving` | Yes or no | Each database | On a secondary, whether it's copying from another member |
 | `mongodb.majority_lag` | Seconds | Each database | On the primary, how far majority writes are behind |
 | `mongodb.oplog_window` | Seconds | Each database | How long the oplog covers, which is how long a secondary can be away and still catch up |
 

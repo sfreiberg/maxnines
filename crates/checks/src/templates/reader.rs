@@ -977,6 +977,7 @@ mod tests {
                 labels: vec!["name".to_string()],
                 columns: Default::default(),
                 totals: vec!["commits".to_string()],
+                flags: Vec::new(),
                 metrics: Vec::new(),
                 omit: Vec::new(),
             }],
@@ -1247,6 +1248,7 @@ mod tests {
             labels: Vec::new(),
             columns: [("sessions".to_string(), "sessions".to_string())].into(),
             totals: Vec::new(),
+            flags: Vec::new(),
             metrics: Vec::new(),
             omit: Vec::new(),
         });
@@ -1552,6 +1554,7 @@ mod tests {
             labels: labels.iter().map(|label| (*label).to_string()).collect(),
             columns: Default::default(),
             totals: totals.iter().map(|total| (*total).to_string()).collect(),
+            flags: Vec::new(),
             metrics: Vec::new(),
             omit: Vec::new(),
         };
@@ -1724,6 +1727,7 @@ mod tests {
             labels: Vec::new(),
             columns: Default::default(),
             totals: Vec::new(),
+            flags: Vec::new(),
             metrics: Vec::new(),
             omit: Vec::new(),
         });

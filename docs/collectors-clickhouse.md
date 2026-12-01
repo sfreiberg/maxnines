@@ -166,9 +166,9 @@ as `events`, and those about several things are labelled by them too, such as th
 | `clickhouse.lag` | Seconds | Each database | The furthest behind of its replicated tables that can take writes |
 | `clickhouse.relative_lag` | Seconds | Each database | How far behind the freshest replica it is |
 | `clickhouse.max_replication_queue` | Number | Each database | The longest replication queue of any table |
-| `clickhouse.keeper_leader` | 1 or 0 | Each database | Whether the Keeper running inside this server is the leader |
+| `clickhouse.keeper_leader` | Yes or no | Each database | Whether the Keeper running inside this server is the leader |
 | `clickhouse.keeper_synced_followers` | Number | Each database | Followers in sync with the Keeper running inside this server |
-| `clickhouse.keeper_memory_limit_hit` | 1 or 0 | Each database | Whether the Keeper running inside this server is over its memory limit |
+| `clickhouse.keeper_memory_limit_hit` | Yes or no | Each database | Whether the Keeper running inside this server is over its memory limit |
 | `clickhouse.replicated_tables` | Number | Each database | Replicated tables |
 | `clickhouse.readonly_tables` | Number | Each database | Replicated tables that are read only, which happens when one loses Keeper |
 | `clickhouse.expired_sessions` | Number | Each database | Replicated tables whose Keeper session expired |
@@ -183,7 +183,7 @@ as `events`, and those about several things are labelled by them too, such as th
 | `clickhouse.queue_stuck` | Number | Each database | Replication queue entries tried over 100 times, or put off over 1000 |
 | `clickhouse.queue_failing` | Number | Each database | Replication queue entries whose last try failed |
 | `clickhouse.longest_fetch` | Seconds | Each database | How long the longest fetch under way has taken |
-| `clickhouse.keeper_connected` | 1 or 0 | Each database | Whether it's connected to Keeper. Version 23.5 and later, where Keeper is set up |
+| `clickhouse.keeper_connected` | Yes or no | Each database | Whether it's connected to Keeper. Version 23.5 and later, where Keeper is set up |
 | `clickhouse.keeper_session` | Seconds | Each database | How long its Keeper session has lasted |
 | `clickhouse.mutations_pending` | Number | Each database | `ALTER … UPDATE` and `DELETE` still to finish |
 | `clickhouse.mutations_failing` | Number | Each database | Mutations whose last try failed |
@@ -193,8 +193,8 @@ as `events`, and those about several things are labelled by them too, such as th
 | `clickhouse.errors` | A second | Each database and error code | Each error code worth knowing about, labelled by the code and the sort of trouble it is: `capacity`, `integrity`, `replication`, `distributed`, `bug` or `security`. Each is listed from the start, so the first time one happens counts |
 | `clickhouse.disk_free` | Bytes | Each database and disk | Free space on each of its disks |
 | `clickhouse.disk_used` | % | Each database and disk | Space used on each of its disks |
-| `clickhouse.disk_broken` | 1 or 0 | Each database and disk | Whether each disk is broken. From 23.8 |
-| `clickhouse.disk_read_only` | 1 or 0 | Each database and disk | Whether each disk is read only. From 23.8 |
+| `clickhouse.disk_broken` | Yes or no | Each database and disk | Whether each disk is broken. From 23.8 |
+| `clickhouse.disk_read_only` | Yes or no | Each database and disk | Whether each disk is read only. From 23.8 |
 | `clickhouse.tables_missing_replicas` | Number | Each database | Replicated tables with fewer replicas active than they have |
 | `clickhouse.log_lag` | Number | Each database | Replication log entries this replica is behind, the furthest of any table |
 | `clickhouse.detached_parts` | Number | Each database | Detached parts, not counting ones on their way somewhere |

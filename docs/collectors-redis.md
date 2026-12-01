@@ -119,18 +119,18 @@ database `sessions, db0` or the replica `sessions, 10.0.0.12, 6379`.
 | `redis.misses` | A second | Each database | Lookups that didn't |
 | `redis.cache_hit` | % | Each database | Lookups that found their key, of all lookups |
 | `redis.changes_since_save` | Number | Each database | Writes the last RDB snapshot doesn't have |
-| `redis.last_save_ok` | 1 or 0 | Each database | Whether the last background save worked |
-| `redis.aof_write_ok` | 1 or 0 | Each database | Whether the last write to the append-only file worked, always 1 with it turned off |
+| `redis.last_save_ok` | Yes or no | Each database | Whether the last background save worked |
+| `redis.aof_write_ok` | Yes or no | Each database | Whether the last write to the append-only file worked, always 1 with it turned off |
 | `redis.keys` | Number | Each database and database in it | Keys in each database, such as `sessions, db0` |
 | `redis.expires` | Number | Each database and database in it | Keys with an expiry in each database |
-| `redis.replica` | 1 or 0 | Each database | Whether it's a replica |
+| `redis.replica` | Yes or no | Each database | Whether it's a replica |
 | `redis.replicas` | Number | Each database | On a primary, replicas connected |
 | `redis.replicas_online` | Number | Each database | On a primary, replicas past their first full copy and streaming |
 | `redis.last_acknowledged` | Seconds | Each database and replica | How long since each replica streaming from it said how far it had got, such as `sessions, 10.0.0.12, 6379` |
 | `redis.lag_bytes` | Bytes | Each database and replica | How far each replica streaming from it is behind, as of its last acknowledgement |
-| `redis.receiving` | 1 or 0 | Each database | On a replica, whether its link to its primary is up |
+| `redis.receiving` | Yes or no | Each database | On a replica, whether its link to its primary is up |
 | `redis.last_received` | Seconds | Each database | On a replica, how long since it heard from its primary, which pings every 10 seconds when there's nothing to send. Left out while it hasn't heard at all |
-| `redis.syncing` | 1 or 0 | Each database | On a replica, whether it's copying everything from its primary |
+| `redis.syncing` | Yes or no | Each database | On a replica, whether it's copying everything from its primary |
 
 ## Built-in alerts
 

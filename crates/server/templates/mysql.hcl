@@ -86,9 +86,9 @@ template "mysql" {
       pool_dirty        = { title = "MySQL buffer pool dirty pages", unit = "%" }
       pool_waits        = { title = "MySQL waits for a free buffer page", total = true }
       lock_waits        = { title = "MySQL row lock waits" }
-      read_only         = { title = "MySQL read only" }
-      super_read_only   = { title = "MySQL super read only" }
-      semi_sync         = { title = "MySQL semi-synchronous replication on", description = "Off while it's enabled means it fell back to waiting for no replica" }
+      read_only         = { title = "MySQL read only", unit = "yes/no" }
+      super_read_only   = { title = "MySQL super read only", unit = "yes/no" }
+      semi_sync         = { title = "MySQL semi-synchronous replication on", description = "Off while it's enabled means it fell back to waiting for no replica", unit = "yes/no" }
       semi_sync_clients = { title = "MySQL semi-synchronous replicas" }
       semi_sync_misses  = { title = "MySQL commits not acknowledged by a replica", total = true }
     }
@@ -155,8 +155,8 @@ template "mysql" {
       history_length    = { title = "MySQL undo history length", description = "A long history means purge is held back, usually by a long transaction" }
       commits           = { title = "MySQL commits", total = true }
       rollbacks         = { title = "MySQL rollbacks", total = true }
-      read_only         = { title = "MySQL read only" }
-      semi_sync         = { title = "MySQL semi-synchronous replication on", description = "Off while it's enabled means it fell back to waiting for no replica" }
+      read_only         = { title = "MySQL read only", unit = "yes/no" }
+      semi_sync         = { title = "MySQL semi-synchronous replication on", description = "Off while it's enabled means it fell back to waiting for no replica", unit = "yes/no" }
       semi_sync_clients = { title = "MySQL semi-synchronous replicas" }
       semi_sync_misses  = { title = "MySQL commits not acknowledged by a replica", total = true }
     }
@@ -191,7 +191,7 @@ template "mysql" {
     metrics = {
       commits   = { title = "MySQL commits", total = true }
       rollbacks = { title = "MySQL rollbacks", total = true }
-      replica   = { title = "MySQL is a replica" }
+      replica   = { title = "MySQL is a replica", unit = "yes/no" }
     }
   }
 
@@ -201,7 +201,7 @@ template "mysql" {
     when = "mariadb == 1 && replica_table == 1"
     sql  = "SELECT COUNT(*) > 0 AS replica FROM information_schema.SLAVE_STATUS"
     metrics = {
-      replica = { title = "MySQL is a replica" }
+      replica = { title = "MySQL is a replica", unit = "yes/no" }
     }
   }
 
@@ -225,11 +225,11 @@ template "mysql" {
               WHERE UPPER(VARIABLE_NAME) = 'WSREP_ON' AND VARIABLE_VALUE = 'ON') > 0
     SQL
     metrics = {
-      galera_primary       = { title = "Galera node in the primary component" }
+      galera_primary       = { title = "Galera node in the primary component", unit = "yes/no" }
       galera_size          = { title = "Galera cluster size" }
-      galera_ready         = { title = "Galera node ready" }
-      galera_connected     = { title = "Galera node connected" }
-      galera_synced        = { title = "Galera node synced" }
+      galera_ready         = { title = "Galera node ready", unit = "yes/no" }
+      galera_connected     = { title = "Galera node connected", unit = "yes/no" }
+      galera_synced        = { title = "Galera node synced", unit = "yes/no" }
       galera_receive_queue = { title = "Galera receive queue" }
       galera_send_queue    = { title = "Galera send queue" }
       galera_cert_failures = { title = "Galera certification failures", total = true }
@@ -255,11 +255,11 @@ template "mysql" {
               WHERE VARIABLE_NAME = 'WSREP_ON' AND VARIABLE_VALUE = 'ON') > 0
     SQL
     metrics = {
-      galera_primary       = { title = "Galera node in the primary component" }
+      galera_primary       = { title = "Galera node in the primary component", unit = "yes/no" }
       galera_size          = { title = "Galera cluster size" }
-      galera_ready         = { title = "Galera node ready" }
-      galera_connected     = { title = "Galera node connected" }
-      galera_synced        = { title = "Galera node synced" }
+      galera_ready         = { title = "Galera node ready", unit = "yes/no" }
+      galera_connected     = { title = "Galera node connected", unit = "yes/no" }
+      galera_synced        = { title = "Galera node synced", unit = "yes/no" }
       galera_receive_queue = { title = "Galera receive queue" }
       galera_send_queue    = { title = "Galera send queue" }
       galera_cert_failures = { title = "Galera certification failures", total = true }
@@ -326,8 +326,8 @@ template "mysql" {
     }
     labels = ["channel"]
     metrics = {
-      receiving         = { title = "MySQL replica receiving" }
-      applying          = { title = "MySQL replica applying" }
+      receiving         = { title = "MySQL replica receiving", unit = "yes/no" }
+      applying          = { title = "MySQL replica applying", unit = "yes/no" }
       behind            = { title = "MySQL seconds behind, as the replica says", unit = "s" }
       delay             = { title = "MySQL replica's set delay", unit = "s" }
       lag               = { title = "MySQL replication lag", value = "behind > delay ? behind - delay : 0", unit = "s", description = "How far behind a replica is, leaving out a delay it's set to keep" }
@@ -353,8 +353,8 @@ template "mysql" {
     }
     labels = ["channel"]
     metrics = {
-      receiving         = { title = "MySQL replica receiving" }
-      applying          = { title = "MySQL replica applying" }
+      receiving         = { title = "MySQL replica receiving", unit = "yes/no" }
+      applying          = { title = "MySQL replica applying", unit = "yes/no" }
       behind            = { title = "MySQL seconds behind, as the replica says", unit = "s" }
       delay             = { title = "MySQL replica's set delay", unit = "s" }
       lag               = { title = "MySQL replication lag", value = "behind > delay ? behind - delay : 0", unit = "s", description = "How far behind a replica is, leaving out a delay it's set to keep" }
@@ -405,7 +405,7 @@ template "mysql" {
     SQL
     labels = ["member"]
     metrics = {
-      member_online = { title = "MySQL group member online" }
+      member_online = { title = "MySQL group member online", unit = "yes/no" }
     }
   }
 

@@ -94,7 +94,7 @@ replication slot is the series `orders, backups`, and a standby is labelled by i
 | --- | --- | --- | --- |
 | `postgres.up` | Yes or no | Each database | Whether the database answered |
 | `postgres.uptime` | Seconds | Each database | How long the server has been running |
-| `postgres.replica` | 1 or 0 | Each database | Whether it's a replica, replaying another server's WAL |
+| `postgres.replica` | Yes or no | Each database | Whether it's a replica, replaying another server's WAL |
 | `postgres.connections` | Number | Each database | Client connections |
 | `postgres.connections_used` | % | Each database | Connections in use, out of those not reserved for superusers |
 | `postgres.running_queries` | Number | Each database | Sessions running a query |
@@ -119,26 +119,26 @@ replication slot is the series `orders, backups`, and a standby is labelled by i
 | `postgres.mxid_age` | Number | Each database | Multixact IDs since the oldest database was last frozen, which wrap around as transaction IDs do |
 | `postgres.prepared` | Number | Each database | Two-phase transactions prepared and never finished, which hold locks and cleanup back |
 | `postgres.oldest_prepared` | Seconds | Each database | How long the oldest prepared transaction has waited |
-| `postgres.streaming` | 1 or 0 | Each database and standby | On a primary, whether each standby is streaming |
+| `postgres.streaming` | Yes or no | Each database and standby | On a primary, whether each standby is streaming |
 | `postgres.standby_repl_lag_bytes` | Bytes | Each database and standby | On a primary, how far behind each standby is in WAL |
 | `postgres.standby_repl_lag` | Seconds | Each database and standby | On a primary, how far behind each standby is, as the primary sees it |
 | `postgres.lag` | Seconds | Each database | On a replica, how far behind its primary it is |
 | `postgres.standbys` | Number | Each database | On a primary, standbys streaming and replaying what they're sent, leaving out one catching up, `pg_basebackup`, `pg_receivewal` and logical replication |
 | `postgres.synchronous_standbys` | Number | Each database | On a primary, synchronous standbys connected |
 | `postgres.replay_backlog` | Bytes | Each database | On a replica, WAL received but not replayed yet |
-| `postgres.replay_paused` | 1 or 0 | Each database | On a replica, whether replay is paused |
-| `postgres.receiving` | 1 or 0 | Each database | On a replica, whether it's connected to its primary. Lag reads 0 when nothing's arriving, so watch this too |
+| `postgres.replay_paused` | Yes or no | Each database | On a replica, whether replay is paused |
+| `postgres.receiving` | Yes or no | Each database | On a replica, whether it's connected to its primary. Lag reads 0 when nothing's arriving, so watch this too |
 | `postgres.last_received` | Seconds | Each database | On a replica, how long since it heard from its primary |
 | `postgres.timeline` | Number | Each database | On a replica, its timeline, which rises after a failover |
-| `postgres.slot_in_use` | 1 or 0 | Each database and slot | Whether each replication slot has something using it |
+| `postgres.slot_in_use` | Yes or no | Each database and slot | Whether each replication slot has something using it |
 | `postgres.slot_headroom` | Bytes | Each database and slot | WAL a slot can still keep before it's lost. None unless `max_slot_wal_keep_size` is set |
 | `postgres.slot_retained` | Bytes | Each database and slot | WAL kept for each slot. An unused slot keeps it until the disk fills |
-| `postgres.slot_lost` | 1 or 0 | Each database and slot | Whether each slot has lost WAL it needed |
+| `postgres.slot_lost` | Yes or no | Each database and slot | Whether each slot has lost WAL it needed |
 | `postgres.archived` | A second | Each database | WAL files archived, when `archive_mode` is on |
 | `postgres.archive_failures` | A second | Each database | WAL archiving failures |
-| `postgres.archive_failing` | 1 or 0 | Each database | Whether the last attempt to archive failed |
+| `postgres.archive_failing` | Yes or no | Each database | Whether the last attempt to archive failed |
 | `postgres.archive_waiting` | Number | Each database | WAL files waiting to be archived. Version 12 and later |
-| `postgres.subscription_running` | 1 or 0 | Each database and subscription | Whether each logical replication subscription into the database signed in to is running |
+| `postgres.subscription_running` | Yes or no | Each database and subscription | Whether each logical replication subscription into the database signed in to is running |
 | `postgres.subscription_errors` | A second | Each database and subscription | Errors in each subscription |
 | `postgres.size` | Bytes | Each database and database in it | Each database's size on disk, with the `sizes` query turned on |
 | `postgres.wal_size` | Bytes | Each database | WAL kept on disk, with the `wal_size` query turned on |

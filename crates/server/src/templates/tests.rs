@@ -860,6 +860,32 @@ template "docs" {
 }
 "#;
 
+/// MySQL says yes or no as 1 or 0, so a template says which columns those are:
+/// they're yes-or-no metrics, and an agent is told to send them as true or false.
+#[test]
+fn a_column_a_template_says_is_yes_or_no_is_one() {
+    let text = r#"template "shop" {
+             name     = "Shop"
+             database = "mysql"
+             query "status" {
+               sql     = "SELECT @@read_only AS read_only, 3 AS waiting"
+               metrics = { read_only = { unit = "yes/no" } }
+             }
+           }"#;
+    assert_eq!(problems(text), Vec::<String>::new());
+    let template = parse(text).unwrap();
+    let metrics = metrics_of(&template);
+    let read_only = metrics
+        .iter()
+        .map(|(metric, _)| metric)
+        .find(|metric| metric.name == "shop.read_only")
+        .unwrap();
+    assert_eq!(read_only.kind, Kind::Flag);
+    assert_eq!(read_only.unit, Unit::YesOrNo);
+    let work = work::database_work(&template, "main", None);
+    assert_eq!(work.queries[0].flags, ["read_only"]);
+}
+
 #[test]
 fn mongodb_is_asked_with_commands_whose_fields_become_metrics() {
     assert_eq!(problems(DOCS), Vec::<String>::new());

@@ -262,6 +262,7 @@ mod tests {
             labels: Vec::new(),
             columns: Default::default(),
             totals: Vec::new(),
+            flags: Vec::new(),
             metrics: metrics.iter().map(|metric| metric.to_string()).collect(),
             omit: Vec::new(),
         }

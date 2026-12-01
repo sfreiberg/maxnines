@@ -184,6 +184,7 @@ mod tests {
                 .map(|(name, column)| (name.to_string(), column.to_string()))
                 .collect(),
                 totals: Vec::new(),
+                flags: Vec::new(),
                 metrics: Vec::new(),
                 omit: Vec::new(),
             }],

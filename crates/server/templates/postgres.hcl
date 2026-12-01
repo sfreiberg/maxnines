@@ -57,7 +57,7 @@ template "postgres" {
     SQL
     metrics = {
       uptime                     = { title = "PostgreSQL uptime", unit = "s" }
-      replica                    = { title = "PostgreSQL is a replica", description = "Whether it's a replica, replaying another server's WAL" }
+      replica                    = { title = "PostgreSQL is a replica", description = "Whether it's a replica, replaying another server's WAL", unit = "yes/no" }
       connections_used           = { title = "PostgreSQL connections used of the limit", unit = "%", description = "Connections in use, out of those not reserved for superusers" }
       oldest_transaction         = { title = "PostgreSQL oldest open transaction", unit = "s", description = "How long the longest open transaction has been open; a long one holds back vacuum" }
       oldest_query               = { title = "PostgreSQL longest-running query", unit = "s" }
@@ -161,7 +161,7 @@ template "postgres" {
       # Unknown until a standby has replayed something, and again once it's caught
       # up with nothing new, when its bytes behind say it's caught up.
       standby_repl_lag       = { title = "PostgreSQL standby replication lag", unit = "s", description = "How far behind each standby is, as its primary sees it" }
-      streaming              = { title = "PostgreSQL standby streaming" }
+      streaming              = { title = "PostgreSQL standby streaming", unit = "yes/no" }
     }
   }
 
@@ -207,7 +207,7 @@ template "postgres" {
     metrics = {
       lag            = { title = "PostgreSQL replication lag", unit = "s" }
       replay_backlog = { title = "PostgreSQL WAL received but not replayed", unit = "bytes", description = "WAL received but not replayed yet" }
-      replay_paused  = { title = "PostgreSQL replay paused" }
+      replay_paused  = { title = "PostgreSQL replay paused", unit = "yes/no" }
     }
   }
 
@@ -224,7 +224,7 @@ template "postgres" {
     metrics = {
       last_received = { title = "PostgreSQL time since the replica heard from its primary", unit = "s", description = "How long since the replica heard from its primary" }
       timeline      = { title = "PostgreSQL timeline", description = "Rises after a failover" }
-      receiving     = { title = "PostgreSQL replica receiving" }
+      receiving     = { title = "PostgreSQL replica receiving", unit = "yes/no" }
     }
   }
 
@@ -256,8 +256,8 @@ template "postgres" {
     metrics = {
       slot_retained = { title = "PostgreSQL WAL kept by a replication slot", unit = "bytes", description = "WAL kept for the slot; an unused slot keeps it until the disk fills" }
       slot_headroom = { title = "PostgreSQL WAL a slot can still keep", unit = "bytes", description = "WAL left before the slot is lost; none unless max_slot_wal_keep_size is set" }
-      slot_in_use   = { title = "PostgreSQL replication slot in use" }
-      slot_lost     = { title = "PostgreSQL replication slot lost" }
+      slot_in_use   = { title = "PostgreSQL replication slot in use", unit = "yes/no" }
+      slot_lost     = { title = "PostgreSQL replication slot lost", unit = "yes/no" }
     }
   }
 
@@ -274,7 +274,7 @@ template "postgres" {
     metrics = {
       archived         = { title = "PostgreSQL WAL files archived", total = true }
       archive_failures = { title = "PostgreSQL archiving failures", total = true }
-      archive_failing  = { title = "PostgreSQL archiving failing" }
+      archive_failing  = { title = "PostgreSQL archiving failing", unit = "yes/no" }
     }
   }
 
@@ -306,7 +306,7 @@ template "postgres" {
     labels  = ["subscription"]
     metrics = {
       subscription_errors  = { title = "PostgreSQL subscription errors", total = true }
-      subscription_running = { title = "PostgreSQL subscription running" }
+      subscription_running = { title = "PostgreSQL subscription running", unit = "yes/no" }
     }
   }
 

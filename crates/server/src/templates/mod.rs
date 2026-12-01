@@ -30,8 +30,8 @@ use sqlparser::parser::Parser;
 use maxnines_protocol::descriptions::Chart;
 use maxnines_protocol::entries::is_metric_name;
 use maxnines_protocol::templates::{
-    Alert, Asked, Place, Problem, Problems, Target, Template, check_command, filled_sql, is_key,
-    is_show, list_or_none, parse_duration, redis_command,
+    Alert, Asked, Place, Problem, Problems, Target, Template, YES_OR_NO, check_command, filled_sql,
+    is_key, is_show, list_or_none, parse_duration, redis_command,
 };
 
 use crate::alert_conditions::{Names, Variable};
@@ -698,8 +698,10 @@ fn kind_of(
     column: bool,
     columns: &[String],
 ) -> Kind {
-    if metric.unit.as_deref() == Some("s") {
-        return Kind::Seconds;
+    match metric.unit.as_deref() {
+        Some("s") => return Kind::Seconds,
+        Some(YES_OR_NO) => return Kind::Flag,
+        _ => {}
     }
     if let Some(value) = &metric.value {
         return kind_of_value(value, columns);
@@ -720,6 +722,7 @@ fn unit_named(unit: &str) -> Option<Unit> {
         "bytes/s" => Unit::BytesPerSecond,
         "/s" => Unit::PerSecond,
         "°C" => Unit::Celsius,
+        YES_OR_NO => Unit::YesOrNo,
         _ => return None,
     })
 }

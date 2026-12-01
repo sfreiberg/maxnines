@@ -300,6 +300,44 @@ fn checks_name_the_template_block_and_field() {
     }
 }
 
+/// A yes or no is a column read as true or false, so it can't be a running
+/// total, a counter or worked out from others.
+#[test]
+fn a_yes_or_no_is_only_for_a_querys_column() {
+    let found = problems(
+        r#"template "app" {
+             name = "App"
+             query "q" {
+               sql     = "SELECT 1 AS up, 2 AS sent"
+               metrics = {
+                 up   = { unit = "yes/no" }
+                 sent = { unit = "yes/no", total = true }
+                 both = { unit = "yes/no", value = "up && sent > 1" }
+               }
+             }
+             counters "c" {
+               object  = "Process"
+               metrics = { m = { counter = "M", unit = "yes/no" } }
+             }
+           }"#,
+    );
+    let about_yes_or_no: Vec<&String> = found
+        .iter()
+        .filter(|problem| problem.contains("yes/no"))
+        .collect();
+    assert_eq!(about_yes_or_no.len(), 3, "{found:#?}");
+    for expected in [
+        r#"template "app", query "q", metric "sent", unit: "yes/no" can't be a running total"#,
+        r#"template "app", query "q", metric "both", unit: "yes/no" isn't for a metric worked out"#,
+        r#"template "app", counters "c", metric "m", unit: "yes/no" is for a query's column"#,
+    ] {
+        assert!(
+            found.iter().any(|problem| problem.starts_with(expected)),
+            "{expected}\n{found:#?}"
+        );
+    }
+}
+
 #[test]
 fn a_problem_names_the_form_field_it_belongs_to() {
     let problem = Problem::new(Place::QueryMetric(1, 2), "unit", "x");
