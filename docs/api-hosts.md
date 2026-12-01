@@ -272,7 +272,7 @@ however long the step. Long periods are read from what's [kept](databases.md#how
 | `from` | The start, such as `2026-11-06T03:00:00Z`. Defaults to an hour before `to` |
 | `to` | The end. Defaults to now |
 
-A period has to start after it ends, start no earlier than 1970, end before 2300 and
+A period has to end after it starts, start no earlier than 1970, end before 2300 and
 last no more than 366 days, or it's refused with `400`.
 
 ```sh

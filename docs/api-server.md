@@ -7,8 +7,9 @@
 How the server is doing, including its CPU, memory, databases and activity. Each part
 is read on its own, so one that's unavailable is empty and the rest still answer.
 `cpu_percent` is a share of the whole host, and empty on the first request after a
-start. Each of `metrics.collectors` counts its samples over the last hour, with the
-oldest and newest of those, as counting every sample ever kept would read them all;
+start. `metrics.collectors` counts the readings stored over the last hour by what their
+metrics' names start with, so a template's are under its key and the server's own
+under `server`, with the oldest and newest of those, as counting every sample ever kept would read them all;
 `rows` is `null` for that reason, and `total_rows` is what the store says it holds. `memory_bytes` can read high on macOS, which counts memory that's been freed
 until something else needs it. `built_at` is empty for a build that didn't record when
 it was made.
@@ -82,7 +83,7 @@ curl -H "Authorization: Bearer $MAXNINES_API_KEY" "$MAXNINES_URL/api/v1/server"
 ## Get the server's own history
 
 The server records its own numbers every 15 seconds as the built-in host `server`,
-along with `cpu`, `memory`, `disk` and `network` for the host it's on. Nothing has
+along with `cpu`, `memory`, `disk`, `network` and `host` for the host it's on. Nothing has
 to be installed for this. They work like any host's metrics, including in alert
 rules. Read them with the same route, by these names, or the host's own such as
 `cpu.usage`:

@@ -69,7 +69,8 @@ A template's rule has a `template` field saying so: the template's `id` and `key
 `alert`'s key, `replaces_id`, which for your own copy is the built-in rule it's used in place of,
 `enabled_choice`, what you chose for a built-in or imported template's own rule, or
 `null` while it follows the template,
-`template_enabled`, `when` and `since`, which pick the databases it's for by what the
+`template_enabled`, `per_database`, whether the template runs for each database rather
+than once on a host, `when` and `since`, which pick the databases it's for by what the
 template's discovery found on each, or `null`, and `original_changed_at`, when an
 upgrade last changed the built-in rule under a copy.
 

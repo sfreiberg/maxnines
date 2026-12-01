@@ -4,7 +4,7 @@
 
 `GET /api/v1/metrics`
 
-Every metric there is, for use in `{metric}` above and in
+Every metric there is, for use as `{metric}` in [a host's metrics](api-hosts.md) and in
 [alert rules](api-alert-rules.md): the metrics MaxNines has built in, then those of
 every [template](templates.md) that's on, by their full names, such as `myapp.lag`.
 One of a template's has the template's `key` as `template`, and the `description` the

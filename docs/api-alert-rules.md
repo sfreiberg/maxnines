@@ -25,8 +25,9 @@ or something that can't work, such as a length of time compared with a number, g
 `422` with what's wrong.
 
 A rule that's one of a [template's](api-templates.md) alerts has a `template` field,
-`null` for any other rule, with the template's `id`, the `alert`'s key, and `replaces_id`
-when it's your own copy of a built-in template's rule. Updating a built-in template's
+`null` for any other rule, with the template's `id` and `key`, the `alert`'s key,
+`replaces_id` when it's your own copy of a built-in template's rule, and the rest
+[a template's alerts](api-templates.md) list. Updating a built-in template's
 rule makes that copy, or updates it, as [changing a template's
 alert](api-templates.md#change-one-of-a-templates-alerts) does, and the list has the
 copy in place of the rule it replaces. A template's rule can't have a calculation, and
@@ -197,7 +198,8 @@ curl -H "Authorization: Bearer $MAXNINES_API_KEY" \
   "filter": null,
   "window_secs": null,
   "remind_every_secs": null,
-  "actions": []
+  "actions": [],
+  "template": null
 }
 ```
 
