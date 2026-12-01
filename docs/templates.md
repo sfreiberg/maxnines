@@ -509,6 +509,15 @@ labels' values, such as `main, slot_a`, what a database template runs for coming
 first. An alert on them with nothing sent yet doesn't fire, as missing data never
 does.
 
+Each run of a query or counters block says something of every metric it reads: what
+it read, why it couldn't, such as a timeout, a syntax error or a permission the account
+lacks, or nothing, for a query that gave no rows, which says nothing's wrong. Why one
+couldn't be read is shown under the part that reads it, on the template's page and the
+host's, as [where a template runs](api-template-parts.md#where-a-template-runs) lists it,
+until a run of that part works. A database that can't be reached at all is said of
+every metric it has. None of this alerts unless a rule asks with
+[`failing()`](alerts.md#what-a-host-cant-read).
+
 What a query or counters block read is current for as long as it runs there. Once
 it doesn't, as its `when` or `since` no longer holds of what discovery found, the
 database has gone from the agent's config or the template is no longer for the host,

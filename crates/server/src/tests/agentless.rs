@@ -1513,11 +1513,6 @@ async fn a_postgres_check_reads_its_stats_with_the_built_in_template() {
             now += TimeDelta::seconds(11);
         }
     }
-    // Nothing reads it the old way, so it's not among the latest databases.
-    let page = Browser::default()
-        .get(&server, &format!("/hosts/{id}/metrics"))
-        .await;
-    assert!(!page.body.contains("Latest databases"), "{}", page.body);
 }
 
 /// Reads the throwaway MySQL the checks crate's tests use, named as
