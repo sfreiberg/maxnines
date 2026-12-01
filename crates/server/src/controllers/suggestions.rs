@@ -58,7 +58,7 @@ pub struct Suggestions {
 const CONDITIONS: &[&str] = &["condition"];
 
 /// The functions conditions can call, beside the names of things.
-pub const FUNCTIONS: [NameSuggestion; 13] = [
+pub const FUNCTIONS: [NameSuggestion; 15] = [
     NameSuggestion {
         name: "duration",
         insert: "duration('",
@@ -69,6 +69,18 @@ pub const FUNCTIONS: [NameSuggestion; 13] = [
         name: "forecast",
         insert: "forecast(",
         about: "where a metric is heading, like forecast(disk.usage, duration('4h'))",
+        used_in: CONDITIONS,
+    },
+    NameSuggestion {
+        name: "failing",
+        insert: "failing(",
+        about: "whether the host says it can't read a metric, like failing(check.up)",
+        used_in: CONDITIONS,
+    },
+    NameSuggestion {
+        name: "age",
+        insert: "age(",
+        about: "how long ago a metric was read, like age(updates.pending) > duration('2d')",
         used_in: CONDITIONS,
     },
     NameSuggestion {
@@ -236,11 +248,14 @@ mod tests {
     #[test]
     fn every_function_suggested_is_one_conditions_have() {
         use crate::alert_conditions::{Condition, Names, Scope};
-        // CEL's macros, which aren't functions, as conditions use them.
+        // CEL's macros, and what's asked of a metric, which aren't functions, as
+        // conditions use them.
         let macros = [
             ("has", "has(facts.gpu.model)"),
             ("exists", "facts.tags.exists(t, t == 'web')"),
             ("all", "facts.tags.all(t, t != 'web')"),
+            ("failing", "failing(check.up)"),
+            ("age", "age(updates.pending) > duration('1h')"),
         ];
         for suggestion in FUNCTIONS.iter().chain(&METHODS) {
             assert!(suggestion.insert.starts_with(suggestion.name));

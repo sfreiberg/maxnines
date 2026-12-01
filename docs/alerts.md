@@ -81,6 +81,8 @@ Enter or Tab to pick one, and Escape to close them.
 | `!online` | The host's agent is gone |
 | `!reporting` | The host is [connected but sending no metrics](#connected-but-sending-no-metrics) |
 | `forecast(disk.usage, duration('4h')) >= 100` | A disk is on course to be full within 4 hours, as in [forecasts](#forecasts) |
+| `failing(check.up)` | A host says it can't run one of its checks, as in [what a host can't read](#what-a-host-cant-read) |
+| `age(updates.pending) > duration('2d')` | A host hasn't looked for updates in 2 days, though it's still sending everything else |
 
 - **Metrics** are used by their names. One that's a length of time, such as
   `clock.difference`, is compared with `duration('30s')`, `duration('5m')` or
@@ -103,6 +105,13 @@ Enter or Tab to pick one, and Escape to close them.
 - **A missing reading** isn't a problem: a host or series that hasn't reported a metric a
   condition uses isn't checked, and an alert that's open stays open until it reports
   again.
+- **`age()`** is how long ago a metric was last read, such as
+  `age(updates.pending) > duration('2d')`, or `age(disk.usage['/'])` for one series. A
+  reading is how things are until the next one, however long that takes, so this is how
+  to say something has been read too long ago, while the host carries on reporting. A
+  host that isn't reporting has no readings, so it's left to the
+  [connected but sending no metrics](#connected-but-sending-no-metrics) and offline
+  rules.
 
 Each condition is checked when the rule is saved: a name that isn't a metric suggests the
 nearest one, and something that can't work, such as a length of time compared with a
@@ -115,8 +124,9 @@ conditions about the calculated `value` instead, like `value > 80`.
 of what's stored, without saving it, and says how many times it would have warned and
 gone critical, and on which hosts, waiting its **For at least** time as it would. It's
 tried on each stored step's average, 10 minutes for a day, so something shorter may not
-show, and `forecast()` is drawn through those steps. Hosts are taken to have been
-`online` and `reporting`, as that isn't kept. The API does the same, as
+show, `forecast()` is drawn through those steps, and `age()` is from the last step with
+a reading. Hosts are taken to have been `online` and `reporting`, and to have said
+nothing was going wrong for `failing()`, as none of that is kept. The API does the same, as
 [trying a rule](api-alert-rules.md#try-an-alert-rule-on-the-last-day) describes.
 
 ### What alerts say
@@ -127,6 +137,8 @@ web-1: / is now 70%*. A summary can say anything else, filled in like a
 [custom webhook's body](notifications.md#custom-webhooks), with `{{ hostname }}`,
 `{{ series }}`, `{{ value }}` and the metrics the conditions use, each written in its
 unit: `{{ hostname }}: {{ series }} is {{ disk.usage }} full` says *web-1: / is 92% full*.
+`{{ error }}` is what the host says is going wrong reading the series, of the first
+metric the conditions use that it says that of, and empty when nothing is.
 
 ## Connected but sending no metrics
 
@@ -151,6 +163,25 @@ saying *web-1 is sending metrics again*.
   they're saved whether or not anything the agent sends is.
 - Nothing starts in the first two minutes after the server starts, while agents
   reconnect and send what they kept meanwhile.
+
+## What a host can't read
+
+When a host can't read something, such as a check it can't run, a disk it isn't allowed
+to look at or a database that refuses it, it says why, and the host's page lists it
+under **Collectors going wrong**. That never alerts by itself. `failing(<metric>)` is
+true while the host says it can't read the metric, for each series it says it of:
+
+- `failing(check.up)` alerts for each check that can't be run, with its own alert, and
+  `failing(check.up['www'])` for one. A check that has never run once has an alert too.
+- What a host says of a metric as a whole, such as a collector that can't read anything,
+  is of every series it has.
+- `{{ error }}` in the summary says why: `{{ series }} can't be checked: {{ error }}`.
+- It ends as soon as the host reads the series again, or says there was nothing to read.
+- Only what the host still reads counts. A check it's no longer told to run, a
+  collector that's been turned off, or a [template's](templates.md) query that no longer
+  runs there never says it's working again, so what it last said is left out.
+- While a host isn't reporting, what's going wrong there can't be told, so an alert
+  stays as it was until it's back.
 
 ## Forecasts
 

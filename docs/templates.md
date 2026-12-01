@@ -492,8 +492,10 @@ gives one alert per series, and the template's metrics with the same labels pair
 `slot_retained['main']` picks one series.
 
 Summaries can show `{{ hostname }}`, `{{ series }}`, `{{ instance }}`, what the
-template runs for, such as a database's name, `{{ labels.slot }}` and any of the
-template's metrics by either name, written in their units.
+template runs for, such as a database's name, `{{ labels.slot }}`, `{{ error }}` and any
+of the template's metrics by either name, written in their units. A query that fails
+alerts only through [`failing()`](alerts.md#what-a-host-cant-read), such as
+`failing(lag)`.
 
 Every condition and summary is checked as the template is saved, as an alert rule's
 is: names against the metrics there are and the template's own, and a try on sample

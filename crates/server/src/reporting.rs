@@ -308,6 +308,16 @@ impl Items {
         }
     }
 
+    /// Whether the host still reads what an error on a metric is of, the series
+    /// that start with `series`: one of a template's while what gives it runs,
+    /// and otherwise while the host runs what reads it, as [`Self::runs`] says.
+    pub fn reads_error_of(&self, metric: &Metric, series: &[String]) -> bool {
+        match metric.template {
+            Some(_) => self.reads_template_metric(&metric.name, series),
+            None => self.runs(&metric.collector, series),
+        }
+    }
+
     /// Whether the host still reads a series of a template's metric, by the
     /// metric's full name: whether what reads it for the database the series is
     /// of, or on the host, runs. A series with no parts, said of a database

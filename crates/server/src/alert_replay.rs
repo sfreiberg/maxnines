@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::alert_conditions::{
-    Conditions, Heading, Inputs, Values, Variable, bind_value, facts_value, kind_of_unit,
+    Conditions, Heading, Inputs, Values, Variable, Wants, bind_value, facts_value, kind_of_unit,
 };
 use crate::alert_evaluator::{Change, Tracker, holds};
 use crate::alerting::{AlertRuleInput, Severity, TemplateLink, clean};
@@ -127,6 +127,18 @@ pub async fn replay(
             "forecast() is drawn through the stored steps, from {MIN_FORECAST_STEPS} or more of them."
         ));
     }
+    if !conditions.wanted(Wants::Failing).is_empty() {
+        notes.push(
+            "What hosts said was going wrong isn't kept, so failing() takes it that nothing was."
+                .to_string(),
+        );
+    }
+    if !conditions.wanted(Wants::Age).is_empty() {
+        notes.push(
+            "age() is how long before each stored step the metric's last one with a reading was."
+                .to_string(),
+        );
+    }
     // From further back, so the first moments have a window or a line behind them.
     let lead = match rule.is_calculation() || !conditions.forecast_metrics().is_empty() {
         true => rule.window(),
@@ -222,6 +234,8 @@ async fn replay_calculation(
                         value: Some(bind_value(kind_of_unit(unit), value)),
                         metrics: BTreeMap::new(),
                         headings: BTreeMap::new(),
+                        failing: BTreeMap::new(),
+                        ages: BTreeMap::new(),
                     };
                     Some((*at, inputs))
                 });
@@ -486,36 +500,72 @@ fn replay_host(
         let moments = times.iter().filter_map(|at| {
             let mut metrics = BTreeMap::new();
             let mut headings = BTreeMap::new();
+            let mut failing = BTreeMap::new();
+            let mut ages = BTreeMap::new();
+            // How long before `at` a series' last step with a reading was.
+            let age = |points: &BTreeMap<Timestamp, f64>| {
+                let (last, _) = points.range(..=*at).next_back()?;
+                Some((*at - *last).as_seconds_f64())
+            };
             for used in conditions.uses() {
-                let by_series = readings.get(&used.metric.name)?;
+                let name = used.metric.name.clone();
+                if used.wants == Wants::Failing {
+                    let bound = match used.bracketed {
+                        true => {
+                            let each = readings.get(&name).into_iter().flat_map(BTreeMap::keys);
+                            Values::Each(each.map(|series| (series.clone(), false)).collect())
+                        }
+                        false => Values::One(false),
+                    };
+                    failing.insert(name, bound);
+                    continue;
+                }
+                let by_series = readings.get(&name)?;
                 let one = || match used.metric.is_single() {
                     true => by_series.values().next(),
                     false => by_series.get(&conditions.series_of(&used.metric, series)),
                 };
-                if used.forecast {
-                    let bound = match used.bracketed {
-                        true => Values::Each(
-                            by_series
-                                .iter()
-                                .filter_map(|(name, points)| {
-                                    Some((name.clone(), past.heading(points, *at)?))
-                                })
-                                .collect(),
-                        ),
-                        false => Values::One(past.heading(one()?, *at)?),
-                    };
-                    headings.insert(used.metric.name.clone(), bound);
-                } else {
-                    let bound = match used.bracketed {
-                        true => Values::Each(
-                            by_series
-                                .iter()
-                                .filter_map(|(name, points)| Some((name.clone(), *points.get(at)?)))
-                                .collect(),
-                        ),
-                        false => Values::One(*one()?.get(at)?),
-                    };
-                    metrics.insert(used.metric.name.clone(), bound);
+                match used.wants {
+                    Wants::Forecast => {
+                        let bound = match used.bracketed {
+                            true => Values::Each(
+                                by_series
+                                    .iter()
+                                    .filter_map(|(name, points)| {
+                                        Some((name.clone(), past.heading(points, *at)?))
+                                    })
+                                    .collect(),
+                            ),
+                            false => Values::One(past.heading(one()?, *at)?),
+                        };
+                        headings.insert(name, bound);
+                    }
+                    Wants::Age => {
+                        let bound = match used.bracketed {
+                            true => Values::Each(
+                                by_series
+                                    .iter()
+                                    .filter_map(|(name, points)| Some((name.clone(), age(points)?)))
+                                    .collect(),
+                            ),
+                            false => Values::One(age(one()?)?),
+                        };
+                        ages.insert(name, bound);
+                    }
+                    Wants::Value | Wants::Failing => {
+                        let bound = match used.bracketed {
+                            true => Values::Each(
+                                by_series
+                                    .iter()
+                                    .filter_map(|(name, points)| {
+                                        Some((name.clone(), *points.get(at)?))
+                                    })
+                                    .collect(),
+                            ),
+                            false => Values::One(*one()?.get(at)?),
+                        };
+                        metrics.insert(name, bound);
+                    }
                 }
             }
             let inputs = Inputs {
@@ -527,6 +577,8 @@ fn replay_host(
                 value: None,
                 metrics,
                 headings,
+                failing,
+                ages,
             };
             Some((*at, inputs))
         });

@@ -19,8 +19,9 @@ use tokio::runtime::Handle;
 use tokio::sync::OnceCell;
 
 use crate::calculations::CalculationQuery;
+use crate::catalog::Catalog;
 use crate::facts::unflatten;
-use crate::models::Database;
+use crate::models::{Database, MetricError};
 use crate::reporting::{Items, Reporting};
 use crate::store::worked_out::{HostFacts, WorkedOutReader};
 use crate::store::{Current, CurrentValue, MetricsReader, StoreStats, StoredMetric, latest_sample};
@@ -856,6 +857,32 @@ impl Metrics {
             if items.reads(metric, &series_values(&reading.series)) {
                 current.push(reading);
             }
+        }
+        Ok(current)
+    }
+
+    /// Of what hosts say is going wrong reading their metrics, by host, what's
+    /// current as of a moment: for each host that's reporting, what it still
+    /// reads, as nothing that runs says what's become of the rest. A metric
+    /// `catalog` doesn't list isn't one anything asks after.
+    pub async fn current_errors(
+        &self,
+        currency: &Currency,
+        mut errors: BTreeMap<String, Vec<MetricError>>,
+        catalog: &Catalog,
+    ) -> Result<HashMap<String, Vec<MetricError>>> {
+        let reported = self.reported(currency).await?;
+        let mut current = HashMap::new();
+        for host_id in &reported.reporting {
+            let mut said = errors.remove(host_id).unwrap_or_default();
+            if !said.is_empty() {
+                let told = self.items(currency, host_id).await?;
+                said.retain(|error| {
+                    let metric = catalog.find(&error.metric);
+                    metric.is_some_and(|metric| told.reads_error_of(metric, &error.series))
+                });
+            }
+            current.insert(host_id.clone(), said);
         }
         Ok(current)
     }

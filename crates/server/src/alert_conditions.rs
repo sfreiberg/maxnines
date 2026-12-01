@@ -4,6 +4,9 @@
 //! where its metrics have one series for each. A rule with a calculation has its
 //! conditions worked out on each line of the calculation, as `value`.
 //!
+//! A metric can also be asked whether its host says it can't read it, with
+//! `failing()`, and how long ago it was read, with `age()`.
+//!
 //! The `cel` crate doesn't check types, so conditions are read here when they're saved:
 //! every name against the catalog, and a run on made-up values of the right types,
 //! so a typing mistake, or a length of time compared with a number, is said then
@@ -34,11 +37,8 @@ const SIZES: [(&str, f64); 4] = [
     ("tib", 1024.0 * 1024.0 * 1024.0 * 1024.0),
 ];
 const FORECAST: &str = "forecast";
-
-/// What a metric's forecast is bound as, which nobody can type, as it isn't a name.
-fn heading_name(metric: &Metric) -> String {
-    format!("forecast:{}", metric.name)
-}
+const FAILING: &str = "failing";
+const AGE: &str = "age";
 
 /// The names conditions can use beside metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -101,6 +101,32 @@ pub enum Scope {
     Calculation,
 }
 
+/// What a condition asks of a metric it uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wants {
+    /// Its reading.
+    Value,
+    /// Where it's heading, in `forecast()`.
+    Forecast,
+    /// Whether its host says it can't read it, in `failing()`.
+    Failing,
+    /// How long ago it was read, in `age()`.
+    Age,
+}
+
+impl Wants {
+    /// What it's bound as: a metric's reading under the metric's name, and
+    /// anything else under a name nobody can type, as it isn't one.
+    pub fn bound_as(self, metric: &str) -> String {
+        match self {
+            Self::Value => metric.to_string(),
+            Self::Forecast => format!("{FORECAST}:{metric}"),
+            Self::Failing => format!("{FAILING}:{metric}"),
+            Self::Age => format!("{AGE}:{metric}"),
+        }
+    }
+}
+
 /// A metric as a condition uses it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MetricUse {
@@ -113,8 +139,7 @@ pub struct MetricUse {
     pub bracketed: bool,
     /// The series the brackets pick, when it's written out.
     pub picked: Option<String>,
-    /// Inside `forecast()`, so what's wanted is where it's heading.
-    pub forecast: bool,
+    pub wants: Wants,
 }
 
 /// Where a condition's names are looked up: the metrics there are, and for a
@@ -316,7 +341,7 @@ impl Reader<'_> {
                 written: whole,
                 bracketed: false,
                 picked: None,
-                forecast: false,
+                wants: Wants::Value,
             })?;
             expr.expr = Expr::Ident(metric.name.clone());
             return Ok(());
@@ -359,9 +384,9 @@ impl Reader<'_> {
         Some((self.names.find(&name)?.clone(), name.join("."), bracketed))
     }
 
-    /// Binds a metric written by itself or picked out with brackets, as a forecast's
-    /// starting point if it's in `forecast()`. False if it isn't a metric.
-    fn metric_argument(&mut self, expr: &mut IdedExpr, forecast: bool) -> Result<bool> {
+    /// Binds a metric written by itself or picked out with brackets, as what's
+    /// wanted of it. False if it isn't a metric.
+    fn metric_argument(&mut self, expr: &mut IdedExpr, wants: Wants) -> Result<bool> {
         let Some((metric, written, bracketed)) = self.metric_named(&expr.expr) else {
             return Ok(false);
         };
@@ -378,17 +403,13 @@ impl Reader<'_> {
                 parts_of(&fixed)
             );
         }
-        let bound = Expr::Ident(if forecast {
-            heading_name(&metric)
-        } else {
-            metric.name.clone()
-        });
+        let bound = Expr::Ident(wants.bound_as(&metric.name));
         self.use_metric(MetricUse {
             metric,
             written,
             bracketed,
             picked,
-            forecast,
+            wants,
         })?;
         match &mut expr.expr {
             Expr::Call(call) if bracketed => {
@@ -401,7 +422,7 @@ impl Reader<'_> {
     }
 
     fn call(&mut self, expr: &mut IdedExpr) -> Result<()> {
-        if self.metric_argument(expr, false)? {
+        if self.metric_argument(expr, Wants::Value)? {
             return Ok(());
         }
         let Expr::Call(call) = &mut expr.expr else {
@@ -414,9 +435,37 @@ impl Reader<'_> {
             );
             let usage = "forecast() takes a metric and how far ahead, like forecast(disk.usage, duration('4h'))";
             ensure!(call.args.len() == 2, "{usage}");
-            ensure!(self.metric_argument(&mut call.args[0], true)?, "{usage}");
+            ensure!(
+                self.metric_argument(&mut call.args[0], Wants::Forecast)?,
+                "{usage}"
+            );
             self.functions.insert(FORECAST.to_string());
             return self.read(&mut call.args[1]);
+        }
+        // What's asked of a metric that's a value of its own: the call becomes the
+        // value, bound for each series as the metric's reading is.
+        let asked = match call.func_name.as_str() {
+            FAILING => Some((
+                Wants::Failing,
+                "failing() takes a metric, like failing(check.up) or failing(check.up['www'])",
+            )),
+            AGE => Some((
+                Wants::Age,
+                "age() takes a metric, like age(updates.pending) > duration('2d')",
+            )),
+            _ => None,
+        };
+        if let (Some((wants, usage)), None) = (asked, &call.target) {
+            ensure!(
+                self.scope == Scope::Hosts,
+                "{}() is for a host's metrics, not a calculation",
+                call.func_name
+            );
+            ensure!(call.args.len() == 1, "{usage}");
+            let mut metric = call.args[0].clone();
+            ensure!(self.metric_argument(&mut metric, wants)?, "{usage}");
+            *expr = metric;
+            return Ok(());
         }
         if !is_operator(&call.func_name) {
             self.functions.insert(call.func_name.clone());
@@ -659,7 +708,7 @@ impl Condition {
         if !compares || call.target.is_some() || call.args.len() != 2 || self.uses.len() > 1 {
             return None;
         }
-        let used = self.uses.first().filter(|used| !used.forecast);
+        let used = self.uses.first().filter(|used| used.wants == Wants::Value);
         let watched = |expr: &IdedExpr| match (&expr.expr, used) {
             (Expr::Ident(name), Some(used)) if !used.bracketed && used.metric.name == *name => {
                 Some((Some(used.metric.name.clone()), None))
@@ -734,6 +783,22 @@ pub struct Inputs<'a> {
     pub value: Option<CelValue>,
     pub metrics: BTreeMap<String, Values<f64>>,
     pub headings: BTreeMap<String, Values<Heading>>,
+    /// Whether the host says it can't read each metric used in `failing()`.
+    pub failing: BTreeMap<String, Values<bool>>,
+    /// How long ago each metric used in `age()` was read, in seconds.
+    pub ages: BTreeMap<String, Values<f64>>,
+}
+
+/// Values bound as CEL has them: one, or a map of each series to its own.
+fn bound<T>(values: &Values<T>, one: impl Fn(&T) -> CelValue) -> CelValue {
+    match values {
+        Values::One(value) => one(value),
+        Values::Each(each) => each
+            .iter()
+            .map(|(series, value)| (series.clone(), one(value)))
+            .collect::<HashMap<String, CelValue>>()
+            .into(),
+    }
 }
 
 /// What conditions are worked out against.
@@ -759,27 +824,21 @@ impl Inputs<'_> {
         }
         for (name, values) in &self.metrics {
             let kind = kind_of(name);
-            let bound = match values {
-                Values::One(value) => bind_value(kind, *value),
-                Values::Each(each) => each
-                    .iter()
-                    .map(|(series, value)| (series.clone(), bind_value(kind, *value)))
-                    .collect::<HashMap<String, CelValue>>()
-                    .into(),
-            };
-            context.add_variable_from_value(name.clone(), bound);
+            let values = bound(values, |value| bind_value(kind, *value));
+            context.add_variable_from_value(Wants::Value.bound_as(name), values);
         }
         for (name, headings) in &self.headings {
             let kind = kind_of(name);
-            let bound = match headings {
-                Values::One(heading) => heading_value(kind, *heading),
-                Values::Each(each) => each
-                    .iter()
-                    .map(|(series, heading)| (series.clone(), heading_value(kind, *heading)))
-                    .collect::<HashMap<String, CelValue>>()
-                    .into(),
-            };
-            context.add_variable_from_value(format!("forecast:{name}"), bound);
+            let headings = bound(headings, |heading| heading_value(kind, *heading));
+            context.add_variable_from_value(Wants::Forecast.bound_as(name), headings);
+        }
+        for (name, failing) in &self.failing {
+            let failing = bound(failing, |failing| CelValue::Bool(*failing));
+            context.add_variable_from_value(Wants::Failing.bound_as(name), failing);
+        }
+        for (name, ages) in &self.ages {
+            let ages = bound(ages, |secs| duration(*secs));
+            context.add_variable_from_value(Wants::Age.bound_as(name), ages);
         }
         Bindings(context)
     }
@@ -936,18 +995,24 @@ impl Conditions {
         self.uses().next()
     }
 
-    /// The metrics whose newest readings are needed.
+    /// The metrics whose newest readings are needed: those whose readings are
+    /// used, how long ago they were, and for `failing()`, which series there are.
     pub fn read_metrics(&self) -> BTreeMap<String, Arc<Metric>> {
         self.uses()
-            .filter(|used| !used.forecast)
+            .filter(|used| used.wants != Wants::Forecast)
             .map(|used| (used.metric.name.clone(), used.metric.clone()))
             .collect()
     }
 
     /// The metrics whose forecasts are needed.
     pub fn forecast_metrics(&self) -> BTreeMap<String, Arc<Metric>> {
+        self.wanted(Wants::Forecast)
+    }
+
+    /// The metrics used for what's asked of them, by name.
+    pub fn wanted(&self, wants: Wants) -> BTreeMap<String, Arc<Metric>> {
         self.uses()
-            .filter(|used| used.forecast)
+            .filter(|used| used.wants == wants)
             .map(|used| (used.metric.name.clone(), used.metric.clone()))
             .collect()
     }
@@ -959,9 +1024,9 @@ impl Conditions {
         for used in self.uses() {
             let each = !used.bracketed && !used.metric.is_single();
             if each
-                && !fanned.iter().any(|seen| {
-                    seen.metric.name == used.metric.name && seen.forecast == used.forecast
-                })
+                && !fanned
+                    .iter()
+                    .any(|seen| seen.metric.name == used.metric.name && seen.wants == used.wants)
             {
                 fanned.push(used);
             }
@@ -1021,7 +1086,7 @@ impl Conditions {
             let both = uses.iter().any(|other| {
                 other.metric.name == used.metric.name
                     && other.bracketed != used.bracketed
-                    && other.forecast == used.forecast
+                    && other.wants == used.wants
             });
             ensure!(
                 !both,
@@ -1126,27 +1191,44 @@ impl Conditions {
             value: Some(bind_value(kind_of_unit(value_unit), sample)),
             metrics: BTreeMap::new(),
             headings: BTreeMap::new(),
+            failing: BTreeMap::new(),
+            ages: BTreeMap::new(),
         };
         for used in self.uses() {
             let name = used.metric.name.clone();
-            if used.forecast {
-                let heading = Heading {
-                    value: sample,
-                    slope_per_sec: 0.0,
-                };
-                let bound = match used.bracketed {
-                    true => {
-                        Values::Each(values(used).into_keys().map(|key| (key, heading)).collect())
-                    }
-                    false => Values::One(heading),
-                };
-                inputs.headings.insert(name, bound);
-            } else {
-                let bound = match used.bracketed {
-                    true => Values::Each(values(used)),
-                    false => Values::One(sample),
-                };
-                inputs.metrics.insert(name, bound);
+            let each = |value| match used.bracketed {
+                true => Values::Each(values(used).into_keys().map(|key| (key, value)).collect()),
+                false => Values::One(value),
+            };
+            match used.wants {
+                Wants::Value => {
+                    inputs.metrics.insert(name, each(sample));
+                }
+                Wants::Forecast => {
+                    let heading = Heading {
+                        value: sample,
+                        slope_per_sec: 0.0,
+                    };
+                    let bound = match used.bracketed {
+                        true => Values::Each(
+                            values(used).into_keys().map(|key| (key, heading)).collect(),
+                        ),
+                        false => Values::One(heading),
+                    };
+                    inputs.headings.insert(name, bound);
+                }
+                Wants::Failing => {
+                    let bound = match used.bracketed {
+                        true => {
+                            Values::Each(values(used).into_keys().map(|key| (key, false)).collect())
+                        }
+                        false => Values::One(false),
+                    };
+                    inputs.failing.insert(name, bound);
+                }
+                Wants::Age => {
+                    inputs.ages.insert(name, each(sample));
+                }
             }
         }
         inputs
@@ -1383,6 +1465,8 @@ mod tests {
                 .map(|(name, values)| (name.to_string(), values.clone()))
                 .collect(),
             headings: BTreeMap::new(),
+            failing: BTreeMap::new(),
+            ages: BTreeMap::new(),
         }
     }
 
@@ -1468,7 +1552,7 @@ mod tests {
         };
         assert!(filling.holds(&heading(3.0).bind_built_in()));
         assert!(!filling.holds(&heading(2.0).bind_built_in()));
-        assert!(filling.uses()[0].forecast);
+        assert_eq!(filling.uses()[0].wants, Wants::Forecast);
 
         let lag = hosts("forecast(clock.difference, duration('1h')) > duration('1m')").unwrap();
         let drifting = Inputs {
@@ -1482,6 +1566,72 @@ mod tests {
             ..inputs(&[])
         };
         assert!(lag.holds(&drifting.bind_built_in()));
+    }
+
+    #[test]
+    fn a_metric_can_be_asked_whether_it_is_failing_and_how_old_it_is() {
+        let broken = hosts("failing(check.up) && !failing(disk.usage['/'])").unwrap();
+        let wanted: Vec<(&str, Wants, bool)> = broken
+            .uses()
+            .iter()
+            .map(|used| (used.metric.name.as_str(), used.wants, used.bracketed))
+            .collect();
+        assert_eq!(
+            wanted,
+            [
+                ("check.up", Wants::Failing, false),
+                ("disk.usage", Wants::Failing, true)
+            ]
+        );
+        let said = |check: bool, disk: bool| Inputs {
+            failing: BTreeMap::from([
+                ("check.up".to_string(), Values::One(check)),
+                (
+                    "disk.usage".to_string(),
+                    Values::Each(BTreeMap::from([("/".to_string(), disk)])),
+                ),
+            ]),
+            ..inputs(&[])
+        };
+        assert!(broken.holds(&said(true, false).bind_built_in()));
+        assert!(!broken.holds(&said(true, true).bind_built_in()));
+        assert!(!broken.holds(&said(false, false).bind_built_in()));
+        assert_eq!(broken.threshold(), None);
+
+        let stale = hosts("age(updates.pending) > duration('1h')").unwrap();
+        assert_eq!(stale.uses()[0].wants, Wants::Age);
+        let read = |secs: f64| Inputs {
+            ages: BTreeMap::from([("updates.pending".to_string(), Values::One(secs))]),
+            ..inputs(&[])
+        };
+        assert!(stale.holds(&read(7200.0).bind_built_in()));
+        assert!(!stale.holds(&read(60.0).bind_built_in()));
+        assert_eq!(stale.threshold(), None);
+
+        // Each is checked, and works with its metric's reading beside it.
+        Conditions::compile(
+            None,
+            Some("failing(disk.usage) || age(disk.usage) > duration('1h') || disk.usage > 90"),
+            Scope::Hosts,
+            &Names::built_in(),
+        )
+        .unwrap()
+        .dry_run(&json!({}), Unit::Number)
+        .unwrap();
+        for (text, expected) in [
+            ("failing(1)", "failing() takes a metric"),
+            ("failing(check.up, check.up)", "failing() takes a metric"),
+            ("age()", "age() takes a metric"),
+            ("age(check.up) > 5", "a length of time"),
+            ("failing(check.up) > 1", "true or false"),
+        ] {
+            let said = error(text);
+            assert!(said.contains(expected), "{text}: {said}");
+        }
+        let calculated =
+            Condition::compile("failing(cpu.usage)", Scope::Calculation, &Names::built_in());
+        let said = format!("{:#}", calculated.unwrap_err());
+        assert!(said.contains("not a calculation"), "{said}");
     }
 
     #[test]

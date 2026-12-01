@@ -199,8 +199,8 @@ pub struct AlertRuleInput {
     #[serde(default, deserialize_with = "crate::text::optional")]
     pub critical: Option<String>,
     /// What an alert says, filled in like a custom webhook's body: `{{ hostname }}`,
-    /// `{{ series }}`, `{{ value }}` and the metrics the conditions use, such as
-    /// `{{ disk.usage }}`. Without it, the rule's name and the reading.
+    /// `{{ series }}`, `{{ value }}`, `{{ error }}` and the metrics the conditions
+    /// use, such as `{{ disk.usage }}`. Without it, the rule's name and the reading.
     #[serde(default, deserialize_with = "crate::text::optional")]
     pub summary: Option<String>,
     /// What an alert says as it clears, the same way.
@@ -351,7 +351,13 @@ pub struct SummaryValues {
     pub metrics: Vec<(String, Value)>,
     /// What a template's alert can show besides.
     pub template: Option<TemplateValues>,
+    /// What the host says is going wrong reading the series looked at, of the
+    /// first metric the conditions use that it says that of.
+    pub error: Option<String>,
 }
+
+/// What a summary calls what's going wrong.
+const ERROR: &str = "error";
 
 /// What a template's alert can show besides what any rule can.
 #[derive(Debug, Clone, PartialEq)]
@@ -394,6 +400,9 @@ impl SummaryValues {
         fields.insert("hostname".to_string(), json!(self.hostname));
         fields.insert("series".to_string(), json!(self.series));
         fields.insert("value".to_string(), json!(self.value));
+        // Nothing, rather than nothing at all, while nothing's going wrong.
+        let error = self.error.clone().unwrap_or_default();
+        fields.insert(ERROR.to_string(), json!(error));
         Value::Object(fields)
     }
 }
@@ -608,6 +617,7 @@ impl AlertRuleInput {
             value: Some("50%".to_string()),
             metrics,
             template: None,
+            error: Some("connection refused".to_string()),
         };
         // A template's alert can show any of its metrics, by either name, what it's
         // running for and its series' labels.
@@ -629,6 +639,14 @@ impl AlertRuleInput {
         }
         fill_summary(template, &example)?;
         Ok(())
+    }
+
+    /// Whether its summaries show what's going wrong, `{{ error }}`.
+    pub fn shows_error(&self) -> bool {
+        [&self.summary, &self.resolved_summary]
+            .into_iter()
+            .flatten()
+            .any(|text| summary_names(text).any(|name| name == ERROR))
     }
 
     /// What an alert says when it fires, or changes severity: the rule's summary,
@@ -1517,6 +1535,7 @@ mod tests {
                 ("cpu.load".to_string(), json!({ "5 minutes": "4.2" })),
             ],
             template: None,
+            error: None,
         }
     }
 

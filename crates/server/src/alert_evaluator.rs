@@ -23,7 +23,8 @@ use tracing::{error, info};
 use crate::actions::Actions;
 use crate::agent_configs::AgentConfigs;
 use crate::alert_conditions::{
-    Conditions, Heading, Inputs, MetricUse, Values, Variable, bind_value, facts_value, kind_of_unit,
+    Conditions, Heading, Inputs, MetricUse, Values, Variable, Wants, bind_value, facts_value,
+    kind_of_unit,
 };
 use crate::alerting::{
     Alert, AlertRule, AlertRuleInput, NewAlert, RULE_GONE_REASON, Severity, SeverityChange,
@@ -37,9 +38,10 @@ use crate::catalog::Catalog;
 use crate::facts::{FlatFacts, unflatten};
 use crate::metric_charts::format_value;
 use crate::metrics::{
-    Currency, INSTANCE_LABEL, Metric, Metrics, NewestReading, TimeRange, Trend, series_values,
+    Currency, INSTANCE_LABEL, Metric, Metrics, NewestReading, TimeRange, Trend, series_name,
+    series_values,
 };
-use crate::models::{Database, HeldLevel};
+use crate::models::{Database, HeldLevel, MetricError};
 use crate::presence::Presence;
 use crate::registration::{HostRecord, HostState, Registry};
 use crate::remote_checks::{FLEET_HOST_ID, FLEET_HOSTNAME};
@@ -352,6 +354,10 @@ struct Snapshot {
     readings: BTreeMap<String, BTreeMap<String, Vec<NewestReading>>>,
     /// For forecasts, the same way.
     trends: HashMap<TrendKey, Trends>,
+    /// What each host that's reporting says is going wrong reading what it still
+    /// reads, if a rule asks with `failing()` or shows it. A host that isn't
+    /// reporting isn't here, as what's going wrong there can't be told.
+    errors: HashMap<String, Vec<MetricError>>,
     /// Whether each host is online, and reporting if a rule asks. Reporting is none
     /// if it couldn't be read.
     online: HashMap<String, Seen>,
@@ -359,6 +365,31 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    /// What a host says is going wrong reading a metric, or nothing if that can't
+    /// be told.
+    fn errors_of(&self, host_id: &str, metric: &str) -> Option<Vec<&MetricError>> {
+        let errors = self.errors.get(host_id)?;
+        Some(
+            errors
+                .iter()
+                .filter(|error| error.metric == metric)
+                .collect(),
+        )
+    }
+
+    /// The series of a metric a host says it can't read that none of its readings
+    /// are of, by name, such as a check that has never worked, or the whole of a
+    /// collector that can't read anything.
+    fn failing_unread(&self, metric: &str, host_id: &str, read: &[NewestReading]) -> Vec<String> {
+        let read: Vec<String> = read.iter().map(|reading| clean(&reading.series)).collect();
+        self.errors_of(host_id, metric)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|error| !read.iter().any(|series| covers(error, series)))
+            .map(|error| clean(&series_name(error.series.iter().map(String::as_str))))
+            .collect()
+    }
+
     fn rule_applies(&self, rule: &AlertRule, host_id: &str) -> bool {
         let template_is_for = rule.template.as_ref().is_none_or(|template| {
             self.template_hosts
@@ -411,7 +442,7 @@ impl Snapshot {
         let mut reported = Reported::default();
         for used in fanned {
             // Each series reported, and whether it's one that's checked.
-            let series: Vec<(String, bool)> = if used.forecast {
+            let series: Vec<(String, bool)> = if used.wants == Wants::Forecast {
                 let key = (used.metric.name.clone(), rule.window());
                 let Some(trends) = self.trends.get(&key) else {
                     continue;
@@ -574,10 +605,24 @@ fn facts_for_conditions(
         .collect()
 }
 
+/// Whether an error is of a series, by its name as alerts have it: of the series,
+/// or of every series that starts with its own.
+fn covers(error: &MetricError, series: &str) -> bool {
+    let values = series_values(series);
+    error.series.len() <= values.len()
+        && error
+            .series
+            .iter()
+            .zip(&values)
+            .all(|(part, value)| clean(part) == *value)
+}
+
 /// What one host, or one of its series, gives a rule's conditions.
 struct Gathered {
     metrics: BTreeMap<String, Values<f64>>,
     headings: BTreeMap<String, Values<Heading>>,
+    failing: BTreeMap<String, Values<bool>>,
+    ages: BTreeMap<String, Values<f64>>,
     /// The newest reading among them, if there's any.
     newest: Option<Timestamp>,
     /// The first metric's reading, as alerts keep it.
@@ -586,6 +631,9 @@ struct Gathered {
     shown: Vec<(String, Value)>,
     /// What a template's alert's summaries can show besides.
     template: Option<TemplateValues>,
+    /// What the host says is going wrong reading the series looked at, of the
+    /// first metric the conditions use that it says that of.
+    error: Option<String>,
 }
 
 /// Where a forecast starts from now: the line through the past, carried on to now.
@@ -825,6 +873,20 @@ impl Evaluator {
             }
         }
 
+        // What hosts say is going wrong, only if a rule asks.
+        let asks_errors = host_rules().any(|rule| {
+            !conditions[&rule.id].wanted(Wants::Failing).is_empty() || rule.rule.shows_error()
+        });
+        let errors = match asks_errors {
+            true => {
+                let all = self.database.all_metric_errors().await?;
+                self.metrics
+                    .current_errors(&currency, all, &catalog)
+                    .await?
+            }
+            false => HashMap::new(),
+        };
+
         let forecasts: BTreeMap<TrendKey, Arc<Metric>> = host_rules()
             .flat_map(|rule| {
                 let window = rule.rule.window();
@@ -875,6 +937,7 @@ impl Evaluator {
             facts,
             readings,
             trends: self.trends.clone(),
+            errors,
             online,
             reporting,
         })
@@ -1297,21 +1360,29 @@ impl Evaluator {
         }
         let is_online = online.is_none_or(|seen| seen.yes);
         let is_reporting = reporting.is_none_or(|seen| seen.yes);
+        // What changes with no new reading, so it's worked out on every pass.
+        let asks_failing = !conditions.wanted(Wants::Failing).is_empty();
+        let changes_unread = asks_failing || !conditions.wanted(Wants::Age).is_empty();
 
         let fanned = conditions.series_sources();
         let mut series: Vec<String> = Vec::new();
         for used in &fanned {
-            let names: Vec<String> = if used.forecast {
+            let names: Vec<String> = if used.wants == Wants::Forecast {
                 snapshot
                     .trusted_trends(&rule.rule, &used.metric.name, &host.id)
                     .iter()
                     .map(|trend| clean(&trend.series))
                     .collect()
             } else {
-                self.readings_of(snapshot, &used.metric, &host.id)
+                let readings = self.readings_of(snapshot, &used.metric, &host.id);
+                let mut names: Vec<String> = readings
                     .iter()
                     .map(|reading| clean(&reading.series))
-                    .collect()
+                    .collect();
+                if used.wants == Wants::Failing {
+                    names.extend(snapshot.failing_unread(&used.metric.name, &host.id, readings));
+                }
+                names
             };
             for name in names {
                 if !series.contains(&name) {
@@ -1321,6 +1392,19 @@ impl Evaluator {
         }
         if fanned.is_empty() {
             series.push(String::new());
+        }
+        // An alert on what's going wrong is checked until it's over, though nothing
+        // names its series any more.
+        if asks_failing {
+            for key in open
+                .keys()
+                .filter(|key| key.rule_id == rule.id && key.host_id == host.id)
+            {
+                let name = key.series.clone().unwrap_or_default();
+                if !series.contains(&name) {
+                    series.push(name);
+                }
+            }
         }
         // Only the databases discovery picks, for a rule that's for some of them.
         if let Some(picked) = snapshot.picked.get(&rule.id) {
@@ -1343,7 +1427,7 @@ impl Evaluator {
             .unwrap_or(CelValue::Null);
         let described = conditions
             .primary()
-            .filter(|primary| !primary.bracketed && !primary.forecast)
+            .filter(|primary| !primary.bracketed && primary.wants == Wants::Value)
             .and_then(|primary| primary.metric.states);
         // The states the host last said, read once and only if an alert needs
         // their words.
@@ -1364,7 +1448,7 @@ impl Evaluator {
             let tracker = self.trackers.entry(key.clone()).or_default();
             if let Some(newest) = gathered.newest {
                 let stamp = (newest, is_online, is_reporting);
-                if tracker.last_stamp == Some(stamp) {
+                if tracker.last_stamp == Some(stamp) && !changes_unread {
                     continue;
                 }
                 tracker.last_stamp = Some(stamp);
@@ -1379,6 +1463,8 @@ impl Evaluator {
                 value: None,
                 metrics: gathered.metrics.clone(),
                 headings: gathered.headings.clone(),
+                failing: gathered.failing.clone(),
+                ages: gathered.ages.clone(),
             };
             let levels = holds(conditions, &inputs_with(is_online, is_reporting));
             // A problem that's there because the host went offline or stopped
@@ -1426,6 +1512,7 @@ impl Evaluator {
                     .map(|(primary, value)| conditions.format(&primary.metric, value)),
                 metrics: gathered.shown.clone(),
                 template: gathered.template.take(),
+                error: gathered.error.clone(),
             };
             // Said in the collector's own words where it has them, such as a
             // service that's failed, as the alert starts, while it lasts, and as
@@ -1510,19 +1597,22 @@ impl Evaluator {
         let mut gathered = Gathered {
             metrics: BTreeMap::new(),
             headings: BTreeMap::new(),
+            failing: BTreeMap::new(),
+            ages: BTreeMap::new(),
             newest: None,
             value: None,
             shown: Vec::new(),
             template: None,
+            error: None,
         };
-        let mut seen: Vec<(&str, bool)> = Vec::new();
+        let mut seen: Vec<(&str, Wants)> = Vec::new();
         for used in conditions.uses() {
             let metric = &used.metric;
             let name = &metric.name;
-            if seen.contains(&(name.as_str(), used.forecast)) {
+            if seen.contains(&(name.as_str(), used.wants)) {
                 continue;
             }
-            seen.push((name, used.forecast));
+            seen.push((name, used.wants));
             // A metric with one series has it whatever the series looked at is, and
             // one with a series for each disk or such has the one looked at, or for
             // a template's with fewer labels, the one that goes with it.
@@ -1530,10 +1620,34 @@ impl Evaluator {
             let wanted = |name: &str| metric.is_single() || clean(name) == looked_at;
             let first = gathered.value.is_none()
                 && gathered.metrics.is_empty()
-                && gathered.headings.is_empty();
+                && gathered.headings.is_empty()
+                && gathered.failing.is_empty()
+                && gathered.ages.is_empty();
             let is_shown =
                 |gathered: &Gathered| gathered.shown.iter().any(|(shown, _)| shown == name);
-            if used.forecast {
+            if used.wants == Wants::Failing {
+                // Whether the host says it can't read the series, which needs no
+                // reading of it, as one that has never worked has none.
+                let errors = snapshot.errors_of(host_id, name)?;
+                let failing = |series: &str| errors.iter().any(|error| covers(error, series));
+                let bound = if used.bracketed {
+                    let readings = self.readings_of(snapshot, metric, host_id);
+                    let mut each: BTreeMap<String, bool> = readings
+                        .iter()
+                        .map(|reading| clean(&reading.series))
+                        .map(|series| (series.clone(), failing(&series)))
+                        .collect();
+                    for unread in snapshot.failing_unread(name, host_id, readings) {
+                        each.insert(unread, true);
+                    }
+                    Values::Each(each)
+                } else {
+                    Values::One(failing(&looked_at))
+                };
+                gathered.failing.insert(name.clone(), bound);
+                continue;
+            }
+            if used.wants == Wants::Forecast {
                 let trends = snapshot.trusted_trends(&rule.rule, name, host_id);
                 let newest = trends.iter().map(|trend| trend.time).max()?;
                 gathered.newest = gathered.newest.max(Some(newest));
@@ -1576,6 +1690,7 @@ impl Evaluator {
             }
             let readings = self.readings_of(snapshot, metric, host_id);
             let newest = readings.iter().map(|reading| reading.time).max()?;
+            let age = |time: Timestamp| (snapshot.now - time).as_seconds_f64().max(0.0);
             if used.bracketed {
                 let each: BTreeMap<String, f64> = readings
                     .iter()
@@ -1592,7 +1707,18 @@ impl Evaluator {
                 gathered
                     .shown
                     .push((name.clone(), shown_each(conditions, metric, &each)));
-                gathered.metrics.insert(name.clone(), Values::Each(each));
+                match used.wants {
+                    Wants::Age => {
+                        let ages = readings
+                            .iter()
+                            .map(|reading| (clean(&reading.series), age(reading.time)))
+                            .collect();
+                        gathered.ages.insert(name.clone(), Values::Each(ages));
+                    }
+                    _ => {
+                        gathered.metrics.insert(name.clone(), Values::Each(each));
+                    }
+                }
             } else {
                 let reading = readings.iter().find(|reading| wanted(&reading.series))?;
                 gathered.newest = gathered.newest.max(Some(reading.time));
@@ -1604,11 +1730,29 @@ impl Evaluator {
                     name.clone(),
                     json!(conditions.format(metric, reading.value)),
                 ));
-                gathered
-                    .metrics
-                    .insert(name.clone(), Values::One(reading.value));
+                match used.wants {
+                    Wants::Age => {
+                        let age = Values::One(age(reading.time));
+                        gathered.ages.insert(name.clone(), age);
+                    }
+                    _ => {
+                        gathered
+                            .metrics
+                            .insert(name.clone(), Values::One(reading.value));
+                    }
+                }
             }
         }
+        gathered.error = conditions.uses().find_map(|used| {
+            let looked_at = match (used.bracketed, &used.picked) {
+                (false, _) => conditions.series_of(&used.metric, series),
+                (true, Some(picked)) => picked.clone(),
+                (true, None) => return None,
+            };
+            let errors = snapshot.errors_of(host_id, &used.metric.name)?;
+            let error = errors.into_iter().find(|error| covers(error, &looked_at))?;
+            Some(error.message.clone())
+        });
         gathered.template = rule
             .template_key()
             .map(|key| self.template_values(rule, conditions, key, host_id, series, snapshot));
@@ -1746,6 +1890,8 @@ impl Evaluator {
                 value: Some(bind_value(kind_of_unit(unit), *value)),
                 metrics: BTreeMap::new(),
                 headings: BTreeMap::new(),
+                failing: BTreeMap::new(),
+                ages: BTreeMap::new(),
             };
             let levels = holds(conditions, &inputs);
             let tracker = self.trackers.entry(key.clone()).or_default();
@@ -1768,6 +1914,7 @@ impl Evaluator {
                 value: Some(format_value(unit, *value)),
                 metrics: Vec::new(),
                 template: None,
+                error: None,
             };
             let summary = match change {
                 Some(Change::Resolve) => rule

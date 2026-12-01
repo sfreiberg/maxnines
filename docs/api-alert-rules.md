@@ -5,7 +5,7 @@
 | `name` | Required. No two rules can have the same name, ignoring case, or saving gives `422` |
 | `warning` | When it's a warning: a [condition](alerts.md#conditions) in CEL, such as `disk.usage > 80`. A rule needs `warning`, `critical` or both |
 | `critical` | When it's critical, the same way. With both, one alert covers both, at the worse of the two, as in [warning, then critical](alerts.md#warning-then-critical) |
-| `summary` | What alerts say, filled in like a [custom webhook's body](notifications.md#custom-webhooks): `{{ hostname }}`, `{{ series }}`, `{{ value }}` and the metrics the conditions use, such as `{{ disk.usage }}`, each written in its unit. Without it, the rule's name, the host and the reading |
+| `summary` | What alerts say, filled in like a [custom webhook's body](notifications.md#custom-webhooks): `{{ hostname }}`, `{{ series }}`, `{{ value }}`, `{{ error }}`, what the host says is going wrong reading the series, and the metrics the conditions use, such as `{{ disk.usage }}`, each written in its unit. Without it, the rule's name, the host and the reading |
 | `resolved_summary` | What alerts say as they clear, the same way |
 | `for_secs` | Required. How long a problem lasts before firing. The alert resolves as soon as the problem is gone |
 | `applies_to` | A CEL expression over facts limiting which hosts this covers, such as `facts.os.family == "linux"` |
@@ -127,7 +127,8 @@ calculation's lines, it would have alerted on, the most first, with how many tim
 would have started as a warning and how many it would have started critical or become
 it. `tried` is how many had anything stored to try it on. It's worked out on each
 `step_minutes` of what's stored, so something shorter may not show, `forecast()` is
-drawn through those steps, and hosts are taken to have been `online` and `reporting`,
+drawn through those steps, `age()` is from the last step with a reading, and hosts are
+taken to have been `online` and `reporting`, with nothing going wrong for `failing()`,
 which `notes` say when they apply. It tries at most 100 hosts.
 
 ```sh

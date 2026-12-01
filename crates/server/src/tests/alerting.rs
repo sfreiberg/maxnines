@@ -2936,6 +2936,199 @@ async fn an_offline_hosts_metric_rules_wait_for_it_to_come_back() {
     assert!(test.open().await.is_empty());
 }
 
+// ---- what a host says is going wrong, and how long ago it read something
+
+impl Harness {
+    /// Says what's going wrong reading `metric` on the host now, of each series in
+    /// `series`, in place of what was.
+    async fn set_errors(&self, metric: &str, series: &[&[&str]], message: &str) {
+        use crate::models::{MetricError, MetricErrorChanges};
+        let kept = self.database().metric_errors(&self.id()).await.unwrap();
+        let now: Vec<MetricError> = series
+            .iter()
+            .map(|parts| MetricError {
+                metric: metric.to_string(),
+                series: parts.iter().map(|part| part.to_string()).collect(),
+                message: message.to_string(),
+                since: self.now,
+            })
+            .collect();
+        let changes = MetricErrorChanges {
+            started: now,
+            changed: Vec::new(),
+            ended: kept
+                .into_iter()
+                .map(|error| (error.metric, error.series))
+                .collect(),
+        };
+        self.database()
+            .apply_metric_errors(&self.id(), &changes)
+            .await
+            .unwrap();
+    }
+
+    /// Checks rules `offset` after [`Self::now`], with the disks `/` and `/data`
+    /// read then, and something read for the host as a whole, so it's reporting.
+    async fn disks(&mut self, offset: TimeDelta) {
+        let time = self.now + offset;
+        let disks = vec![
+            self.reading("/", time, 40.0),
+            self.reading("/data", time, 50.0),
+        ];
+        self.script.set_metric("disk.usage", disks);
+        self.cpu(offset, 10.0).await;
+    }
+}
+
+fn failing_disk_rule() -> AlertRuleInput {
+    AlertRuleInput {
+        summary: Some("{{ series }} can't be read: {{ error }}".to_string()),
+        resolved_summary: Some("{{ series }} can be read again".to_string()),
+        ..AlertRuleInput::with_conditions("Disk unreadable", None, Some("failing(disk.usage)"))
+    }
+}
+
+#[tokio::test]
+async fn a_metric_its_host_says_it_cannot_read_alerts_for_each_series() {
+    let mut test = Harness::start().await;
+    test.database()
+        .create_alert_rule(&failing_disk_rule())
+        .await
+        .unwrap();
+    test.disks(TimeDelta::zero()).await;
+    assert!(test.open().await.is_empty());
+
+    // Only the series it's said of, and the error is said.
+    test.set_errors("disk.usage", &[&["/data"]], "permission denied")
+        .await;
+    test.disks(MINUTE).await;
+    let open = test.open().await;
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].series.as_deref(), Some("/data"));
+    assert_eq!(open[0].summary, "/data can't be read: permission denied");
+
+    // One said of the metric as a whole is of every series, and one of a series
+    // nothing has been read of yet, such as a disk that never could be, is its own.
+    test.set_errors("disk.usage", &[&[], &["/mnt"]], "no such file")
+        .await;
+    test.disks(MINUTE * 2).await;
+    let mut open: Vec<Option<String>> = test.open().await.into_iter().map(|a| a.series).collect();
+    open.sort();
+    let series = |names: &[&str]| -> Vec<Option<String>> {
+        names.iter().map(|name| Some(name.to_string())).collect()
+    };
+    assert_eq!(open, series(&["/", "/data", "/mnt"]));
+
+    // Once nothing's going wrong, each ends, the one nothing names any more too.
+    test.set_errors("disk.usage", &[], "").await;
+    test.disks(MINUTE * 3).await;
+    assert!(test.open().await.is_empty());
+    let mut resolved: Vec<String> = test
+        .resolved()
+        .await
+        .into_iter()
+        .filter_map(|alert| alert.resolved_summary)
+        .collect();
+    resolved.sort();
+    assert_eq!(
+        resolved,
+        [
+            "/ can be read again",
+            "/data can be read again",
+            "/mnt can be read again"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn what_a_host_says_is_going_wrong_waits_while_it_is_offline() {
+    let mut test = Harness::start().await;
+    test.database()
+        .create_alert_rule(&failing_disk_rule())
+        .await
+        .unwrap();
+    test.set_errors("disk.usage", &[&["/data"]], "permission denied")
+        .await;
+    test.disks(TimeDelta::zero()).await;
+    assert_eq!(test.open().await.len(), 1);
+
+    // What's going wrong there can't be told, so the alert stays as it was.
+    test.go_offline().await;
+    test.set_errors("disk.usage", &[], "").await;
+    test.evaluate(MINUTE).await;
+    assert_eq!(test.open().await.len(), 1);
+}
+
+/// Nothing says an error is over for what the host no longer reads, so what's
+/// said of a check it's no longer told to run doesn't alert.
+#[tokio::test]
+async fn an_error_on_what_the_host_no_longer_reads_does_not_alert() {
+    let mut test = Harness::start().await;
+    let checks = RuleInput {
+        name: "checks".to_string(),
+        priority: 100,
+        applies_to: Some("true".to_string()),
+        operating_systems: Vec::new(),
+        enabled: true,
+        settings: json!({ "collectors": { "checks": { "checks": [
+            { "name": "site", "kind": "tcp", "target": "localhost:80" },
+        ] } } }),
+    };
+    test.database().create_rule(&checks).await.unwrap();
+    test.server.state.config_changed();
+    let rule = AlertRuleInput::with_conditions("Check broken", None, Some("failing(check.up)"));
+    test.database().create_alert_rule(&rule).await.unwrap();
+
+    test.set_errors("check.up", &[&["site"], &["old"]], "no route to host")
+        .await;
+    test.cpu(TimeDelta::zero(), 10.0).await;
+    let open = test.open().await;
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].series.as_deref(), Some("site"));
+}
+
+#[tokio::test]
+async fn an_error_shows_in_any_rules_summary() {
+    let mut test = Harness::start().await;
+    let rule = AlertRuleInput {
+        summary: Some("{{ series }} is {{ disk.usage }}{{ error }}".to_string()),
+        ..AlertRuleInput::with_conditions("Disk", None, Some("disk.usage > 45"))
+    };
+    test.database().create_alert_rule(&rule).await.unwrap();
+    test.set_errors("disk.usage", &[&["/data"]], ", and it's going bad")
+        .await;
+    test.disks(TimeDelta::zero()).await;
+    let open = test.open().await;
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].summary, "/data is 50%, and it's going bad");
+}
+
+#[tokio::test]
+async fn a_metric_not_read_for_too_long_alerts_while_its_host_reports() {
+    let mut test = Harness::start().await;
+    let rule = AlertRuleInput::with_conditions(
+        "Updates not checked",
+        None,
+        Some("age(updates.pending) > duration('1h')"),
+    );
+    test.database().create_alert_rule(&rule).await.unwrap();
+    let checked = |test: &Harness, at: TimeDelta| vec![test.reading("", test.now + at, 3.0)];
+    test.script
+        .set_metric("updates.pending", checked(&test, -MINUTE * 50));
+    test.cpu(TimeDelta::zero(), 10.0).await;
+    assert!(test.open().await.is_empty());
+
+    // Nothing new is read of it, and the host carries on reporting.
+    test.cpu(MINUTE * 11, 10.0).await;
+    let open = test.open().await;
+    assert_eq!(open.len(), 1, "{open:?}");
+
+    test.script
+        .set_metric("updates.pending", checked(&test, MINUTE * 12));
+    test.cpu(MINUTE * 12, 10.0).await;
+    assert!(test.open().await.is_empty());
+}
+
 #[tokio::test]
 async fn an_offline_agent_is_left_to_the_offline_rule() {
     let mut test = Harness::start().await;
