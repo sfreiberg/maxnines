@@ -185,14 +185,6 @@ pub fn facts_of(facts: &Value) -> CelValue {
 /// One that isn't CEL is left out, as saving a template refuses it.
 pub fn read_values(template: &Template) -> Vec<(String, WorkedOut)> {
     let stored_as = |key: &str| format!("{}.{key}", template.key);
-    // In order of name, so a description is the same each time it's made.
-    let named = |value: &str| -> Option<BTreeSet<String>> {
-        let expr = compiled(value)?;
-        let references = expr.references();
-        let names = references.variables().into_iter();
-        let inputs = names.filter(|name| *name != FACTS);
-        Some(inputs.map(str::to_string).collect())
-    };
     let mut all = Vec::new();
     let blocks = template
         .queries
@@ -204,7 +196,7 @@ pub fn read_values(template: &Template) -> Vec<(String, WorkedOut)> {
             let Some(value) = &metric.value else {
                 continue;
             };
-            let Some(names) = named(value) else {
+            let Some(names) = inputs_named(value) else {
                 continue;
             };
             let inputs = names.into_iter().map(|name| {
@@ -226,6 +218,17 @@ pub fn read_values(template: &Template) -> Vec<(String, WorkedOut)> {
         }
     }
     all
+}
+
+/// What a `value`'s CEL calls the inputs it reads, which is every name in it but
+/// the host's facts, in order of name, so a description is the same each time it's
+/// made. Nothing if it isn't CEL.
+pub fn inputs_named(value: &str) -> Option<BTreeSet<String>> {
+    let expr = compiled(value)?;
+    let references = expr.references();
+    let names = references.variables().into_iter();
+    let inputs = names.filter(|name| *name != FACTS);
+    Some(inputs.map(str::to_string).collect())
 }
 
 /// A metric's value from a row's numbers and the host's facts, as CEL, or nothing if

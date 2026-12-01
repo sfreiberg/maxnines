@@ -4228,7 +4228,12 @@ async fn the_metrics_api_lists_what_can_be_asked_for() {
 
     let catalog = json_body(&response);
     let catalog = catalog.as_array().unwrap();
-    assert_eq!(catalog.len(), crate::metrics::built_in().len());
+    // Everything but what's only there for others to be worked out from.
+    let built_in = crate::metrics::built_in().iter();
+    let listed = built_in.filter(|metric| !metric.is_hidden());
+    assert_eq!(catalog.len(), listed.count());
+    let named = |name: &str| catalog.iter().any(|metric| metric["name"] == name);
+    assert!(named("disk.busy") && !named("disk._busy_secs"));
     // What's only described by what reads it is listed with the rest, text too.
     let model = catalog
         .iter()

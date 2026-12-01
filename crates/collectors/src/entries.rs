@@ -507,6 +507,8 @@ pub mod testing {
             }
             let counted = matches!(description.unit, Unit::Number | Unit::Bytes | Unit::Seconds);
             assert!(counted || !description.total, "{name}");
+            // What's worked out when it's read is a value at a time, from totals.
+            assert!(description.is_sent() || !description.total, "{name}");
             // The item one is read by is the first part of its series.
             assert!(
                 !description.per_item || !description.labels.is_empty(),

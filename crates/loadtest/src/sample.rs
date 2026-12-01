@@ -64,11 +64,25 @@ pub struct Readings {
     interrupts: u64,
     /// Pages swapped in and out.
     swapped: (u64, u64),
-    disk_bytes: Vec<(u64, u64)>,
+    disks: Vec<DiskTotals>,
     network_bytes: Vec<(u64, u64)>,
     used_memory_percent: f64,
     used_disk_percent: f64,
     booted_at: DateTime<Utc>,
+}
+
+/// A disk's running totals, as an agent sends them: bytes, operations, and the
+/// seconds spent reading, writing, busy and queued.
+#[derive(Debug, Clone, Copy, Default)]
+struct DiskTotals {
+    read: u64,
+    written: u64,
+    reads: u64,
+    writes: u64,
+    read_secs: f64,
+    write_secs: f64,
+    busy_secs: f64,
+    queued_secs: f64,
 }
 
 fn percent_near(value: f64, spread: f64) -> f64 {
@@ -112,7 +126,7 @@ impl Readings {
             context_switches: random_range(0..1_000_000_000),
             interrupts: random_range(0..1_000_000_000),
             swapped: (0, 0),
-            disk_bytes: vec![(0, 0); shape.disks],
+            disks: vec![DiskTotals::default(); shape.disks],
             network_bytes: vec![(0, 0); shape.interfaces],
             used_memory_percent: random_range(20.0..80.0),
             used_disk_percent: random_range(20.0..80.0),
@@ -232,9 +246,17 @@ impl Readings {
         let used = (total as f64 * self.used_disk_percent / 100.0) as u64;
         let inodes_total = 30_000_000.0;
         let mut entries = Vec::new();
-        for (index, (read, written)) in self.disk_bytes.iter_mut().enumerate() {
-            *read += random_range(0..50_000_000);
-            *written += random_range(0..50_000_000);
+        for (index, disk) in self.disks.iter_mut().enumerate() {
+            disk.read += random_range(0..50_000_000);
+            disk.written += random_range(0..50_000_000);
+            let (reads, writes) = (random_range(0..7_500), random_range(0..7_500));
+            disk.reads += reads;
+            disk.writes += writes;
+            disk.read_secs += reads as f64 * random_range(0.0001..0.01);
+            disk.write_secs += writes as f64 * random_range(0.0001..0.01);
+            // Up to 40% of the time between two readings, and two at a time.
+            disk.busy_secs += random_range(0.0..6.0);
+            disk.queued_secs += random_range(0.0..30.0);
             let mount_point = match index {
                 0 => "/".to_string(),
                 other => format!("/data{other}"),
@@ -247,14 +269,14 @@ impl Readings {
                 ("disk.total", whole(total)),
                 ("disk.used", whole(used)),
                 ("disk.available", whole(total - used)),
-                ("disk.read", whole(*read)),
-                ("disk.written", whole(*written)),
-                ("disk.busy", float(random_range(0.0..40.0))),
-                ("disk.read_ops", float(random_range(0.0..500.0))),
-                ("disk.write_ops", float(random_range(0.0..500.0))),
-                ("disk.read_latency", float(random_range(0.0001..0.01))),
-                ("disk.write_latency", float(random_range(0.0001..0.01))),
-                ("disk.queue", float(random_range(0.0..2.0))),
+                ("disk.read", whole(disk.read)),
+                ("disk.written", whole(disk.written)),
+                ("disk.read_ops", whole(disk.reads)),
+                ("disk.write_ops", whole(disk.writes)),
+                ("disk._read_secs", float(disk.read_secs)),
+                ("disk._write_secs", float(disk.write_secs)),
+                ("disk._busy_secs", float(disk.busy_secs)),
+                ("disk._queued_secs", float(disk.queued_secs)),
                 ("disk.device", text(&device)),
                 ("disk.file_system", text("ext4")),
                 ("disk.kind", text("SSD")),

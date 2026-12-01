@@ -123,6 +123,16 @@ pub struct Description {
     /// and where the word for each one's state is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub states: Option<States>,
+    /// For a metric that's never sent, the CEL that works it out from others of
+    /// its collector each time it's read, as a template's `value` does: such as
+    /// `rate(_busy_secs) * 100`. Each name in it is another metric under the same
+    /// prefix, and a running total among them is what it changed by since the
+    /// reading before, so `rate(x)` is that each second. The server works it out,
+    /// as agents have no CEL, and a sum that changes is then right for all the
+    /// time there is. A metric whose name's last part starts with `_` is only
+    /// there to work others out, so nothing lists it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<&'static str>,
 }
 
 impl Description {
@@ -143,6 +153,7 @@ impl Description {
             },
             series: &[],
             states: None,
+            value: None,
         }
     }
 
@@ -200,6 +211,19 @@ impl Description {
     pub const fn states(mut self, noun: &'static str, metric: &'static str) -> Self {
         self.states = Some(States { noun, metric });
         self
+    }
+
+    /// As worked out from others of its collector's metrics each time it's read,
+    /// by this CEL, rather than sent.
+    pub const fn value(mut self, cel: &'static str) -> Self {
+        self.value = Some(cel);
+        self
+    }
+
+    /// Whether its collector sends it, which it doesn't for one worked out when
+    /// it's read.
+    pub const fn is_sent(&self) -> bool {
+        self.value.is_none()
     }
 }
 
@@ -289,6 +313,20 @@ mod tests {
         assert!(TABLE[0].series.is_empty());
         let running = flag.states("Check", "check.state").states.unwrap();
         assert_eq!((running.noun, running.metric), ("Check", "check.state"));
+    }
+
+    #[test]
+    fn a_metric_worked_out_when_read_is_never_sent() {
+        let busy = Description::new("disk.busy", "Disk busy", Unit::Percent)
+            .labels(&["mount"])
+            .value("rate(_busy_secs) * 100");
+        assert_eq!(busy.value, Some("rate(_busy_secs) * 100"));
+        assert!(!busy.is_sent());
+        assert!(TABLE.iter().all(Description::is_sent));
+        assert_eq!(
+            serde_json::to_value(busy).unwrap()["value"],
+            "rate(_busy_secs) * 100"
+        );
     }
 
     #[test]

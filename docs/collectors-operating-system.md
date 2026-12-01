@@ -114,7 +114,7 @@ Each metric has a series for each disk, named by its mount point, such as `/` or
 | `disk.write_ops` | A second | Each disk | Writes |
 | `disk.read_latency` | Seconds | Each disk | How long each read took, on average |
 | `disk.write_latency` | Seconds | Each disk | How long each write took, on average |
-| `disk.queue` | Number | Each disk | How many operations were waiting or under way, on average. Linux and Windows |
+| `disk.queue` | Number | Each disk | How many operations were waiting or under way, on average |
 | `disk.device` | Text | Each disk | The device it's on, as the system names it |
 | `disk.file_system` | Text | Each disk | The kind of file system on it |
 | `disk.kind` | Text | Each disk | Whether it's an SSD or a hard disk, where the system says |
@@ -123,9 +123,24 @@ Each metric has a series for each disk, named by its mount point, such as `/` or
 
 The operations, latency, busy time and queue length show how hard a disk is working,
 which bytes alone can't: a disk doing small random reads is flat out long before it
-moves many bytes. On Linux and macOS they're worked out from one sample to the next,
-so they start with the second. On a Mac each volume reports its whole physical disk.
-FreeBSD doesn't report them yet.
+moves many bytes. The agent sends the running totals each system keeps for a disk,
+and the server works these out from the change between two readings whenever they're
+read, as it does for every other total, so a chart or alert of one starts with a
+host's second reading. Alongside the counts of reads and writes, it keeps four totals
+it only works the others out from, which aren't listed anywhere: `disk._read_secs`
+and `disk._write_secs`, the time each read and write took, added up,
+`disk._busy_secs`, the time anything was under way, and `disk._queued_secs`, the time
+each operation spent waiting or under way, added up.
+
+- **Linux** keeps every one of these totals.
+- **Windows** keeps idle time rather than busy time, so busy is the time on the
+  disk's own clock less its idle time. It has no queued time of its own, so that's
+  the read and write time added up, which is how Windows works out its own average
+  queue length.
+- **macOS** keeps no busy or idle time, so `disk.busy` isn't reported there, and its
+  queue length is worked out from the read and write time as on Windows. Each volume
+  reports its whole physical disk.
+- **FreeBSD** doesn't report any of these yet.
 
 A disk that runs out of inodes can't take new files however much space it has left.
 

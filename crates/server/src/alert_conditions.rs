@@ -1472,7 +1472,11 @@ mod tests {
 
     #[test]
     fn every_metric_can_be_written_by_its_name() {
-        for metric in metrics::built_in() {
+        // What's only there for others to be worked out from can't be named.
+        let listed = metrics::built_in()
+            .iter()
+            .filter(|metric| !metric.is_hidden());
+        for metric in listed {
             let condition = hosts(&format!("{} == 1", metric.name))
                 .unwrap_or_else(|error| panic!("{}: {error:#}", metric.name));
             assert_eq!(condition.uses()[0].metric.name, metric.name);

@@ -11,7 +11,7 @@ use maxnines_protocol::entries::Entry;
 use sysinfo::{Disk, Disks, InterfaceOperationalState, Networks, System};
 use systemstat::Platform;
 
-use crate::disk_activity::{Activity, DiskActivity};
+use crate::disk_activity::{self, Totals};
 use crate::entries::{Entries, share};
 use crate::file_systems;
 use crate::interface_drops;
@@ -371,7 +371,6 @@ const MEMORY_KINDS: [(&str, Used); 13] = [
 struct FileSystems {
     disks: Disks,
     mount_points: Option<Vec<String>>,
-    activity: DiskActivity,
 }
 
 impl FileSystems {
@@ -379,7 +378,6 @@ impl FileSystems {
         Ok(Self {
             disks: Disks::new_with_refreshed_list()?,
             mount_points,
-            activity: DiskActivity::new(),
         })
     }
 
@@ -404,7 +402,7 @@ impl FileSystems {
                 |disk| file_systems::shared_space(disk),
             ),
         };
-        let activity = self.activity.measure(&disks);
+        let activity = disk_activity::totals(&disks);
         disks
             .into_iter()
             .map(|disk| {
@@ -451,8 +449,8 @@ struct DiskReading {
     written: u64,
     /// How many inodes it has, and how many are used, where it has them.
     inodes: Option<(u64, u64)>,
-    /// What it did since the last look, from the second look on, where it's measured.
-    activity: Option<Activity>,
+    /// How hard it's worked, as running totals, where the system keeps them.
+    activity: Option<Totals>,
 }
 
 /// How full and busy each disk is, read on the blocking pool.
@@ -490,30 +488,36 @@ fn disk_entries(disks: &[DiskReading], time: DateTime<Utc>) -> Vec<Entry> {
         entries.count("disk.available", &series, Some(disk.available));
         entries.count("disk.read", &series, Some(disk.read));
         entries.count("disk.written", &series, Some(disk.written));
-        let activity = disk.activity;
-        let measured = |pick: fn(&Activity) -> Option<f64>| activity.as_ref().and_then(pick);
-        entries.number("disk.busy", &series, measured(|done| done.busy_percent));
-        let read_ops = measured(|done| Some(done.read_ops_per_sec));
-        entries.number("disk.read_ops", &series, read_ops);
-        let write_ops = measured(|done| Some(done.write_ops_per_sec));
-        entries.number("disk.write_ops", &series, write_ops);
-        let read_latency = measured(|done| done.read_latency_secs);
-        entries.number("disk.read_latency", &series, read_latency);
-        let write_latency = measured(|done| done.write_latency_secs);
-        entries.number("disk.write_latency", &series, write_latency);
-        entries.number("disk.queue", &series, measured(|done| done.queue_length));
+        let activity = disk.activity.as_ref();
+        entries.count("disk.read_ops", &series, activity.map(|done| done.reads));
+        entries.count("disk.write_ops", &series, activity.map(|done| done.writes));
+        let read_secs = activity.map(|done| done.read_secs);
+        entries.number("disk._read_secs", &series, read_secs);
+        let write_secs = activity.map(|done| done.write_secs);
+        entries.number("disk._write_secs", &series, write_secs);
+        let busy_secs = activity.and_then(|done| done.busy_secs);
+        entries.number("disk._busy_secs", &series, busy_secs);
+        let queued_secs = activity.and_then(|done| done.queued_secs);
+        entries.number("disk._queued_secs", &series, queued_secs);
         entries.text("disk.device", &series, Some(&disk.device));
         entries.text("disk.file_system", &series, Some(&disk.file_system));
         entries.text("disk.kind", &series, Some(&disk.kind));
         entries.flag("disk.removable", &series, Some(disk.removable));
         entries.flag("disk.read_only", &series, Some(disk.read_only));
     }
-    entries.fill(&DISK_METRICS);
+    let sent = DISK_DESCRIPTIONS
+        .iter()
+        .filter(|description| description.is_sent());
+    let sent: Vec<&str> = sent.map(|description| description.name).collect();
+    entries.fill(&sent);
     entries.done()
 }
 
-/// A disk's metrics, each with a series for every mount point.
-pub const DISK_DESCRIPTIONS: [Description; 18] = [
+/// A disk's metrics, each with a series for every mount point. How hard it's
+/// working is sent as running totals, those only there to work others out from
+/// named with a `_`, and the server works out latency, busy and queue length from
+/// them when they're read.
+pub const DISK_DESCRIPTIONS: [Description; 22] = [
     Description::new("disk.usage", "Disk usage", Unit::Percent)
         .always_charted()
         .labels(&["mount"])
@@ -540,18 +544,52 @@ pub const DISK_DESCRIPTIONS: [Description; 18] = [
         .described("Written to it, counted since the disk appeared"),
     Description::new("disk.busy", "Disk busy", Unit::Percent)
         .labels(&["mount"])
+        // A total can run a moment ahead of the time between two readings.
+        .value("rate(_busy_secs) < 1.0 ? rate(_busy_secs) * 100.0 : 100.0")
         .described("The share of the time it was doing something. Linux and Windows"),
-    Description::new("disk.read_ops", "Disk read operations", Unit::PerSecond).labels(&["mount"]),
-    Description::new("disk.write_ops", "Disk write operations", Unit::PerSecond).labels(&["mount"]),
+    Description::new("disk.read_ops", "Disk read operations", Unit::Number)
+        .labels(&["mount"])
+        .total()
+        .described("Reads, counted since the disk appeared"),
+    Description::new("disk.write_ops", "Disk write operations", Unit::Number)
+        .labels(&["mount"])
+        .total()
+        .described("Writes, counted since the disk appeared"),
     Description::new("disk.read_latency", "Disk read latency", Unit::Seconds)
         .labels(&["mount"])
+        // With no reads, none waited.
+        .value("read_ops > 0.0 ? _read_secs / read_ops : 0.0")
         .described("How long each read took, on average"),
     Description::new("disk.write_latency", "Disk write latency", Unit::Seconds)
         .labels(&["mount"])
+        .value("write_ops > 0.0 ? _write_secs / write_ops : 0.0")
         .described("How long each write took, on average"),
     Description::new("disk.queue", "Disk queue length", Unit::Number)
         .labels(&["mount"])
-        .described("How many operations were waiting or under way, on average. Linux and Windows"),
+        .value("rate(_queued_secs)")
+        .described("How many operations were waiting or under way, on average"),
+    Description::new("disk._read_secs", "Disk time reading", Unit::Seconds)
+        .labels(&["mount"])
+        .total()
+        .described("The time each read took, added up"),
+    Description::new("disk._write_secs", "Disk time writing", Unit::Seconds)
+        .labels(&["mount"])
+        .total()
+        .described("The time each write took, added up"),
+    Description::new("disk._busy_secs", "Disk time busy", Unit::Seconds)
+        .labels(&["mount"])
+        .total()
+        .described(
+            "The time anything was under way. On Windows, which counts idle time, its own \
+             clock less that",
+        ),
+    Description::new("disk._queued_secs", "Disk time queued", Unit::Seconds)
+        .labels(&["mount"])
+        .total()
+        .described(
+            "The time each operation spent waiting or under way, added up. Where the system \
+             keeps no total of its own for it, the time reading and writing added up",
+        ),
     Description::new("disk.device", "Disk device", Unit::Text)
         .labels(&["mount"])
         .described("The device it's on, as the system names it"),
@@ -568,9 +606,6 @@ pub const DISK_DESCRIPTIONS: [Description; 18] = [
         .labels(&["mount"])
         .described("Whether it's mounted so nothing can be written"),
 ];
-
-/// Every metric a disk has.
-const DISK_METRICS: [&str; 18] = names_of(&DISK_DESCRIPTIONS);
 
 /// Total and free inodes. A disk can run out of these with plenty of space left.
 /// Windows file systems don't have them, and some Unix ones report none.
@@ -962,10 +997,13 @@ mod tests {
                 read: 5000,
                 written: 6000,
                 inodes: Some((200, 50)),
-                activity: Some(Activity {
-                    read_ops_per_sec: 1.5,
-                    busy_percent: Some(12.0),
-                    ..Activity::default()
+                activity: Some(Totals {
+                    reads: 30,
+                    writes: 20,
+                    read_secs: 0.25,
+                    write_secs: 0.5,
+                    busy_secs: None,
+                    queued_secs: Some(0.75),
                 }),
             },
             DiskReading {
@@ -990,11 +1028,13 @@ mod tests {
             // The running totals, not the change since the last sample.
             ("disk.read[/]", json!(5000)),
             ("disk.written[/]", json!(6000)),
-            ("disk.read_ops[/]", json!(1.5)),
-            ("disk.busy[/]", json!(12.0)),
-            // Not measured on this system, or on a first sample.
-            ("disk.queue[/]", Value::Null),
-            ("disk.write_latency[/]", Value::Null),
+            ("disk.read_ops[/]", json!(30)),
+            ("disk.write_ops[/]", json!(20)),
+            ("disk._read_secs[/]", json!(0.25)),
+            ("disk._write_secs[/]", json!(0.5)),
+            ("disk._queued_secs[/]", json!(0.75)),
+            // Not kept on this system.
+            ("disk._busy_secs[/]", Value::Null),
             ("disk.device[/]", json!("/dev/sda1")),
             ("disk.file_system[/]", json!("ext4")),
             ("disk.kind[/]", json!("SSD")),
@@ -1004,16 +1044,25 @@ mod tests {
             ("disk.usage[C:\\]", Value::Null),
             ("disk.inodes[C:\\]", Value::Null),
             ("disk.read_only[C:\\]", json!(true)),
+            // Nor where nothing says how hard the disk has worked.
+            ("disk.read_ops[C:\\]", Value::Null),
         ] {
             assert!(
                 said.contains(&(name.to_string(), value.clone())),
                 "{name}: {said:?}"
             );
         }
+        // Nothing is sent for what the server works out when it's read.
         assert_eq!(said.len(), 2 * 18);
+        let worked_out = ["disk.busy", "disk.read_latency", "disk.queue"];
+        assert!(
+            entries
+                .iter()
+                .all(|entry| !worked_out.contains(&&*entry.metric))
+        );
         every_metric_has_an_entry(&collector, &entries);
 
-        // With no disks, each metric says it has nothing.
+        // With no disks, each metric that's sent says it has nothing.
         let none = disk_entries(&[], time());
         assert_eq!(none.len(), 18);
         assert!(none.iter().all(|entry| entry.series.is_empty()));
@@ -1133,21 +1182,10 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
-    fn disks_say_how_hard_they_are_working_from_the_second_sample() {
-        let mut collector = FileSystems::new(None).unwrap();
-        let first = collector.measure();
-        // Linux and macOS keep running totals, so the first sample has nothing to
-        // compare with. Windows' counters take their first look when they're set up.
-        if cfg!(not(windows)) {
-            assert!(first.iter().all(|disk| disk.activity.is_none()));
-        }
-
-        std::thread::sleep(Duration::from_millis(200));
-        let disks = collector.measure();
+    fn disks_say_how_hard_they_have_worked_from_the_first_sample() {
+        let disks = FileSystems::new(None).unwrap().measure();
         assert!(
-            disks.iter().any(|disk| disk
-                .activity
-                .is_some_and(|done| done.read_ops_per_sec.is_finite())),
+            disks.iter().any(|disk| disk.activity.is_some()),
             "{disks:?}"
         );
     }

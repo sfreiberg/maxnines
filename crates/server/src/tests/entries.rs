@@ -568,6 +568,78 @@ async fn a_templates_value_is_worked_out_as_it_is_read_with_the_hosts_facts() {
     assert!(page.body.contains("Shop commits"));
 }
 
+/// A disk sends running totals, and the server works out how busy it was, how long
+/// each read took and how many waited from two readings of them when they're read,
+/// as it does a template's `value` metrics.
+#[tokio::test]
+async fn a_disks_busy_share_latency_and_queue_are_worked_out_from_its_totals_when_read() {
+    let (server, reader) = start_storing().await;
+    let host = identity();
+    let id = host.id();
+    let mut client = server.connect_approved(&host, "db-1").await;
+
+    let second = lately(30);
+    let first = second - TimeDelta::seconds(10);
+    let read = |time: Timestamp, reads: &str, read_secs: &str, busy: &str, queued: &str| {
+        vec![
+            entry("disk.read_ops", &["/"], time, number(reads)),
+            entry("disk._read_secs", &["/"], time, number(read_secs)),
+            entry("disk._busy_secs", &["/"], time, number(busy)),
+            entry("disk._queued_secs", &["/"], time, number(queued)),
+        ]
+    };
+    let mut said = read(first, "1000", "2.0", "40.0", "100.0");
+    said.extend(read(second, "1500", "3.0", "44.0", "115.0"));
+    let sent_at = lately(0);
+    send(&mut client, &entries(sent_at, said)).await;
+    wait_for_ack(&mut client, sent_at).await;
+
+    let key = Some(server.api_key.as_str());
+    let points = async |metric: &str| {
+        let path = format!("/api/v1/hosts/{id}/metrics/{metric}");
+        let body = json_body(&server.http("GET", &path, key).await);
+        let series = body["series"].as_array().unwrap();
+        let points: Vec<(f64, f64)> = series
+            .iter()
+            .flat_map(|series| series["points"].as_array().unwrap())
+            .map(|point| {
+                (
+                    point["min"].as_f64().unwrap(),
+                    point["max"].as_f64().unwrap(),
+                )
+            })
+            .collect();
+        assert!(series.iter().all(|series| series["name"] == "/"), "{body}");
+        points
+    };
+    // 500 reads in the 10 seconds between the two readings.
+    assert_eq!(points("disk.read_ops").await, [(50.0, 50.0)]);
+    // They took a second between them, so 2 milliseconds each.
+    assert_eq!(points("disk.read_latency").await, [(0.002, 0.002)]);
+    // Busy for 4 of the 10 seconds.
+    assert_eq!(points("disk.busy").await, [(40.0, 40.0)]);
+    // 15 seconds of waiting or under way in 10 is one and a half at a time.
+    assert_eq!(points("disk.queue").await, [(1.5, 1.5)]);
+    // Nothing was said of writes, so there's no knowing how long they took.
+    assert_eq!(points("disk.write_latency").await, []);
+
+    // Only the totals are stored, and nothing lists what's only there to work
+    // others out from.
+    assert_eq!(
+        stored_names(&reader, &host),
+        [
+            "disk._busy_secs",
+            "disk._queued_secs",
+            "disk._read_secs",
+            "disk.read_ops"
+        ]
+    );
+    let listed = server
+        .http("GET", &format!("/api/v1/hosts/{id}/metrics"), key)
+        .await;
+    assert_eq!(json_body(&listed), json!([]));
+}
+
 /// Sends a host's entries, and returns once they're stored.
 pub(super) async fn say(client: &mut Client, said: Vec<Entry>) {
     // No two of a host's samples are sent at the same moment.

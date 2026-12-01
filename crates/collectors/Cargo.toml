@@ -33,12 +33,12 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 objc2-io-kit = { version = "0.3.2", default-features = false, features = ["std", "libc"] }
 
 # For GetSystemTimes, performance counters, network interfaces and connections,
-# services, and whether a restart is waiting.
+# services, whether a restart is waiting, and each volume's disk totals.
 # Already used by sysinfo, so nothing new is built.
 [target.'cfg(windows)'.dependencies]
 # For templates' registry values, as the agent reads the services installed.
 windows-registry = "0.6"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Services", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Services", "Win32_System_Threading"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "freebsd"))'.dependencies]
 sysctl = "0.7"

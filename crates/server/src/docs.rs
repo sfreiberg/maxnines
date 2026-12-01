@@ -929,9 +929,11 @@ mod tests {
         for (page, collectors) in COLLECTOR_PAGES {
             let markdown = file(&format!("{page}.md")).unwrap();
             let listed = metrics_listed(&markdown);
+            // What's only there for others to be worked out from isn't listed.
             let expected: HashSet<&str> = crate::metrics::built_in()
                 .iter()
                 .filter(|metric| collectors.contains(&metric.collector.as_str()))
+                .filter(|metric| !metric.is_hidden())
                 .map(|metric| metric.name.as_str())
                 .collect();
             let mut missing: Vec<_> = expected.difference(&listed).collect();

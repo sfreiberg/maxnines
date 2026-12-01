@@ -24,8 +24,9 @@ pub struct Catalog {
     /// Nothing lists, charts or keeps them, but a condition that names one can
     /// still be read, and finds no readings.
     off: HashMap<String, Arc<Metric>>,
-    /// Metrics that are only there for a template's others to be worked out from.
-    /// They're stored, so a store asks how, and nothing else finds them.
+    /// Metrics that are only there for others of a template or collector to be
+    /// worked out from. They're stored, so a store asks how, and nothing else
+    /// finds them.
     hidden: HashMap<String, Arc<Metric>>,
 }
 
@@ -38,15 +39,21 @@ impl Default for Catalog {
 impl Catalog {
     /// Only the metrics named in code.
     pub fn built_in() -> Self {
-        let metrics = metrics::built_in().to_vec();
-        Self {
-            by_name: metrics
-                .iter()
+        let (hidden, metrics): (Vec<Arc<Metric>>, Vec<Arc<Metric>>) = metrics::built_in()
+            .iter()
+            .cloned()
+            .partition(|metric| metric.is_hidden());
+        let named = |metrics: &[Arc<Metric>]| {
+            let metrics = metrics.iter();
+            metrics
                 .map(|metric| (metric.name.clone(), metric.clone()))
-                .collect(),
+                .collect()
+        };
+        Self {
+            by_name: named(&metrics),
             metrics,
             off: HashMap::new(),
-            hidden: HashMap::new(),
+            hidden: named(&hidden),
         }
     }
 

@@ -257,8 +257,10 @@ pub fn by_collector() -> impl Iterator<Item = (&'static str, &'static [Descripti
         .chain(own)
 }
 
-/// What a store has to know of a metric, as its description says it.
-fn stored_as(description: &Description) -> Stored {
+/// What a store has to know of a metric, as its description says it, among the
+/// others of its collector, `table`, which one worked out when it's read is worked
+/// out from.
+fn stored_as(description: &Description, table: &[Description]) -> Stored {
     let labels = description.labels.iter();
     Stored {
         labels: labels.map(|label| (*label).to_string()).collect(),
@@ -269,7 +271,32 @@ fn stored_as(description: &Description) -> Stored {
             _ => StoredKind::Number,
         }),
         per_item: description.per_item,
-        worked_out: None,
+        worked_out: description
+            .value
+            .map(|value| worked_out(description.name, value, table)),
+    }
+}
+
+/// How a built-in metric is worked out each time it's read, by its CEL, `value`.
+/// Each name the CEL uses is the metric of that name under the same prefix, which
+/// its collector describes beside it, as each in a template's is one of the
+/// template's columns. A name nothing describes is an input all the same, one
+/// that's never read, so the metric isn't worked out.
+fn worked_out(name: &str, value: &str, table: &[Description]) -> WorkedOut {
+    let prefix = split_metric(name).map_or("", |(prefix, _)| prefix);
+    let names = crate::templates::values::inputs_named(value).unwrap_or_default();
+    let inputs = names.into_iter().map(|name| {
+        let metric = format!("{prefix}.{name}");
+        let input = maxnines_protocol::descriptions::find(table, &metric);
+        Input {
+            total: input.is_some_and(|input| input.total),
+            metric,
+            name,
+        }
+    });
+    WorkedOut {
+        expr: value.to_string(),
+        inputs: inputs.collect(),
     }
 }
 
@@ -291,8 +318,8 @@ pub fn shown_as(said: Said, total: bool) -> Unit {
     }
 }
 
-/// A metric as its collector describes it.
-fn described(collector: &str, description: &Description) -> Metric {
+/// A metric as its collector describes it, among the others it describes.
+fn described(collector: &str, table: &[Description], description: &Description) -> Metric {
     let unit = shown_as(description.unit, description.total);
     Metric {
         name: description.name.to_string(),
@@ -310,7 +337,7 @@ fn described(collector: &str, description: &Description) -> Metric {
         chart: description.chart,
         series: description.series,
         states: description.states,
-        stored: stored_as(description),
+        stored: stored_as(description, table),
     }
 }
 
@@ -350,13 +377,15 @@ pub fn raw(name: &str, kind: Option<StoredKind>) -> Option<Metric> {
 
 /// Every metric a collector describes, as it's read: those charted even before
 /// anything is read first, as they're what every agent reads, and then each
-/// collector's in the order it describes them.
+/// collector's in the order it describes them. Those only there for others to be
+/// worked out from are among them, as they're stored too, though they're
+/// [hidden](Metric::is_hidden), so nothing lists them.
 pub fn built_in() -> &'static [Arc<Metric>] {
     static BUILT_IN: LazyLock<Vec<Arc<Metric>>> = LazyLock::new(|| {
         let all = by_collector().flat_map(|(collector, table)| {
             table
                 .iter()
-                .map(move |description| described(collector, description))
+                .map(move |description| described(collector, table, description))
         });
         let (first, rest): (Vec<Metric>, Vec<Metric>) =
             all.partition(|metric| metric.chart == Chart::Always);
@@ -414,9 +443,9 @@ impl Metric {
         self.unit.has_numbers() && self.stored.kind != Some(StoredKind::Text)
     }
 
-    /// Whether it's only there for a template's other metrics to be worked out
-    /// from, as one whose name's last part starts with `_` is. It's stored, and
-    /// nothing lists it.
+    /// Whether it's only there for other metrics of a template or collector to be
+    /// worked out from, as one whose name's last part starts with `_` is. It's
+    /// stored, and nothing lists it.
     pub fn is_hidden(&self) -> bool {
         let last = self.name.rsplit('.').next();
         last.is_some_and(|last| last.starts_with('_'))
@@ -1174,7 +1203,10 @@ mod tests {
                 assert_eq!(stored.labels, description.labels, "{}", metric.name);
                 assert_eq!(stored.total, description.total, "{}", metric.name);
                 assert_eq!(stored.per_item, description.per_item, "{}", metric.name);
-                assert!(stored.kind.is_some() && stored.worked_out.is_none());
+                assert!(stored.kind.is_some(), "{}", metric.name);
+                let worked_out = stored.worked_out.as_ref();
+                let expr = worked_out.map(|worked_out| worked_out.expr.as_str());
+                assert_eq!(expr, description.value, "{}", metric.name);
                 order.push(metric.name.clone());
             }
         }
@@ -1194,6 +1226,59 @@ mod tests {
                 "network.transmitted"
             ]
         );
+    }
+
+    /// A collector's metric that's worked out when it's read is CEL over others
+    /// its collector sends, each stored under its own name beside it, so none can
+    /// be named that's never there to read.
+    #[test]
+    fn a_built_in_metric_worked_out_when_read_names_only_what_its_collector_sends() {
+        let worked_out: Vec<&Arc<Metric>> = built_in()
+            .iter()
+            .filter(|metric| metric.stored.worked_out.is_some())
+            .collect();
+        assert!(!worked_out.is_empty());
+        for metric in worked_out {
+            let described = metric.stored.worked_out.as_ref().unwrap();
+            assert!(
+                crate::templates::values::ReadValue::of(described).is_some(),
+                "{}'s value isn't CEL",
+                metric.name
+            );
+            assert!(!described.inputs.is_empty(), "{}", metric.name);
+            assert!(
+                !metric.stored.total && !metric.is_hidden(),
+                "{}",
+                metric.name
+            );
+            for input in &described.inputs {
+                let read = find(&input.metric);
+                let read = read.unwrap_or_else(|| panic!("{} isn't described", input.metric));
+                assert_eq!(read.collector, metric.collector, "{}", input.metric);
+                assert!(read.stored.worked_out.is_none(), "{}", input.metric);
+                assert_eq!(input.total, read.stored.total, "{}", input.metric);
+            }
+        }
+
+        let busy = find("disk.busy").unwrap();
+        let inputs = &busy.stored.worked_out.as_ref().unwrap().inputs;
+        assert_eq!(
+            inputs,
+            &[Input {
+                name: "_busy_secs".to_string(),
+                metric: "disk._busy_secs".to_string(),
+                total: true,
+            }]
+        );
+        assert_eq!((busy.unit, busy.kind), (Unit::Percent, Kind::Number));
+        let latency = find("disk.read_latency").unwrap();
+        assert_eq!((latency.unit, latency.kind), (Unit::Seconds, Kind::Seconds));
+        // What it's worked out from is stored and described, and nothing lists it.
+        let catalog = Catalog::built_in();
+        assert!(catalog.find("disk.busy").is_some());
+        assert!(catalog.describes("disk._busy_secs"));
+        assert!(catalog.find("disk._busy_secs").is_none());
+        assert!(catalog.all().iter().all(|metric| !metric.is_hidden()));
     }
 
     #[test]

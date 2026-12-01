@@ -105,13 +105,15 @@ pub trait Collector: Send {
     }
 
     /// The metrics it reads here. Each has the error when reading failed, and what
-    /// [`Collector::read`] says of it otherwise. Every one it describes, unless it
-    /// says otherwise: a collector that reads less on this system than on others
-    /// names only those, and templates' are named by the config, so they aren't
-    /// known until it's built.
+    /// [`Collector::read`] says of it otherwise. Every one it describes and sends,
+    /// unless it says otherwise: a collector that reads less on this system than on
+    /// others names only those, and templates' are named by the config, so they
+    /// aren't known until it's built. One the server works out when it's read is
+    /// never sent, so it's never read here either.
     fn metrics(&self) -> Vec<String> {
         self.descriptions()
             .iter()
+            .filter(|description| description.is_sent())
             .map(|description| description.name.to_string())
             .collect()
     }
