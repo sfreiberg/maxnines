@@ -144,6 +144,10 @@ pub fn fill_variables(
         .collect()
 }
 
+/// What an agent says of an action it has no command for, with
+/// [`ActionOutcome::NotDefined`].
+pub const NOT_DEFINED: &str = "not defined on this agent";
+
 /// How running an action went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

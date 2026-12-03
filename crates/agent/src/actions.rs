@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use maxnines_protocol::actions::{
-    ActionOutcome, ActionResult, MAX_ACTION_OUTPUT_BYTES, MAX_ACTION_TIMEOUT, check_variable,
-    fill_variables, is_action_name, variables_used,
+    ActionOutcome, ActionResult, MAX_ACTION_OUTPUT_BYTES, MAX_ACTION_TIMEOUT, NOT_DEFINED,
+    check_variable, fill_variables, is_action_name, variables_used,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -164,8 +164,10 @@ impl Executor {
                 check_given(built_in.variables, variables).map(|()| Found::BuiltIn(built_in))
             }
             (None, None) => {
-                let error = "not defined on this agent";
-                return Err(Ended::without_running(ActionOutcome::NotDefined, error));
+                return Err(Ended::without_running(
+                    ActionOutcome::NotDefined,
+                    NOT_DEFINED,
+                ));
             }
         };
         let found = found.map_err(|error| Ended::refused(error.to_string()))?;

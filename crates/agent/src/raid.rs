@@ -22,16 +22,12 @@ use maxnines_protocol::entries::{Entry, EntryValue};
 use serde::Deserialize;
 
 use crate::collector::Collector;
-use maxnines_collectors::{Reading, Schedule};
+use maxnines_collectors::{Reading, Schedule, schedules};
 
-/// An array going wrong is worth knowing about within a minute or two.
 #[cfg(not(windows))]
-const EVERY: Duration = Duration::from_secs(60);
-/// Starting PowerShell takes a second of CPU, too much to do every minute.
+const SCHEDULE: Schedule = schedules::RAID;
 #[cfg(windows)]
-const EVERY: Duration = Duration::from_secs(5 * 60);
-/// The first look comes within this, so a new agent shows its arrays soon.
-const FIRST_WITHIN: Duration = Duration::from_secs(15);
+const SCHEDULE: Schedule = schedules::RAID_ON_WINDOWS;
 /// How long one program run gets. `zpool status` waits on a pool whose devices
 /// have stopped answering, so each run has a limit of its own, and what was read
 /// before it, such as the pools `zpool list` found and their health, is still
@@ -43,7 +39,7 @@ const RUN_LIMIT: Duration = Duration::from_secs(60);
 const ROUND_LIMIT: Duration = Duration::from_secs(3 * 60);
 const _: () = assert!(ROUND_LIMIT.as_secs() > 2 * RUN_LIMIT.as_secs());
 
-/// Every RAID array and ZFS pool, every [`EVERY`].
+/// Every RAID array and ZFS pool, as [`SCHEDULE`] says.
 pub struct RaidCollector;
 
 impl RaidCollector {
@@ -62,9 +58,7 @@ impl Collector for RaidCollector {
     }
 
     fn schedule(&self) -> Schedule {
-        Schedule::every(EVERY)
-            .first_within(FIRST_WITHIN)
-            .limit(ROUND_LIMIT)
+        SCHEDULE.limit(ROUND_LIMIT)
     }
 
     fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {

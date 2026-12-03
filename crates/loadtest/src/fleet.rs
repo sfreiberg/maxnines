@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
-use maxnines_protocol::actions::{ActionOutcome, ActionResult};
+use maxnines_protocol::actions::{ActionOutcome, ActionResult, NOT_DEFINED};
 use maxnines_protocol::auth::Identity;
 use maxnines_protocol::entries::Sample;
 use maxnines_protocol::{AgentMessage, Backoff, RegistrationStatus, ServerMessage};
@@ -124,7 +124,7 @@ fn answer(message: ServerMessage) -> Option<AgentMessage> {
             id,
             outcome: ActionOutcome::NotDefined,
             exit_code: None,
-            error: Some("not defined on this agent".to_string()),
+            error: Some(NOT_DEFINED.to_string()),
             output: String::new(),
             truncated: false,
             duration: Duration::ZERO,

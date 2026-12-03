@@ -88,6 +88,35 @@ impl Schedule {
     }
 }
 
+/// When the collectors that read on a schedule of their own read, as what's slow to
+/// change or costly to read, here so that what simulates an agent reads as one does.
+/// How long each reading gets is the agent's own to say.
+pub mod schedules {
+    use std::time::Duration;
+
+    use super::Schedule;
+
+    /// SMART changes slowly, so drives are asked every 15 minutes, the first time
+    /// within a minute so a new agent shows its drives soon.
+    pub const SMART: Schedule =
+        Schedule::every(Duration::from_secs(15 * 60)).first_within(Duration::from_secs(60));
+
+    /// Updates arrive a few times a day at most, and asking is slow, so it's done
+    /// hourly, the first time within 2 minutes so a new agent shows its updates soon.
+    pub const UPDATES: Schedule =
+        Schedule::every(Duration::from_secs(60 * 60)).first_within(Duration::from_secs(2 * 60));
+
+    /// An array going wrong is worth knowing about within a minute or two, and the
+    /// first look comes within 15 seconds so a new agent shows its arrays soon.
+    pub const RAID: Schedule =
+        Schedule::every(Duration::from_secs(60)).first_within(Duration::from_secs(15));
+
+    /// On Windows, where starting PowerShell takes a second of CPU, too much to do
+    /// every minute.
+    pub const RAID_ON_WINDOWS: Schedule =
+        Schedule::every(Duration::from_secs(5 * 60)).first_within(Duration::from_secs(15));
+}
+
 /// Anything that reads: a collector of the whole host, such as CPU, or one item a
 /// collector watches, such as one check. Each is read on its own schedule, apart
 /// from the rest, so a slow one never holds up the others. Implementations keep

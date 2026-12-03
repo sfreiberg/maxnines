@@ -26,18 +26,14 @@ use serde_json::Value;
 use crate::collector::Collector;
 #[cfg(unix)]
 use crate::programs::Ran;
-use maxnines_collectors::{Reading, Schedule};
+use maxnines_collectors::{Reading, Schedule, schedules};
 
-/// Updates arrive a few times a day at most, and asking is slow.
-const EVERY: Duration = Duration::from_secs(60 * 60);
-/// The first look comes within this, so a new agent shows its updates soon.
-const FIRST_WITHIN: Duration = Duration::from_secs(2 * 60);
 /// How long one look gets. Windows can take minutes to search.
 const ROUND_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// How long one program run gets.
 const RUN_LIMIT: Duration = Duration::from_secs(5 * 60);
 
-/// What updates are waiting, from the system's package manager, every [`EVERY`].
+/// What updates are waiting, from the system's package manager, as [`schedules::UPDATES`] says.
 pub struct UpdatesCollector;
 
 impl UpdatesCollector {
@@ -56,9 +52,7 @@ impl Collector for UpdatesCollector {
     }
 
     fn schedule(&self) -> Schedule {
-        Schedule::every(EVERY)
-            .first_within(FIRST_WITHIN)
-            .limit(ROUND_LIMIT)
+        schedules::UPDATES.limit(ROUND_LIMIT)
     }
 
     fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {

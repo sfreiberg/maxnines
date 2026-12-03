@@ -28,12 +28,8 @@ use serde_json::Value;
 
 use crate::collector::Collector;
 use crate::programs::Ran;
-use maxnines_collectors::{Reading, Schedule};
+use maxnines_collectors::{Reading, Schedule, schedules};
 
-/// SMART changes slowly, so drives are asked this often.
-const EVERY: Duration = Duration::from_secs(15 * 60);
-/// The first look comes within this, so a new agent shows its drives soon.
-const FIRST_WITHIN: Duration = Duration::from_secs(60);
 /// How long one look at every drive gets.
 const ROUND_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// How long one program run gets.
@@ -54,7 +50,7 @@ const UNCORRECTABLE: u64 = 198;
 const CRC_ERRORS: u64 = 199;
 
 /// Every drive's health, from `smartctl` or, on Windows, the system's own counters,
-/// every [`EVERY`].
+/// as [`schedules::SMART`] says.
 #[derive(Default)]
 pub struct SmartCollector {
     drives: Drives,
@@ -76,9 +72,7 @@ impl Collector for SmartCollector {
     }
 
     fn schedule(&self) -> Schedule {
-        Schedule::every(EVERY)
-            .first_within(FIRST_WITHIN)
-            .limit(ROUND_LIMIT)
+        schedules::SMART.limit(ROUND_LIMIT)
     }
 
     fn read(&mut self, time: DateTime<Utc>) -> Reading<'_> {
