@@ -30,7 +30,7 @@ use tokio::sync::watch;
 use tokio::time::sleep;
 
 use fleet::{Counters, Plan, SimulatedAgent, register};
-use monitor::{Snapshot, Timeline};
+use monitor::{Point, Snapshot, Timeline};
 use options::Options;
 use report::{
     Connections, ErrorCount, Event, Outcome, PageResult, Projection, Report, Samples,
@@ -378,8 +378,23 @@ fn page_results(measurements: &Measurements) -> Vec<PageResult> {
         .collect()
 }
 
-/// What this load would come to if it carried on.
-fn project(options: &Options, timeline: &Timeline, ran_for: f64) -> Projection {
+/// How many samples of what it had just read each agent sent a second while it was
+/// online, over the time `points` cover from the start: `live_samples` over the
+/// seconds agents were online.
+fn samples_per_agent_sec(points: &[Point], live_samples: u64) -> Option<f64> {
+    let mut from = 0.0;
+    let mut agent_secs = 0.0;
+    for point in points {
+        agent_secs += point.agents_online as f64 * (point.time_secs - from).max(0.0);
+        from = point.time_secs;
+    }
+    (agent_secs > 0.0).then(|| live_samples as f64 / agent_secs)
+}
+
+/// What this load would come to if it carried on, from `live_samples`: how many
+/// samples agents sent of what they'd just read, which is fewer than one each
+/// `--interval` when nothing was read in some of them.
+fn project(options: &Options, timeline: &Timeline, ran_for: f64, live_samples: u64) -> Projection {
     let (Some(first), Some(last)) = (&timeline.first, &timeline.last) else {
         return Projection::default();
     };
@@ -399,8 +414,11 @@ fn project(options: &Options, timeline: &Timeline, ran_for: f64) -> Projection {
     let bytes_per_sample = grown
         .filter(|_| timeline.written > 0)
         .map(|grown| grown / timeline.written as f64);
-    let samples_per_day = options.agents as f64 * SECONDS_PER_DAY / options.interval.as_secs_f64();
-    let bytes_per_day = bytes_per_sample.map(|bytes| bytes * samples_per_day);
+    let samples_per_day = samples_per_agent_sec(&timeline.points, live_samples)
+        .map(|rate| rate * options.agents as f64 * SECONDS_PER_DAY);
+    let bytes_per_day = bytes_per_sample
+        .zip(samples_per_day)
+        .map(|(bytes, samples)| bytes * samples);
 
     Projection {
         bytes_per_sample,
@@ -523,6 +541,7 @@ async fn run(options: Options) -> Result<Outcome> {
         fact_change_percent: options.fact_changes,
         hot_percent: options.hot_agents,
         changed_facts_interval: fleet::changed_facts_interval(),
+        first_config: sample::host_rule()?,
         connector,
         counters: Counters::default(),
     });
@@ -741,7 +760,12 @@ async fn run(options: Options) -> Result<Outcome> {
         checks,
         settings: options.settings(),
         server: summary,
-        projection: project(&options, &timeline, ran_for),
+        projection: project(
+            &options,
+            &timeline,
+            ran_for,
+            plan.counters.live_samples.load(Relaxed),
+        ),
         connections,
         samples,
         pages,
@@ -780,6 +804,30 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn point(time_secs: f64, agents_online: u64) -> Point {
+        Point {
+            time_secs,
+            agents_online,
+            samples_sent_per_sec: 0.0,
+            samples_written_per_sec: 0.0,
+            queued: 0,
+            cpu_cores: None,
+            memory_mb: None,
+            metrics_mb: None,
+            alert_pass_age_secs: None,
+        }
+    }
+
+    /// Ten agents for ten seconds then twenty for ten more is 300 agent-seconds.
+    #[test]
+    fn samples_are_counted_for_the_time_agents_were_online() {
+        let points = [point(10.0, 10), point(20.0, 20)];
+
+        assert_eq!(samples_per_agent_sec(&points, 60), Some(0.2));
+        assert_eq!(samples_per_agent_sec(&[point(10.0, 0)], 60), None);
+        assert_eq!(samples_per_agent_sec(&[], 60), None);
+    }
 
     #[test]
     fn host_names_sort_in_order() {

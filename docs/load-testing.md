@@ -54,7 +54,10 @@ any name it's asked to run.
 | RAID | 1 minute | That there are no arrays |
 | Updates | 1 hour | Updates waiting, and whether a reboot is needed |
 
-Collectors a config turns on that aren't in this table are left unread.
+Collectors a config turns on that aren't in this table are left unread, and each
+agent tells the server it skipped them. As a real agent does, each reads what's slow
+to change soon after it starts, and a sample saved from before holds what was read
+when it was taken, under the config of that time.
 
 Each simulated agent takes a connection on the host running the test, so run it
 from a separate host to keep it from competing with the server. One address can

@@ -14,7 +14,7 @@ use futures_util::{SinkExt, StreamExt};
 use maxnines_protocol::actions::{ActionOutcome, ActionResult, NOT_DEFINED};
 use maxnines_protocol::auth::Identity;
 use maxnines_protocol::entries::Sample;
-use maxnines_protocol::{AgentMessage, Backoff, RegistrationStatus, ServerMessage};
+use maxnines_protocol::{AgentConfig, AgentMessage, Backoff, RegistrationStatus, ServerMessage};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::time::{
@@ -72,6 +72,9 @@ pub struct Plan {
     pub hot_percent: f64,
     /// How often the run's rule change has facts reported.
     pub changed_facts_interval: Duration,
+    /// The config each agent starts with: the built-in Host rule's, as a real agent
+    /// has it kept from before until the server sends it one.
+    pub first_config: AgentConfig,
     /// How to check the server's certificate, when it's not against the public roots.
     pub connector: Option<Connector>,
     pub counters: Counters,
@@ -233,7 +236,7 @@ impl SimulatedAgent {
             index,
             identity,
             hostname,
-            readings: Readings::new(shape, chance(plan.hot_percent)),
+            readings: Readings::new(shape, chance(plan.hot_percent), &plan.first_config),
             ticker,
             read_until: started,
             // The newest taken as this one starts, which live samples carry on from.
@@ -379,11 +382,10 @@ impl SimulatedAgent {
                                 self.changed = true;
                                 counters.changed_configs.fetch_add(1, Relaxed);
                             }
-                            self.readings.follow(&config);
                             let result = AgentMessage::ConfigResult {
                                 version,
                                 error: None,
-                                skipped_collectors: Vec::new(),
+                                skipped_collectors: self.readings.follow(&config),
                             };
                             socket
                                 .send(Message::text(serde_json::to_string(&result)?))
@@ -533,6 +535,7 @@ mod tests {
             fact_change_percent: 0.0,
             hot_percent: 0.0,
             changed_facts_interval: changed_facts_interval(),
+            first_config: crate::sample::host_rule().unwrap(),
             connector: None,
             counters: Counters::default(),
         };
@@ -570,6 +573,7 @@ mod tests {
             fact_change_percent: 0.0,
             hot_percent: 0.0,
             changed_facts_interval: changed_facts_interval(),
+            first_config: crate::sample::host_rule().unwrap(),
             connector: None,
             counters: Counters::default(),
         };
