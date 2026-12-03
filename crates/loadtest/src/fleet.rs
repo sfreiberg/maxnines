@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use futures_util::{SinkExt, StreamExt};
+use maxnines_protocol::actions::{ActionOutcome, ActionResult};
 use maxnines_protocol::auth::Identity;
 use maxnines_protocol::entries::Sample;
 use maxnines_protocol::{AgentMessage, Backoff, RegistrationStatus, ServerMessage};
@@ -104,6 +105,31 @@ async fn read(socket: &mut Socket) -> Option<ServerMessage> {
             Ok(Message::Close(_)) | Err(_) => return None,
             Ok(_) => {}
         }
+    }
+}
+
+/// What a simulated agent says back, at once, to a message that needs nothing
+/// more of it than an answer.
+fn answer(message: ServerMessage) -> Option<AgentMessage> {
+    match message {
+        // So the server can compare clocks, which it can only do with an answer
+        // sent the moment it's asked.
+        ServerMessage::AskTime { nonce } => Some(AgentMessage::Time {
+            nonce,
+            answered_at: maxnines_protocol::time::now(),
+        }),
+        // A simulated agent has no actions, so it says so, as a real one does of
+        // an action it hasn't got.
+        ServerMessage::RunAction { id, .. } => Some(AgentMessage::ActionResult(ActionResult {
+            id,
+            outcome: ActionOutcome::NotDefined,
+            exit_code: None,
+            error: Some("not defined on this agent".to_string()),
+            output: String::new(),
+            truncated: false,
+            duration: Duration::ZERO,
+        })),
+        _ => None,
     }
 }
 
@@ -353,6 +379,7 @@ impl SimulatedAgent {
                                 self.changed = true;
                                 counters.changed_configs.fetch_add(1, Relaxed);
                             }
+                            self.readings.follow(&config);
                             let result = AgentMessage::ConfigResult {
                                 version,
                                 error: None,
@@ -362,7 +389,14 @@ impl SimulatedAgent {
                                 .send(Message::text(serde_json::to_string(&result)?))
                                 .await?;
                         }
-                        _ => {}
+                        Ok(other) => {
+                            if let Some(answer) = answer(other) {
+                                socket
+                                    .send(Message::text(serde_json::to_string(&answer)?))
+                                    .await?;
+                            }
+                        }
+                        Err(_) => {}
                     }
                     Some(Ok(Message::Close(_))) | None => bail!("the server closed the connection"),
                     Some(Err(error)) => bail!("the connection failed: {error}"),
@@ -550,8 +584,8 @@ mod tests {
         assert_eq!(second.after, first.taken_at);
         assert_eq!(agent.read_until, second.taken_at);
 
-        // One taken after ten minutes away has ten minutes of CPU, read every five
-        // seconds.
+        // One taken after ten minutes away has ten minutes of CPU, read every 15
+        // seconds as the built-in Host rule has it.
         let away = Waiting {
             after: started - chrono::TimeDelta::minutes(10),
             taken_at: started,
@@ -566,7 +600,7 @@ mod tests {
             .entries
             .iter()
             .filter(|entry| entry.metric == "cpu.usage");
-        assert_eq!(cpu.count(), 120);
+        assert_eq!(cpu.count(), 40);
         // And one taken a moment after the last has nothing, so isn't sent.
         let moment = Waiting {
             after: started,
@@ -574,6 +608,34 @@ mod tests {
             resend: false,
         };
         assert_eq!(agent.sample_text(&moment).unwrap(), None);
+    }
+
+    #[test]
+    fn the_clock_and_actions_are_answered_as_a_real_agent_answers_them() {
+        let before = maxnines_protocol::time::now();
+        let asked = ServerMessage::AskTime {
+            nonce: "n1".to_string(),
+        };
+        let Some(AgentMessage::Time { nonce, answered_at }) = answer(asked) else {
+            panic!("no time");
+        };
+        assert_eq!(nonce, "n1");
+        assert!(answered_at >= before);
+
+        let run = ServerMessage::RunAction {
+            id: "7".to_string(),
+            action: "restart".to_string(),
+            variables: BTreeMap::new(),
+            timeout: Duration::from_secs(30),
+        };
+        let Some(AgentMessage::ActionResult(result)) = answer(run) else {
+            panic!("no result");
+        };
+        assert_eq!(result.id, "7");
+        assert_eq!(result.outcome, ActionOutcome::NotDefined);
+
+        let ack = ServerMessage::Ack { time: before };
+        assert!(answer(ack).is_none());
     }
 
     #[test]

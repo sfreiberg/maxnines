@@ -32,18 +32,29 @@ JSON. Run `maxnines-loadtest --help` for everything that can be adjusted, includ
 | `--hot-agents` | Percent of agents at 99% CPU, to set off alert rules you've made |
 | `--viewers`, `--page-every` | People loading pages during the test |
 
-Each simulated agent reads its collectors on intervals of their own, as a real
-agent does, and sends what it's read since its last sample, each reading dated when
-it was read. A sample with nothing in it isn't sent, as a real agent doesn't send
-one, so an `--interval` shorter than 5 seconds sends fewer samples than it asks for.
+Each simulated agent reads what a real Linux agent reads, as its config says: at
+first what the built-in Host rule turns on, every 15 seconds, then whatever config
+the server sends it, as a real agent does. It sends what it's read since its last
+sample, each reading dated when it was read. A sample with nothing in it isn't sent,
+as a real agent doesn't send one, so a short `--interval` can send fewer samples
+than it asks for. It answers the server's clock checks, and says it has no action of
+any name it's asked to run.
 
 | Collector | Read every | What it reads |
 | --- | --- | --- |
-| CPU | 5 seconds | Usage overall and by core, load average, CPU time, context switches and interrupts |
-| Memory | 5 seconds | Memory and swap in use, and what the memory went on |
-| Network | 15 seconds | Traffic, packets, errors and drops of each interface, and whether its link is up |
-| Disk | 1 minute | Space, inodes, activity, device and file system of each disk |
-| Host | 5 minutes | Uptime, and when the host started |
+| Agent | The config's interval | The agent's own memory, CPU and uptime, which every agent reads |
+| Host | The config's interval | Uptime, and when the host started |
+| CPU | The config's interval | Usage overall and by core, load average, CPU time, context switches and interrupts |
+| Memory | The config's interval | Memory and swap in use, and what the memory went on |
+| Disk | The config's interval | Space, inodes, activity, device and file system of each disk |
+| Network | The config's interval | Traffic, packets, errors and drops of each interface, and whether its link is up |
+| System | The config's interval | Open files, processes, threads, tracked connections, sessions, TCP connections and failed services |
+| Time sync | The config's interval | Whether the clock is in sync, and its largest possible error |
+| SMART | 15 minutes | The health of a drive for each disk |
+| RAID | 1 minute | That there are no arrays |
+| Updates | 1 hour | Updates waiting, and whether a reboot is needed |
+
+Collectors a config turns on that aren't in this table are left unread.
 
 Each simulated agent takes a connection on the host running the test, so run it
 from a separate host to keep it from competing with the server. One address can
