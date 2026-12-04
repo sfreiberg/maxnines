@@ -6,6 +6,8 @@ pub mod disk_activity;
 pub mod entries;
 pub mod failed_services;
 mod file_systems;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+pub use file_systems::is_disk_at;
 #[cfg(target_os = "macos")]
 pub mod gpu;
 pub mod host;

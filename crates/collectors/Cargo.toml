@@ -26,10 +26,10 @@ rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 # sync everywhere. Already used by sysinfo and tokio, so nothing new is built.
 libc = "0.2"
 
-# For telling disk images from disks, and how busy disks and GPUs are. Already used by
-# sysinfo, so nothing new is built.
+# For telling disk images from disks, whether the Finder shows a volume, and how busy
+# disks and GPUs are. Already used by sysinfo, so nothing new is built.
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFData", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFData", "CFDictionary", "CFError", "CFNumber", "CFString", "CFURL"] }
 objc2-io-kit = { version = "0.3.2", default-features = false, features = ["std", "libc"] }
 
 # For GetSystemTimes, performance counters, network interfaces and connections,

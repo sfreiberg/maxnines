@@ -114,9 +114,145 @@ fn freebsd_stand_in(file_system: &str, device: &str) -> bool {
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub fn mounted_from(mount_point: &Path) -> Option<String> {
     let stats = rustix::fs::statfs(mount_point).ok()?;
-    // SAFETY: the kernel fills the name and ends it with a nul.
-    let device = unsafe { std::ffi::CStr::from_ptr(stats.f_mntfromname.as_ptr()) };
-    Some(device.to_string_lossy().into_owned())
+    Some(String::from_utf8_lossy(c_name(&stats.f_mntfromname)).into_owned())
+}
+
+/// A name `statfs` gives, up to its nul, as the bytes the kernel wrote.
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn c_name(name: &[std::ffi::c_char]) -> &[u8] {
+    // SAFETY: c_char and u8 have the same size and alignment.
+    let bytes = unsafe { std::slice::from_raw_parts(name.as_ptr().cast::<u8>(), name.len()) };
+    bytes.split(|&byte| byte == 0).next().unwrap_or_default()
+}
+
+/// Whether a file system sysinfo would list as a disk is mounted at exactly this
+/// path, so that what the disk says used and free is about this path. Only this
+/// path's own file system is asked, never every one that's mounted, as a network
+/// share that has stopped answering holds up whatever asks it.
+#[cfg(target_os = "macos")]
+pub fn is_disk_at(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(stats) = rustix::fs::statfs(path) else {
+        return false;
+    };
+    // sysinfo lists local volumes the Finder shows. A network one is ruled out
+    // before the Finder's view is asked, as asking that asks the share.
+    c_name(&stats.f_mntonname) == path.as_os_str().as_bytes()
+        && stats.f_flags & libc::MNT_LOCAL as u32 != 0
+        && macos::is_browsable(path)
+}
+
+#[cfg(target_os = "freebsd")]
+pub fn is_disk_at(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(stats) = rustix::fs::statfs(path) else {
+        return false;
+    };
+    c_name(&stats.f_mntonname) == path.as_os_str().as_bytes()
+        && freebsd_counts(c_name(&stats.f_fstypename))
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_disk_at(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    // The kernel's own list, which is read without asking any file system.
+    std::fs::read("/proc/self/mounts")
+        .is_ok_and(|mounts| linux_disk_at(&mounts, path.as_os_str().as_bytes()))
+}
+
+/// Whether the file system in use at `path`, the last of the lines of
+/// `/proc/self/mounts` mounted there, is a disk. Its fields are separated by
+/// spaces, and a space, tab, newline or backslash in a name is written in octal.
+/// Names are bytes, not necessarily UTF-8.
+#[cfg(any(target_os = "linux", test))]
+fn linux_disk_at(mounts: &[u8], path: &[u8]) -> bool {
+    mounts
+        .rsplit(|&byte| byte == b'\n')
+        .filter_map(|line| {
+            let mut fields = line.split(|&byte| byte == b' ');
+            Some((fields.next()?, fields.next()?, fields.next()?))
+        })
+        .find(|(_, mount_point, _)| unescaped(mount_point).eq(path.iter().copied()))
+        .is_some_and(|(device, _, file_system)| linux_counts(device, path, file_system))
+}
+
+/// A name from `/proc/self/mounts`, with its octal escapes turned back into bytes.
+#[cfg(any(target_os = "linux", test))]
+fn unescaped(name: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    let mut rest = name;
+    std::iter::from_fn(move || {
+        let (&byte, after) = rest.split_first()?;
+        let escaped = after.get(..3).filter(|_| byte == b'\\').and_then(|digits| {
+            digits.iter().try_fold(0u8, |code, &digit| {
+                matches!(digit, b'0'..=b'7')
+                    .then(|| code.checked_mul(8)?.checked_add(digit - b'0'))
+                    .flatten()
+            })
+        });
+        match escaped {
+            Some(code) => {
+                rest = &after[3..];
+                Some(code)
+            }
+            None => {
+                rest = after;
+                Some(byte)
+            }
+        }
+    })
+}
+
+/// Whether sysinfo 0.40 lists a Linux file system as a disk: not a pseudo, memory,
+/// optical or snap file system, not a network one, and not mounted where the
+/// system keeps its own.
+#[cfg(any(target_os = "linux", test))]
+fn linux_counts(device: &[u8], mount_point: &[u8], file_system: &[u8]) -> bool {
+    const NOT_DISKS: &[&[u8]] = &[
+        b"rootfs",
+        b"sysfs",
+        b"proc",
+        b"devtmpfs",
+        b"cgroup",
+        b"cgroup2",
+        b"pstore",
+        b"squashfs",
+        b"rpc_pipefs",
+        b"iso9660",
+        b"devpts",
+        b"hugetlbfs",
+        b"mqueue",
+        b"tmpfs",
+        b"cifs",
+        b"nfs",
+        b"nfs4",
+        b"autofs",
+    ];
+    !NOT_DISKS.contains(&file_system)
+        && !mount_point.starts_with(b"/sys")
+        && !mount_point.starts_with(b"/proc")
+        && !(mount_point.starts_with(b"/run") && !mount_point.starts_with(b"/run/media"))
+        && !device.starts_with(b"sunrpc")
+}
+
+/// Whether sysinfo lists a FreeBSD file system as a disk: not a pseudo or memory
+/// file system. Network ones are left out too, as sysinfo does everywhere else.
+#[cfg(any(target_os = "freebsd", test))]
+fn freebsd_counts(file_system: &[u8]) -> bool {
+    !matches!(
+        file_system,
+        b"autofs"
+            | b"devfs"
+            | b"linprocfs"
+            | b"procfs"
+            | b"fdescfs"
+            | b"tmpfs"
+            | b"linsysfs"
+            | b"nfs"
+            | b"smbfs"
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -133,6 +269,44 @@ mod macos {
     /// How macOS says a disk is a disk image, which Disk Utility shows as a protocol
     /// of "Disk Image". Mounting a `.dmg` makes one, as does a RAM disk.
     pub const DISK_IMAGE: &str = "Virtual Interface";
+
+    /// Whether the Finder shows this volume, as sysinfo asks. Hidden system volumes,
+    /// like `/System/Volumes/VM`, report the whole container's space.
+    pub fn is_browsable(mount_point: &std::path::Path) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        use std::ptr::{self, NonNull};
+
+        use objc2_core_foundation::{CFBoolean, CFIndex, CFURL, kCFURLVolumeIsBrowsableKey};
+
+        let path = mount_point.as_os_str().as_bytes();
+        let Ok(length) = CFIndex::try_from(path.len()) else {
+            return false;
+        };
+        // SAFETY: the buffer is the path's bytes, valid for its length.
+        let Some(url) =
+            (unsafe { CFURL::from_file_system_representation(None, path.as_ptr(), length, true) })
+        else {
+            return false;
+        };
+        let mut value: *const CFType = ptr::null();
+        // SAFETY: the key is CoreFoundation's own, and on success the value is
+        // retained for the caller, who releases it.
+        let found = unsafe {
+            url.resource_property_for_key(
+                kCFURLVolumeIsBrowsableKey,
+                (&raw mut value).cast(),
+                ptr::null_mut(),
+            )
+        };
+        let Some(value) = NonNull::new(value.cast_mut()).filter(|_| found) else {
+            return false;
+        };
+        // SAFETY: the value was retained for us above.
+        let value = unsafe { CFRetained::from_raw(value) };
+        value
+            .downcast::<CFBoolean>()
+            .is_ok_and(|browsable| browsable.as_bool())
+    }
 
     /// How a disk is connected, like `USB`, `PCI-Express` or a disk image. It's on
     /// whichever device under the volume says, so the search goes up from the volume.
@@ -233,6 +407,84 @@ mod tests {
             kept,
             ["/", "/Volumes/Backup", "/Volumes/Other", "/Volumes/USB"]
         );
+    }
+
+    #[test]
+    fn a_linux_disk_is_found_by_its_mount_point_as_the_kernel_writes_it() {
+        let mounts = b"/dev/sda1 / ext4 rw 0 0\n\
+            /dev/sdb1 /mnt/my\\040disk xfs rw 0 0\n\
+            /dev/sdc1 /mnt/caf\xe9 ext4 rw 0 0\n\
+            /dev/sdd1 /mnt/back\\134slash ext4 rw 0 0\n";
+
+        assert!(linux_disk_at(mounts, b"/"));
+        assert!(linux_disk_at(mounts, b"/mnt/my disk"));
+        // A name that isn't UTF-8 is still found, and doesn't hide the others.
+        assert!(linux_disk_at(mounts, b"/mnt/caf\xe9"));
+        assert!(linux_disk_at(mounts, b"/mnt/back\\slash"));
+        assert!(!linux_disk_at(mounts, b"/mnt/my\\040disk"));
+        assert!(!linux_disk_at(mounts, b"/mnt"));
+        assert!(!linux_disk_at(b"", b"/"));
+    }
+
+    #[test]
+    fn the_last_file_system_mounted_at_a_point_is_the_one_in_use() {
+        let mounts = b"/dev/sda1 /data ext4 rw 0 0\ntmpfs /data tmpfs rw 0 0\n";
+        assert!(!linux_disk_at(mounts, b"/data"));
+
+        let mounts = b"tmpfs /data tmpfs rw 0 0\n/dev/sda1 /data ext4 rw 0 0\n";
+        assert!(linux_disk_at(mounts, b"/data"));
+    }
+
+    #[test]
+    fn linux_counts_disks_as_sysinfo_does() {
+        assert!(linux_counts(b"/dev/nvme0n1p2", b"/", b"ext4"));
+        assert!(linux_counts(b"/dev/sdb1", b"/run/media/sam/USB", b"vfat"));
+        assert!(!linux_counts(b"tmpfs", b"/tmp", b"tmpfs"));
+        assert!(!linux_counts(b"proc", b"/proc", b"proc"));
+        assert!(!linux_counts(b"sysfs", b"/sys", b"sysfs"));
+        assert!(!linux_counts(b"/dev/sda1", b"/run/user/1000/doc", b"ext4"));
+        assert!(!linux_counts(b"nas:/export", b"/mnt/nas", b"nfs4"));
+        assert!(!linux_counts(b"/dev/loop0", b"/snap/core/1", b"squashfs"));
+    }
+
+    #[test]
+    fn freebsd_counts_disks_as_sysinfo_does_without_network_ones() {
+        assert!(freebsd_counts(b"zfs"));
+        assert!(freebsd_counts(b"ufs"));
+        for left_out in [
+            b"devfs".as_slice(),
+            b"fdescfs",
+            b"procfs",
+            b"tmpfs",
+            b"nfs",
+            b"smbfs",
+        ] {
+            assert!(!freebsd_counts(left_out), "{}", left_out.escape_ascii());
+        }
+    }
+
+    #[test]
+    fn a_broken_octal_escape_is_kept_as_written() {
+        let kept: Vec<u8> = unescaped(b"a\\9zz\\4\\777").collect();
+        assert_eq!(kept, b"a\\9zz\\4\\777");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    #[test]
+    fn a_folder_inside_a_disk_is_not_a_disk() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        assert!(!is_disk_at(&folder));
+        assert!(!is_disk_at(&folder.join("missing")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_start_up_volume_is_a_disk_and_hidden_ones_are_not() {
+        assert!(is_disk_at(Path::new("/")));
+        // Mounted not to be browsed, but the Finder shows it, as sysinfo lists it.
+        assert!(is_disk_at(Path::new("/System/Volumes/Data")));
+        // Every Mac since macOS 11 keeps its swap on this hidden volume.
+        assert!(!is_disk_at(Path::new("/System/Volumes/VM")));
     }
 
     #[test]

@@ -234,69 +234,14 @@ fn biggest(folder: &Folder, own_line: u64) -> Vec<Line> {
     found
 }
 
-/// Whether a disk is mounted at exactly this path. Only this path's own file
-/// system is asked, never every one that's mounted: a network share that has
-/// stopped answering holds up whatever asks it, for longer than an action has.
-#[cfg(all(unix, not(target_os = "linux")))]
-fn is_mounted_at(path: &Path) -> bool {
-    use std::ffi::{CStr, OsStr};
-    use std::os::unix::ffi::OsStrExt;
-
-    let Ok(disk) = rustix::fs::statfs(path) else {
-        return false;
-    };
-    let name: Vec<u8> = disk.f_mntonname.iter().map(|byte| *byte as u8).collect();
-    CStr::from_bytes_until_nul(&name)
-        .is_ok_and(|name| Path::new(OsStr::from_bytes(name.to_bytes())) == path)
-}
-
-/// Whether a disk is mounted at exactly this path, from the kernel's own list,
-/// which is read without asking any file system.
-#[cfg(target_os = "linux")]
-fn is_mounted_at(path: &Path) -> bool {
-    fs::read_to_string("/proc/self/mounts")
-        .is_ok_and(|mounts| mount_points(&mounts).any(|point| point == path))
-}
-
-/// Where each file system in `/proc/self/mounts` is mounted: the second field of
-/// each line, where a space, tab, newline or backslash is written in octal.
-#[cfg(any(target_os = "linux", all(unix, test)))]
-fn mount_points(mounts: &str) -> impl Iterator<Item = PathBuf> + '_ {
-    use std::ffi::OsString;
-    use std::os::unix::ffi::OsStringExt;
-
-    mounts
-        .lines()
-        .filter_map(|line| line.split(' ').nth(1))
-        .map(|field| {
-            let mut bytes = Vec::with_capacity(field.len());
-            let mut rest = field.as_bytes();
-            while let Some((&byte, after)) = rest.split_first() {
-                let escaped = after
-                    .get(..3)
-                    .filter(|_| byte == b'\\')
-                    .and_then(|digits| std::str::from_utf8(digits).ok())
-                    .and_then(|digits| u8::from_str_radix(digits, 8).ok());
-                match escaped {
-                    Some(escaped) => {
-                        bytes.push(escaped);
-                        rest = &after[3..];
-                    }
-                    None => {
-                        bytes.push(byte);
-                        rest = after;
-                    }
-                }
-            }
-            PathBuf::from(OsString::from_vec(bytes))
-        })
-}
-
 /// How much of a disk is used and how big it is, if `path` is where it's mounted.
-/// For a folder inside a disk, the disk's numbers would say nothing about it.
-#[cfg(unix)]
+/// For a folder inside a disk, the disk's numbers would say nothing about it. Only
+/// disks count, the same ones disk alerts are about: a pseudo or memory file
+/// system, or a hidden system volume reporting the whole drive, would make most of
+/// what it says is used look missing. One that reports no size says nothing.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 fn usage(path: &Path) -> Option<(u64, u64)> {
-    if !is_mounted_at(path) {
+    if !maxnines_collectors::is_disk_at(path) {
         return None;
     }
     // Free rather than available space, so what's reserved for root isn't
@@ -304,15 +249,15 @@ fn usage(path: &Path) -> Option<(u64, u64)> {
     let disk = rustix::fs::statvfs(path).ok()?;
     let total = disk.f_blocks.saturating_mul(disk.f_frsize);
     let free = disk.f_bfree.saturating_mul(disk.f_frsize);
-    Some((total.saturating_sub(free), total))
+    (total > 0).then(|| (total.saturating_sub(free), total))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
 fn usage(path: &Path) -> Option<(u64, u64)> {
     let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
     let disk = disks.iter().find(|disk| disk.mount_point() == path)?;
     let total = disk.total_space();
-    Some((total.saturating_sub(disk.available_space()), total))
+    (total > 0).then(|| (total.saturating_sub(disk.available_space()), total))
 }
 
 /// A file that was deleted while a process still has it open, so its space isn't
@@ -845,25 +790,6 @@ mod tests {
             };
             assert!(report(&asked).is_err(), "{disk:?}");
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_mount_point_is_read_as_the_kernel_writes_it() {
-        let mounts = "/dev/sda1 / ext4 rw 0 0\n//nas/share /mnt/my\\040share cifs rw 0 0\n";
-
-        let points: Vec<PathBuf> = mount_points(mounts).collect();
-
-        assert_eq!(points, [PathBuf::from("/"), PathBuf::from("/mnt/my share")]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn only_where_a_disk_is_mounted_is_a_mount_point() {
-        let folder = tempfile::tempdir().unwrap();
-
-        assert!(is_mounted_at(Path::new("/")));
-        assert!(!is_mounted_at(folder.path()));
     }
 
     #[test]
