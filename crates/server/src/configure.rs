@@ -80,10 +80,13 @@ pub fn edit(existing: Option<&str>, folder: &Path, settings: &Settings) -> Resul
             "path",
             path_text(&folder.join("metrics.duckdb"))?,
         );
-        let sqlite = folder.join("maxnines.sqlite");
-        let sqlite = path_text(&sqlite)?.replace('\\', "/");
         let database = block(&mut body, "", "database");
-        set(database, "  ", "url", format!("sqlite://{sqlite}?mode=rwc"));
+        set(
+            database,
+            "  ",
+            "url",
+            sqlite_url(&folder.join("maxnines.sqlite"))?,
+        );
     }
 
     // Only the port changes, so listening on one address of several stays.
@@ -314,9 +317,26 @@ pub fn shortcut(url: &str) -> String {
     format!("[InternetShortcut]\r\nURL={url}\r\n")
 }
 
+/// The database URL for a SQLite file at `path`, with forward slashes: a URL can't
+/// hold a Windows path's backslashes, and SQLite takes either.
+pub fn sqlite_url(path: &Path) -> Result<String> {
+    let path = path_text(path)?.replace('\\', "/");
+    Ok(format!("sqlite://{path}?mode=rwc"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sqlite_url_for_a_windows_path_can_be_parsed() {
+        let url = sqlite_url(Path::new(r"C:\ProgramData\MaxNines\Server\maxnines.sqlite")).unwrap();
+        assert_eq!(
+            url,
+            "sqlite://C:/ProgramData/MaxNines/Server/maxnines.sqlite?mode=rwc"
+        );
+        url::Url::parse(&url).unwrap();
+    }
 
     fn settings(address: &str, port: u16, https: Https) -> Settings {
         Settings {

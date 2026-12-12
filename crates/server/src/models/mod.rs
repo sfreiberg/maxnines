@@ -2070,7 +2070,7 @@ mod tests {
     #[tokio::test]
     async fn sqlite_does_not_wait_on_the_disk_for_every_write() {
         let folder = tempfile::tempdir().unwrap();
-        let url = format!("sqlite://{}/app.db?mode=rwc", folder.path().display());
+        let url = crate::configure::sqlite_url(&folder.path().join("app.db")).unwrap();
         let database = Database::connect(&url).await.unwrap();
 
         let pragma = async |name: &str| {
@@ -2097,7 +2097,7 @@ mod tests {
     #[tokio::test]
     async fn a_server_secret_survives_a_restart() {
         let folder = tempfile::tempdir().unwrap();
-        let url = format!("sqlite://{}?mode=rwc", folder.path().join("db").display());
+        let url = crate::configure::sqlite_url(&folder.path().join("db")).unwrap();
 
         let first = Database::connect(&url).await.unwrap();
         let secret = first.server_secret("csrf_key").await.unwrap();
@@ -2823,7 +2823,7 @@ mod tests {
     async fn works_on_sqlite() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("nested/folder/hosts.db");
-        exercise(&format!("sqlite://{}?mode=rwc", path.display())).await;
+        exercise(&crate::configure::sqlite_url(&path).unwrap()).await;
     }
 
     #[tokio::test]

@@ -1110,10 +1110,7 @@ mod tests {
     #[tokio::test]
     async fn decisions_survive_a_restart() {
         let folder = tempfile::tempdir().unwrap();
-        let url = format!(
-            "sqlite://{}?mode=rwc",
-            folder.path().join("hosts.db").display()
-        );
+        let url = crate::configure::sqlite_url(&folder.path().join("hosts.db")).unwrap();
         let host = request("a", "web-1", "1.2.3.4");
 
         let first = registry_with("", Database::connect(&url).await.unwrap()).await;
