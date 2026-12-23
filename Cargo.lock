@@ -4078,6 +4078,7 @@ name = "maxnines-cli"
 version = "0.1.0-alpha.11"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "base64 0.22.1",
  "chrono",
  "clap",
@@ -4088,7 +4089,6 @@ dependencies = [
  "hcl-rs",
  "humantime",
  "keyring",
- "ring",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -4150,6 +4150,7 @@ name = "maxnines-protocol"
 version = "0.1.0-alpha.11"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "chrono",
  "clap",
  "hcl-rs",
@@ -4157,7 +4158,6 @@ dependencies = [
  "humantime",
  "indexmap",
  "regex-lite",
- "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -4177,6 +4177,7 @@ dependencies = [
  "anyhow",
  "argon2",
  "async-trait",
+ "aws-lc-rs",
  "axum",
  "axum-server",
  "axum_csrf",
@@ -4207,7 +4208,6 @@ dependencies = [
  "pulldown-cmark",
  "rcgen 0.14.10",
  "resvg",
- "ring",
  "rmcp",
  "rust-embed",
  "rustls",

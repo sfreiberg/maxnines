@@ -59,7 +59,7 @@ fn body(channel: &ChannelInput, notice: &Notice, web_url: Option<&str>) -> Resul
 /// is still sent once, and one that changed is sent rather than given up on.
 fn idempotency_key(channel: &Channel, notice: &Notice, body: &Value) -> Option<String> {
     let alert = notice.alert.as_ref().filter(|_| notice.id > 0)?;
-    let sent = ring::digest::digest(&ring::digest::SHA256, body.to_string().as_bytes());
+    let sent = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, body.to_string().as_bytes());
     Some(format!(
         "maxnines-{}-{}-{}-{}",
         alert.started_at.timestamp_millis(),

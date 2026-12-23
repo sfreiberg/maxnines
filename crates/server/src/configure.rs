@@ -515,7 +515,7 @@ registration {
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
             .collect();
-        let hash = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &name);
+        let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, &name);
         let parts: Vec<String> = hash
             .as_ref()
             .chunks(4)

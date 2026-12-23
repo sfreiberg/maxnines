@@ -2,7 +2,7 @@
 //! written to the database as it starts: see [`crate::models::Database::sync_templates`].
 
 use anyhow::{Context, Result, anyhow, ensure};
-use ring::digest::{SHA256, digest};
+use aws_lc_rs::digest::{SHA256, digest};
 use rust_embed::RustEmbed;
 use serde_json::{Map, Value};
 

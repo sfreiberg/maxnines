@@ -10,9 +10,9 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
-use ring::digest::{SHA256, digest};
-use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use aws_lc_rs::digest::{SHA256, digest};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 
 const CONTEXT: &str = "maxnines-agent-auth-v1";
 const PUBLIC_KEY_LEN: usize = 32;
@@ -156,6 +156,27 @@ mod tests {
         let first = Identity::from_pkcs8(&bytes).unwrap();
         let second = Identity::from_pkcs8(&bytes).unwrap();
         assert_eq!(first.id(), second.id());
+    }
+
+    /// Agents keep the keys they were given: one made and saved by ring, the
+    /// library used before aws-lc-rs, still loads and is the same agent.
+    #[test]
+    fn a_key_saved_by_ring_is_still_the_same_agent() {
+        let saved = hex::decode(concat!(
+            "3051020101300506032b657004220420b8a4662b391129ddd843573773a6e0f4",
+            "92349fc345f269c0ee7d7783dc53df9f8121000b28d1fc00ad81993899242612",
+            "a99aaf2bd9e782c373721e0f357ac5dc87ced8",
+        ))
+        .unwrap();
+        let identity = Identity::from_pkcs8(&saved).unwrap();
+        assert_eq!(
+            identity.public_key(),
+            "0b28d1fc00ad81993899242612a99aaf2bd9e782c373721e0f357ac5dc87ced8"
+        );
+        assert_eq!(identity.id(), "4698e7286b52df8f5f80f956548fab2f");
+        let signature = identity.sign(SERVER, "nonce");
+        let id = verify(&identity.public_key(), SERVER, "nonce", &signature).unwrap();
+        assert_eq!(id, identity.id());
     }
 
     #[test]

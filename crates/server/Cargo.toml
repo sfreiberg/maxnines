@@ -29,7 +29,7 @@ ipnet = "2.12.2"
 maxnines-checks.workspace = true
 maxnines-collectors.workspace = true
 maxnines-protocol.workspace = true
-ring.workspace = true
+aws-lc-rs.workspace = true
 sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "with-chrono", "with-json", "runtime-tokio", "sqlx-mysql", "sqlx-postgres", "sqlx-sqlite"] }
 # sea-orm's own TLS choice is sqlx's ring one, so TLS is picked here instead.
 sqlx = { version = "0.9.1", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
