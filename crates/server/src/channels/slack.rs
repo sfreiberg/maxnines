@@ -2,8 +2,6 @@
 //! server hears the app through Socket Mode, Acknowledge and Silence buttons. A
 //! channel shows one message per alert, which turns green when it resolves.
 
-use std::sync::Arc;
-
 use anyhow::{Context, Result, anyhow, ensure};
 use hyper_rustls::HttpsConnectorBuilder;
 use serde_json::{Value, json};
@@ -274,7 +272,7 @@ fn post_request(
 /// Uses the certificates built into this binary, as the rest of the server does,
 /// so that Slack works on hosts without their own.
 pub fn connector() -> Result<SlackClientHyperHttpsConnector> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = maxnines_protocol::tls::provider();
     let https = HttpsConnectorBuilder::new()
         .with_provider_and_webpki_roots(provider)
         .map_err(|_| anyhow!("couldn't set up TLS for Slack"))?
@@ -602,6 +600,8 @@ impl ChannelType for Slack {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::alerting::Alert;
     use crate::channels::testing::{action_notice, alert, notice};

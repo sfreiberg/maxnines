@@ -40,7 +40,7 @@ impl PrivateCa {
                 .add(certificate.clone())
                 .context("the CA file's certificate can't be used")?;
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = maxnines_protocol::tls::provider();
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)
@@ -82,7 +82,7 @@ mod tests {
             .unwrap();
         let path = folder.join("ca.pem");
         std::fs::write(&path, ca.pem()).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = maxnines_protocol::tls::provider();
         let config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

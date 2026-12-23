@@ -34,7 +34,7 @@ fn alpn_protocols() -> Vec<Vec<u8>> {
 }
 
 fn crypto() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    maxnines_protocol::tls::provider()
 }
 
 /// Errors name the files but never say what's in them.

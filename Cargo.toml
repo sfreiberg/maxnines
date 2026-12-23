@@ -21,6 +21,10 @@ maxnines-checks = { path = "crates/checks" }
 maxnines-collectors = { path = "crates/collectors" }
 maxnines-protocol = { path = "crates/protocol" }
 ring = "0.17.14"
+# aws-lc-rs for TLS, as rustls's ring provider has no post-quantum key exchange.
+# Test certificates, made with the same aws-lc-rs.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio-tungstenite = "0.30.0"

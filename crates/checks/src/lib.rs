@@ -659,11 +659,9 @@ fn tls_config(verifier: Arc<RecordingVerifier>) -> Result<ClientConfig> {
     Ok(config)
 }
 
-/// The cryptography every connection uses, made once.
+/// The cryptography every connection uses.
 fn provider() -> Arc<CryptoProvider> {
-    static PROVIDER: LazyLock<Arc<CryptoProvider>> =
-        LazyLock::new(|| Arc::new(rustls::crypto::ring::default_provider()));
-    PROVIDER.clone()
+    maxnines_protocol::tls::provider()
 }
 
 /// The roots certificates are checked against, made once rather than for every
@@ -1717,7 +1715,7 @@ mod tests {
         chain.extend(extra);
         let key = rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der())
             .unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = provider();
         let config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

@@ -30,10 +30,12 @@ maxnines-checks.workspace = true
 maxnines-collectors.workspace = true
 maxnines-protocol.workspace = true
 ring.workspace = true
-sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "with-chrono", "with-json", "runtime-tokio-rustls", "sqlx-mysql", "sqlx-postgres", "sqlx-sqlite"] }
-sea-orm-migration = { version = "2.0.4", default-features = false, features = ["runtime-tokio-rustls", "sqlx-mysql", "sqlx-postgres", "sqlx-sqlite"] }
-hyper-rustls = { version = "0.27", default-features = false, features = ["http2", "ring", "tls12", "webpki-tokio"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "with-chrono", "with-json", "runtime-tokio", "sqlx-mysql", "sqlx-postgres", "sqlx-sqlite"] }
+# sea-orm's own TLS choice is sqlx's ring one, so TLS is picked here instead.
+sqlx = { version = "0.9.1", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
+sea-orm-migration = { version = "2.0.4", default-features = false, features = ["runtime-tokio", "sqlx-mysql", "sqlx-postgres", "sqlx-sqlite"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http2", "aws-lc-rs", "tls12", "webpki-tokio"] }
+rustls.workspace = true
 # Compares agents' versions with the newest, pre-releases included.
 semver = "1"
 serde.workspace = true
@@ -46,7 +48,7 @@ sysinfo = { version = "0.40.1", default-features = false, features = ["disk", "s
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 futures-util.workspace = true
-rustls-acme = { version = "0.15", default-features = false, features = ["axum", "ring", "tls12", "webpki-roots"] }
+rustls-acme = { version = "0.15", default-features = false, features = ["axum", "aws-lc-rs", "tls12", "webpki-roots"] }
 tower-http = { version = "0.6", features = ["compression-gzip"] }
 # The MCP server that AI assistants, such as Claude and ChatGPT, connect to: the
 # protocol's official SDK, serving its Streamable HTTP transport.
@@ -58,14 +60,14 @@ tracing.workspace = true
 # with templates. Both already come with sqlx.
 url = "2.5.8"
 percent-encoding = "2.3.2"
-clickhouse = { version = "0.15", default-features = false, features = ["chrono", "lz4", "rustls-tls-ring", "rustls-tls-webpki-roots"] }
+clickhouse = { version = "0.15", default-features = false, features = ["chrono", "lz4", "rustls-tls-aws-lc", "rustls-tls-webpki-roots"] }
 ureq = { version = "3.5.1", default-features = false, features = ["rustls", "multipart"] }
 # Draws the charts sent with alerts. Fonts are built in, not read from the machine.
 resvg = { version = "0.47", default-features = false, features = ["text"] }
 # TLS for Slack's Socket Mode connections, which slack-morphism makes with it.
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 base64 = "0.22"
-lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls", "ring", "webpki-roots"] }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls", "aws-lc-rs", "webpki-roots"] }
 wildmatch = "2.7.0"
 cel = "0.15"
 # Suggests the metric someone meant when a condition names one that doesn't exist.
@@ -89,7 +91,7 @@ totp-rs = { version = "6.0.0", features = ["qr", "gen_secret", "otpauth"] }
 [dev-dependencies]
 maxnines-checks = { workspace = true, features = ["fake-unifi"] }
 maxnines-collectors = { workspace = true, features = ["testing"] }
-rcgen = "0.14"
+rcgen.workspace = true
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 tempfile = "3"
 

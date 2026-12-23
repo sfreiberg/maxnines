@@ -426,7 +426,7 @@ fn tls_connector(ca_file: Option<&Path>) -> Result<Connector> {
         None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
     }
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = maxnines_protocol::tls::provider();
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
