@@ -616,13 +616,13 @@ mod tests {
             "{error}"
         );
 
-        // The wrong password signs nothing in.
+        // The wrong password signs nothing in, and Redis's reason is kept.
         let error = session(address, Some("maxnines"), "guess")
             .run(&sent(&["INFO"]), LIMIT)
             .await
             .unwrap_err();
         assert!(
-            format!("{error}").contains("authentication failed"),
+            format!("{error}").contains("invalid username-password pair"),
             "{error}"
         );
         assert!(!format!("{error}").contains("guess"), "{error}");
