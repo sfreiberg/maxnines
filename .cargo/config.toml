@@ -1,0 +1,5 @@
+# Windows binaries carry the C runtime inside them, so they run on any Windows
+# machine. Linked the usual way, they need the Visual C++ Redistributable, and
+# without it Windows stops them before they start, with no message over SSH.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
