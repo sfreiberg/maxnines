@@ -328,7 +328,7 @@ pub fn under<'a>(name: &'a str, owner: &str, joint: char) -> Option<&'a str> {
 /// `part` as a percentage of `whole`, or nothing when there's no whole to be a
 /// share of.
 pub fn share(part: u64, whole: u64) -> Option<f64> {
-    (whole > 0).then(|| part as f64 / whole as f64 * 100.0)
+    (whole > 0).then_some(part as f64 / whole as f64 * 100.0)
 }
 
 /// The error every one of a collector's metrics has when collecting failed, for a

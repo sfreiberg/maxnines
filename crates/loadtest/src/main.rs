@@ -388,7 +388,7 @@ fn samples_per_agent_sec(points: &[Point], live_samples: u64) -> Option<f64> {
         agent_secs += point.agents_online as f64 * (point.time_secs - from).max(0.0);
         from = point.time_secs;
     }
-    (agent_secs > 0.0).then(|| live_samples as f64 / agent_secs)
+    (agent_secs > 0.0).then_some(live_samples as f64 / agent_secs)
 }
 
 /// What this load would come to if it carried on, from `live_samples`: how many
