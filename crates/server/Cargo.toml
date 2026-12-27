@@ -49,7 +49,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "s
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
 futures-util.workspace = true
 rustls-acme = { version = "0.15", default-features = false, features = ["axum", "aws-lc-rs", "tls12", "webpki-roots"] }
-tower-http = { version = "0.6", features = ["compression-gzip"] }
+tower-http = { version = "0.7", features = ["compression-gzip"] }
 # The MCP server that AI assistants, such as Claude and ChatGPT, connect to: the
 # protocol's official SDK, serving its Streamable HTTP transport.
 rmcp = { version = "3.11", default-features = false, features = ["server", "transport-streamable-http-server"] }
