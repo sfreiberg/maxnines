@@ -906,9 +906,9 @@ dependencies = [
 
 [[package]]
 name = "axum-server"
-version = "0.8.0"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1df331683d982a0b9492b38127151e6453639cd34926eb9c07d4cd8c6d22bfc"
+checksum = "3766086d344b8f8d2a9cf6fb211b581de5b160e052d7bc75a92e58cc41909054"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -921,6 +921,7 @@ dependencies = [
  "pin-project-lite",
  "rustls",
  "rustls-pki-types",
+ "socket2 0.6.7",
  "tokio",
  "tokio-rustls",
  "tower-service",
@@ -4076,7 +4077,7 @@ dependencies = [
  "mongodb",
  "mysql_async",
  "rand 0.10.5",
- "rcgen 0.14.12",
+ "rcgen",
  "redis",
  "regex-lite",
  "rumqttc",
@@ -4155,7 +4156,7 @@ dependencies = [
  "maxnines-collectors",
  "maxnines-protocol",
  "rand 0.10.5",
- "rcgen 0.14.12",
+ "rcgen",
  "rustix 1.1.7",
  "rustls",
  "serde",
@@ -4229,7 +4230,7 @@ dependencies = [
  "maxnines-protocol",
  "percent-encoding",
  "pulldown-cmark",
- "rcgen 0.14.12",
+ "rcgen",
  "resvg",
  "rmcp",
  "rust-embed",
@@ -5606,19 +5607,6 @@ dependencies = [
 
 [[package]]
 name = "rcgen"
-version = "0.13.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
-dependencies = [
- "aws-lc-rs",
- "pem 3.0.6",
- "rustls-pki-types",
- "time",
- "yasna 0.5.2",
-]
-
-[[package]]
-name = "rcgen"
 version = "0.14.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
@@ -5628,7 +5616,7 @@ dependencies = [
  "rustls-pki-types",
  "time",
  "x509-parser",
- "yasna 0.6.0",
+ "yasna",
 ]
 
 [[package]]
@@ -6091,9 +6079,9 @@ dependencies = [
 
 [[package]]
 name = "rustls-acme"
-version = "0.15.4"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64f24daec4ed0dfe6327bcb2b8045bf1d1cb4835e4f824d4cf487140f4b0cee4"
+checksum = "efbc231dae3459ef8a44465f140568b12f1a18e082103995b4d23eb20b940d00"
 dependencies = [
  "async-io",
  "async-trait",
@@ -6107,10 +6095,12 @@ dependencies = [
  "futures-rustls",
  "http",
  "log",
- "pem 3.0.6",
- "rcgen 0.13.2",
+ "pem 4.0.1",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
@@ -9006,15 +8996,6 @@ name = "yansi"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
-
-[[package]]
-name = "yasna"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
-dependencies = [
- "time",
-]
 
 [[package]]
 name = "yasna"

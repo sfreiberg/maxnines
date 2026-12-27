@@ -144,7 +144,7 @@ async fn serve_acme(listener: TcpListener, acme: &AcmeSettings, service: Service
     }
 
     let mut state = config.state();
-    let mut serving = (*state.default_rustls_config_with_provider(crypto())).clone();
+    let mut serving = (*state.default_rustls_config()).clone();
     serving.alpn_protocols = alpn_protocols();
     let acceptor = state.axum_acceptor(Arc::new(serving));
     // This has to keep running for certificates to be issued and renewed.
