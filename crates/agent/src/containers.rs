@@ -213,8 +213,13 @@ fn find_socket(docker_host: Option<&str>) -> Option<String> {
 }
 
 async fn read_all(socket: &str) -> Result<Vec<Container>> {
+    // Every request names the API version, and a daemon refuses one newer than its
+    // own, so this drops to the daemon's version when it's older than bollard's.
     let docker = Docker::connect_with_unix(socket, TIMEOUT_SECS, API_DEFAULT_VERSION)
-        .with_context(|| format!("connecting to {socket}"))?;
+        .with_context(|| format!("connecting to {socket}"))?
+        .negotiate_version()
+        .await
+        .with_context(|| format!("asking {socket} for its API version"))?;
     let options = ListContainersOptionsBuilder::new().all(true).build();
     let mut listed = docker
         .list_containers(Some(options))
@@ -752,8 +757,12 @@ mod tests {
         );
     }
 
-    /// A stand-in for Docker's API on a socket, answering each request with the body
-    /// for the first path it starts with.
+    /// The API version the fake Docker serves, older than bollard's own.
+    const FAKE_API_MINOR: u32 = 43;
+
+    /// A stand-in for an older Docker's API on a socket, answering each request with
+    /// the body for the first path it starts with, and refusing a request that names
+    /// a newer API version, as Docker does.
     async fn fake_docker(answers: Vec<(&'static str, Value)>) -> (tempfile::TempDir, String) {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("docker.sock");
@@ -775,17 +784,37 @@ mod tests {
                         }
                     }
                     let text = String::from_utf8_lossy(&request);
-                    let path = text.split_whitespace().nth(1).unwrap_or_default();
-                    let path = path
-                        .split_once("/containers")
-                        .map_or(path, |(_, rest)| rest);
-                    let body = answers
-                        .iter()
-                        .find(|(start, _)| path.starts_with(start))
-                        .map_or(Value::Null, |(_, body)| body.clone())
-                        .to_string();
+                    let target = text.split_whitespace().nth(1).unwrap_or_default();
+                    let versioned = target.strip_prefix("/v1.").and_then(|rest| {
+                        let (minor, path) = rest.split_at(rest.find('/')?);
+                        Some((minor.parse::<u32>().ok()?, path))
+                    });
+                    let (asked, path) =
+                        versioned.map_or((None, target), |(minor, path)| (Some(minor), path));
+                    let (status, body) = match asked {
+                        Some(minor) if minor > FAKE_API_MINOR => (
+                            "400 Bad Request",
+                            json!({ "message": format!("client version 1.{minor} is too new. \
+                                Maximum supported API version is 1.{FAKE_API_MINOR}") }),
+                        ),
+                        _ if path.starts_with("/version") => (
+                            "200 OK",
+                            json!({ "ApiVersion": format!("1.{FAKE_API_MINOR}") }),
+                        ),
+                        _ => {
+                            let path = path
+                                .split_once("/containers")
+                                .map_or(path, |(_, rest)| rest);
+                            let body = answers
+                                .iter()
+                                .find(|(start, _)| path.starts_with(start))
+                                .map_or(Value::Null, |(_, body)| body.clone());
+                            ("200 OK", body)
+                        }
+                    };
+                    let body = body.to_string();
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = stream.write_all(response.as_bytes()).await;
