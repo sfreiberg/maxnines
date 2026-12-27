@@ -25,7 +25,7 @@ dns-lookup = "4"
 tokio = { version = "1.54.1", features = ["io-util", "net", "rt", "macros", "process", "time", "signal", "sync"] }
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 tracing.workspace = true
-webpki-roots = "0.26"
+webpki-roots = "1"
 
 # Lists the host's sockets and which process holds each, for the connections
 # action. It doesn't cover FreeBSD, which is asked through libc instead.
