@@ -35,12 +35,15 @@ const HEADER: f64 = 58.0;
 const SCALE: f32 = 2.0;
 
 const FONT: &str = "Inter";
-static FONTS: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
+static FONTS: LazyLock<usvg::FontdbResolver> =
+    LazyLock::new(|| usvg::FontdbResolver::new(font_database));
+
+fn font_database() -> usvg::fontdb::Database {
     let mut fonts = usvg::fontdb::Database::new();
     fonts.load_font_data(include_bytes!("../assets/fonts/inter-regular.ttf").to_vec());
     fonts.load_font_data(include_bytes!("../assets/fonts/inter-semibold.ttf").to_vec());
-    Arc::new(fonts)
-});
+    fonts
+}
 
 /// The Carbon theme's colours, by name without the leading `--`.
 static CARBON: LazyLock<BTreeMap<String, String>> =
@@ -384,12 +387,19 @@ fn label_width(label: &str) -> f64 {
 }
 
 fn png(svg: &str) -> Result<Vec<u8>> {
+    png_with(svg, &*FONTS)
+}
+
+fn png_with(svg: &str, fonts: &dyn usvg::FontResolver) -> Result<Vec<u8>> {
     let options = usvg::Options {
-        fontdb: FONTS.clone(),
         font_family: FONT.to_string(),
         ..usvg::Options::default()
     };
-    let tree = usvg::Tree::from_str(svg, &options).context("reading the chart")?;
+    let resolvers = usvg::Resolvers {
+        font: fonts,
+        ..usvg::Resolvers::default()
+    };
+    let tree = usvg::Tree::from_str(svg, &options, &resolvers).context("reading the chart")?;
     let size = tree
         .size()
         .to_int_size()
@@ -546,7 +556,16 @@ mod tests {
 
     #[test]
     fn the_fonts_load() {
-        assert_eq!(FONTS.len(), 2);
-        assert!(FONTS.faces().all(|face| face.families[0].0 == FONT));
+        let fonts = font_database();
+        assert_eq!(fonts.len(), 2);
+        assert!(fonts.faces().all(|face| face.families[0].0 == FONT));
+    }
+
+    #[test]
+    fn the_charts_words_are_drawn() {
+        let (range, result) = hour();
+        let chart = svg(&alert(), &disk(result), range);
+        let no_fonts = usvg::FontdbResolver::default();
+        assert_ne!(png(&chart).unwrap(), png_with(&chart, &no_fonts).unwrap());
     }
 }

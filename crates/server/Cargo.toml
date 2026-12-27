@@ -63,7 +63,7 @@ percent-encoding = "2.3.2"
 clickhouse = { version = "0.15", default-features = false, features = ["chrono", "lz4", "rustls-tls-aws-lc", "rustls-tls-webpki-roots"] }
 ureq = { version = "3.5.1", default-features = false, features = ["rustls", "multipart"] }
 # Draws the charts sent with alerts. Fonts are built in, not read from the machine.
-resvg = { version = "0.47", default-features = false, features = ["text"] }
+resvg = { version = "0.51", default-features = false, features = ["fontdb", "text"] }
 # TLS for Slack's Socket Mode connections, which slack-morphism makes with it.
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 base64 = "0.22"
