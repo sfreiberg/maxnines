@@ -4214,7 +4214,7 @@ dependencies = [
  "maxnines-collectors",
  "maxnines-protocol",
  "netstat2",
- "nix 0.31.4",
+ "nix 0.32.0",
  "rand 0.10.5",
  "rustix 1.1.7",
  "rustls",

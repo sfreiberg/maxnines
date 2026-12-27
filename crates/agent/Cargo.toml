@@ -37,7 +37,7 @@ rustix = { version = "1", default-features = false, features = ["fs", "process",
 # For giving up root when started as it: changing user, splitting off the helper that
 # keeps it, and passing signals on. libc is only for setting a user's groups, which nix
 # leaves out on macOS.
-nix = { version = "0.31", default-features = false, features = ["fs", "process", "signal", "user"] }
+nix = { version = "0.32", default-features = false, features = ["fs", "process", "signal", "user"] }
 libc = "0.2"
 
 # Reads containers through Docker's API, which Podman offers too. Only Linux runs
