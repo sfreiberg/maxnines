@@ -979,13 +979,12 @@ mod tests {
 
     /// One offering only these ways to sign in.
     async fn ssh_server_offering(methods: russh::MethodSet) -> SocketAddr {
-        let config = Arc::new(russh::server::Config {
-            methods,
-            keys: vec![russh::keys::decode_secret_key(HOST_KEY, None).unwrap()],
-            auth_rejection_time: std::time::Duration::from_millis(1),
-            auth_rejection_time_initial: Some(std::time::Duration::ZERO),
-            ..Default::default()
-        });
+        let mut config = russh::server::Config::default();
+        config.methods = methods;
+        config.keys = vec![russh::keys::decode_secret_key(HOST_KEY, None).unwrap()];
+        config.auth_rejection_time = std::time::Duration::from_millis(1);
+        config.auth_rejection_time_initial = Some(std::time::Duration::ZERO);
+        let config = Arc::new(config);
         serve(move |socket| {
             let config = config.clone();
             async move {

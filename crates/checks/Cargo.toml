@@ -44,7 +44,23 @@ x509-parser = { version = "0.18", default-features = false }
 # was measured before choosing them.
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "aws-lc-rs", "tls12"] }
 redis = { version = "1.8.2", default-features = false, features = ["tokio-rustls-comp"] }
-russh = { version = "0.65.1", default-features = false, features = ["aws-lc-rs", "rsa"] }
+# Every algorithm russh has but compression and the ones too old or unsettled to
+# offer: 3DES, DSA and SNTRUP.
+russh = { version = "0.67", default-features = false, features = [
+    "aws-lc-rs",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "hash-sha1",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-encryption",
+    "key-mldsa",
+    "key-rsa",
+] }
 tokio-postgres = { version = "0.7.18", default-features = false, features = ["runtime"] }
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["aws-lc-rs"] }
 # MongoDB's own driver, without SRV lookups or the old BSON, as a check gives
