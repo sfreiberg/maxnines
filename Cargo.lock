@@ -4238,7 +4238,7 @@ version = "0.1.0-alpha.11"
 dependencies = [
  "anyhow",
  "async-imap",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "flate2",
@@ -4280,7 +4280,7 @@ version = "0.1.0-alpha.11"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "clap",
  "clap_complete",
@@ -4382,7 +4382,7 @@ dependencies = [
  "axum",
  "axum-server",
  "axum_csrf",
- "base64 0.22.1",
+ "base64 0.23.1",
  "cel",
  "chrono",
  "chrono-tz",
