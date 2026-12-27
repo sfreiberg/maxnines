@@ -69,7 +69,7 @@ tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 base64 = "0.22"
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls", "aws-lc-rs", "webpki-roots"] }
 wildmatch = "2.7.0"
-cel = "0.15"
+cel = "0.16"
 # Suggests the metric someone meant when a condition names one that doesn't exist.
 strsim = "0.11"
 # Reads the columns a template's SQL gives, which become its metrics.
