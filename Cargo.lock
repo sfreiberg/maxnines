@@ -4229,7 +4229,7 @@ dependencies = [
  "webpki-roots 1.0.12",
  "windows-registry",
  "windows-service",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -4270,7 +4270,7 @@ dependencies = [
  "tracing",
  "webpki-roots 1.0.12",
  "wildmatch",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "x509-parser",
 ]
 
@@ -4317,7 +4317,7 @@ dependencies = [
  "tokio",
  "tracing",
  "windows-registry",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

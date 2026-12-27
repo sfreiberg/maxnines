@@ -79,7 +79,7 @@ rumqttc = { version = "0.25.1", default-features = false }
 
 # Pinging with Windows' own ICMP functions, which any account may use.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_IO"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_IO"] }
 
 [features]
 fake-unifi = ["dep:rcgen"]
