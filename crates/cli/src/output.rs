@@ -21,7 +21,7 @@ pub enum Format {
 pub fn table(headings: &[&str], rows: &[Vec<String>]) -> String {
     let mut table = Table::new();
     table
-        .load_preset(presets::NOTHING)
+        .load_style(presets::NOTHING)
         .set_content_arrangement(ContentArrangement::Disabled)
         .set_header(headings.iter().map(|heading| heading.to_uppercase()));
     for row in rows {

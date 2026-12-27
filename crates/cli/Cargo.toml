@@ -17,7 +17,7 @@ chrono.workspace = true
 clap = { workspace = true, features = ["env"] }
 clap_complete = "4"
 clap_mangen = "0.3.4"
-comfy-table = { version = "7.1.4", default-features = false }
+comfy-table = { version = "8.0.1", default-features = false }
 gethostname = "1"
 hcl-rs.workspace = true
 humantime = "2.3"
