@@ -1,5 +1,15 @@
 # MaxNines
 
+> **This is an experiment.** MaxNines is my attempt to find out what server
+> monitoring (the kind Zabbix and Nagios have done for twenty years) looks
+> like when it's rebuilt from nothing, in Rust, with an AI doing much of the
+> typing. It works on my machines. It hasn't been run in anger anywhere else,
+> things will change without notice, and I wouldn't point it at anything
+> important yet.
+>
+> If that sounds like something you'd want to work on too, open an issue or
+> find me on GitHub ([@sfreiberg](https://github.com/sfreiberg)).
+
 MaxNines is fast, low-resource, open source monitoring software, written in Rust.
 It's meant to be running and useful within minutes of installing it, with great
 defaults instead of a pile of configuration.
